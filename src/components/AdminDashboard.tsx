@@ -1,0 +1,3676 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  drawerSlideVariants,
+  modalBackdropVariants,
+  pageRouteVariants,
+} from '../lib/motionConfig';
+import {
+  Activity,
+  ArrowLeft,
+  BarChart3,
+  Check,
+  Copy,
+  Cpu,
+  CreditCard,
+  DollarSign,
+  Download,
+  History,
+  KeyRound,
+  Layers,
+  Lock,
+  LogOut,
+  Menu,
+  Moon,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Smartphone,
+  Sun,
+  Trash2,
+  Users,
+  Wifi,
+  X,
+} from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import type {
+  AIModelRecord,
+  AIProviderRecord,
+  AdminActivityLogRecord,
+  AdminSecurityEventRecord,
+  CreditTransactionRecord,
+  ModelCapability,
+  PaymentRecord,
+  SubscriptionPlanRecord,
+  SubscriptionRecord,
+  SystemSettingsMap,
+  UsageLogRecord,
+  UserProfile,
+} from '../../shared/types';
+import {
+  escapeCsvCell,
+  isChatCapableModel,
+  validateStrongAdminPassword,
+} from '../../shared/billingLogic';
+import { api } from '../lib/api';
+import { auth } from '../lib/firebase';
+import { saveFirestoreAppConfig } from '../lib/firestoreSync';
+
+const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
+const ALL_CAPABILITIES: ModelCapability[] = [
+  'chat',
+  'writing',
+  'coding',
+  'vision',
+  'image',
+  'video',
+  'reasoning',
+];
+
+function downloadCsv(filename: string, headers: string[], rows: unknown[][]): void {
+  const csvLines = [
+    headers.map((h) => escapeCsvCell(h)).join(','),
+    ...rows.map((row) => row.map((cell) => escapeCsvCell(cell)).join(',')),
+  ];
+  const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+type AdminTab =
+  | 'overview'
+  | 'users'
+  | 'providers'
+  | 'models'
+  | 'plans'
+  | 'financials'
+  | 'usage'
+  | 'settings';
+
+interface AdminDashboardProps {
+  user: UserProfile;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+  onBackToWorkspace: () => void;
+  onLogout: () => void;
+  onCatalogUpdated: () => void;
+  onPortalPathChanged?: (nextPath: string) => void;
+}
+
+export function AdminDashboard({
+  user,
+  theme,
+  onToggleTheme,
+  onBackToWorkspace,
+  onLogout,
+  onCatalogUpdated,
+  onPortalPathChanged,
+}: AdminDashboardProps) {
+  const [tab, setTab] = useState<AdminTab>('overview');
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Overview state
+  const [kpis, setKpis] = useState<Awaited<ReturnType<typeof api.adminOverview>>['kpis'] | null>(null);
+  const [dailyUsage, setDailyUsage] = useState<
+    Awaited<ReturnType<typeof api.adminOverview>>['dailyUsage']
+  >([]);
+  const [modelBreakdown, setModelBreakdown] = useState<
+    Awaited<ReturnType<typeof api.adminOverview>>['modelBreakdown']
+  >([]);
+
+  // Users state
+  const [users, setUsers] = useState<Awaited<ReturnType<typeof api.adminUsers>>['users']>([]);
+  const [userSearch, setUserSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<'all' | 'active' | 'suspended'>('all');
+  const [editingUser, setEditingUser] = useState<
+    Awaited<ReturnType<typeof api.adminUsers>>['users'][number] | null
+  >(null);
+  const [editUserName, setEditUserName] = useState('');
+  const [editUserRole, setEditUserRole] = useState<'user' | 'admin'>('user');
+  const [grantPlanCredits, setGrantPlanCredits] = useState(false);
+  const [creditDeltaInput, setCreditDeltaInput] = useState('0');
+  const [creditReasonInput, setCreditReasonInput] = useState('Admin adjustment');
+  const [selectedUserPlan, setSelectedUserPlan] = useState('');
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [inspectingUser, setInspectingUser] = useState<{
+    id: string;
+    email: string;
+    name: string;
+    logs: UsageLogRecord[];
+    transactions: CreditTransactionRecord[];
+    loading: boolean;
+  } | null>(null);
+
+  // Providers & Models
+  const [providers, setProviders] = useState<AIProviderRecord[]>([]);
+  const [editingProvider, setEditingProvider] = useState<AIProviderRecord | null>(null);
+  const [providerTestResults, setProviderTestResults] = useState<
+    Record<string, { loading?: boolean; ok?: boolean; latencyMs?: number; message?: string }>
+  >({});
+  const [models, setModels] = useState<AIModelRecord[]>([]);
+  const [showAddModel, setShowAddModel] = useState(false);
+  const [editingModel, setEditingModel] = useState<AIModelRecord | null>(null);
+  const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
+  const [newModel, setNewModel] = useState({
+    providerId: 'prov-google',
+    modelKey: '',
+    displayName: '',
+    description: '',
+    capabilities: ['chat', 'writing', 'coding'] as ModelCapability[],
+    creditCostBase: 2,
+    creditCostPer1kTokens: 1,
+    providerInputCostPer1m: 0.3,
+    providerOutputCostPer1m: 1.2,
+    maxInputTokens: 128000,
+    maxOutputTokens: 8192,
+    minPlanTier: 1,
+  });
+
+  // Plans
+  const [plans, setPlans] = useState<SubscriptionPlanRecord[]>([]);
+  const [editingPlan, setEditingPlan] = useState<SubscriptionPlanRecord | null>(null);
+  const [editingPlanFeaturesText, setEditingPlanFeaturesText] = useState('');
+  const [showAddPlan, setShowAddPlan] = useState(false);
+  const [newPlan, setNewPlan] = useState({
+    slug: '',
+    name: '',
+    targetAudience: '',
+    tierLevel: 1,
+    monthlyPriceUsd: 9,
+    yearlyPriceUsd: 90,
+    monthlyCredits: 1500,
+    maxInputTokens: 32000,
+    maxOutputTokens: 4096,
+    maxFileSizeMb: 20,
+    dailyRequestLimit: 200,
+    allowedModelIds: ['*'] as string[],
+    featuresText: 'Priority model access\nDocument & image analysis',
+    isActive: true,
+  });
+
+  // Financials & Usage
+  const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
+  const [usageLogs, setUsageLogs] = useState<UsageLogRecord[]>([]);
+  const [usageSearch, setUsageSearch] = useState('');
+  const [usageStatusFilter, setUsageStatusFilter] = useState<'all' | 'success' | 'error'>('all');
+
+  // Settings, Security & Logs
+  const [settings, setSettings] = useState<SystemSettingsMap | null>(null);
+  const [securityInfo, setSecurityInfo] = useState<{
+    totpEnabled: boolean;
+    accessPinConfigured: boolean;
+    activeAdminSessions: number;
+    sessionTimeoutHours: number;
+  } | null>(null);
+  const [securityEvents, setSecurityEvents] = useState<AdminSecurityEventRecord[]>([]);
+  const [activityLogs, setActivityLogs] = useState<AdminActivityLogRecord[]>([]);
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [savingAdminPw, setSavingAdminPw] = useState(false);
+  const [totpSetupData, setTotpSetupData] = useState<{ secret: string; otpauthUri: string } | null>(
+    null
+  );
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [totpDisableCode, setTotpDisableCode] = useState('');
+  const [showDisableTotp, setShowDisableTotp] = useState(false);
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
+
+  const flashNotice = (msg: string) => {
+    setNotice(msg);
+    setError(null);
+    setTimeout(() => setNotice(null), 3500);
+  };
+
+  const loadTabData = useCallback(async () => {
+    setError(null);
+    try {
+      if (tab === 'overview') {
+        const res = await api.adminOverview();
+        setKpis(res.kpis);
+        setDailyUsage(res.dailyUsage);
+        setModelBreakdown(res.modelBreakdown);
+      } else if (tab === 'users') {
+        const [uRes, pRes] = await Promise.all([
+          api.adminUsers({ q: userSearch, status: userFilter }),
+          api.adminPlans(),
+        ]);
+        setUsers(uRes.users);
+        setPlans(pRes.plans);
+      } else if (tab === 'providers') {
+        const res = await api.adminProviders();
+        setProviders(res.providers);
+      } else if (tab === 'models') {
+        const [mRes, pRes] = await Promise.all([api.adminModels(), api.adminProviders()]);
+        setModels(mRes.models);
+        setProviders(pRes.providers);
+      } else if (tab === 'plans') {
+        const [pRes, mRes] = await Promise.all([api.adminPlans(), api.adminModels()]);
+        setPlans(pRes.plans);
+        setModels(mRes.models);
+      } else if (tab === 'financials') {
+        const res = await api.adminFinancials();
+        setPayments(res.payments);
+        setSubscriptions(res.subscriptions);
+      } else if (tab === 'usage') {
+        const res = await api.adminUsageLogs({
+          q: usageSearch.trim() || undefined,
+          status: usageStatusFilter,
+        });
+        setUsageLogs(res.logs);
+      } else if (tab === 'settings') {
+        const [res, mRes] = await Promise.all([api.adminSettings(), api.adminModels()]);
+        setSettings(res.settings);
+        setSecurityInfo(res.security);
+        setSecurityEvents(res.securityEvents);
+        setActivityLogs(res.activityLogs);
+        setModels(mRes.models);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load admin data.');
+    }
+  }, [tab, userSearch, userFilter, usageSearch, usageStatusFilter]);
+
+  useEffect(() => {
+    void loadTabData();
+  }, [loadTabData]);
+
+  const handleToggleUserStatus = async (
+    target: Awaited<ReturnType<typeof api.adminUsers>>['users'][number]
+  ) => {
+    try {
+      const nextStatus = target.status === 'active' ? 'suspended' : 'active';
+      await api.adminUpdateUser(target.id, { status: nextStatus });
+      flashNotice(`User ${target.email} marked ${nextStatus}.`);
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update user status.');
+    }
+  };
+
+  const handleSaveUserEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    try {
+      const delta = Number(creditDeltaInput) || 0;
+      const isProtected =
+        editingUser.id === user.id || editingUser.email.toLowerCase() === OWNER_ADMIN_EMAIL;
+      await api.adminUpdateUser(editingUser.id, {
+        name: editUserName.trim() || undefined,
+        role: isProtected ? undefined : editUserRole,
+        planId: selectedUserPlan || editingUser.planId,
+        grantPlanCredits:
+          selectedUserPlan && selectedUserPlan !== editingUser.planId ? grantPlanCredits : undefined,
+        creditDelta: delta !== 0 ? delta : undefined,
+        creditReason: creditReasonInput,
+      });
+      setEditingUser(null);
+      setConfirmDeleteUserId(null);
+      flashNotice(`Updated account for ${editingUser.email}.`);
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update user.');
+    }
+  };
+
+  const handleInspectUser = async (
+    target: Awaited<ReturnType<typeof api.adminUsers>>['users'][number]
+  ) => {
+    setInspectingUser({
+      id: target.id,
+      email: target.email,
+      name: target.name,
+      logs: [],
+      transactions: [],
+      loading: true,
+    });
+    try {
+      const res = await api.adminUserUsage(target.id);
+      setInspectingUser({
+        id: target.id,
+        email: target.email,
+        name: target.name,
+        logs: res.logs,
+        transactions: res.transactions,
+        loading: false,
+      });
+    } catch (err) {
+      setInspectingUser(null);
+      setError(err instanceof Error ? err.message : 'Could not load user activity.');
+    }
+  };
+
+  const handleRevokeUserSessions = async (targetId: string, email: string) => {
+    try {
+      const res = await api.adminRevokeUserSessions(targetId);
+      flashNotice(
+        `Signed out ${email} from ${res.revokedCount} active session${res.revokedCount === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke user sessions.');
+    }
+  };
+
+  const handleDeleteUser = async (targetId: string, email: string) => {
+    if (confirmDeleteUserId !== targetId) {
+      setConfirmDeleteUserId(targetId);
+      return;
+    }
+    try {
+      await api.adminDeleteUser(targetId);
+      setEditingUser(null);
+      setConfirmDeleteUserId(null);
+      if (inspectingUser?.id === targetId) setInspectingUser(null);
+      flashNotice(`Deleted account ${email}.`);
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete user.');
+    }
+  };
+
+  const handleToggleProvider = async (prov: AIProviderRecord) => {
+    try {
+      await api.adminUpdateProvider(prov.id, { isActive: !prov.isActive });
+      flashNotice(`${prov.name} ${!prov.isActive ? 'enabled' : 'disabled'}.`);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update provider.');
+    }
+  };
+
+  const handleSaveProviderConfig = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingProvider) return;
+    try {
+      await api.adminUpdateProvider(editingProvider.id, {
+        baseUrl: editingProvider.baseUrl.trim(),
+        timeoutMs: Number(editingProvider.timeoutMs),
+        maxRetries: Number(editingProvider.maxRetries),
+        rateLimitRpm: Number(editingProvider.rateLimitRpm),
+        isActive: editingProvider.isActive,
+      });
+      flashNotice(`Saved configuration for ${editingProvider.name}.`);
+      setEditingProvider(null);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update provider configuration.');
+    }
+  };
+
+  const handleTestProvider = async (prov: AIProviderRecord) => {
+    setProviderTestResults((prev) => ({ ...prev, [prov.id]: { loading: true } }));
+    try {
+      const res = await api.adminTestProvider(prov.id);
+      setProviderTestResults((prev) => ({
+        ...prev,
+        [prov.id]: {
+          loading: false,
+          ok: res.ok,
+          latencyMs: res.latencyMs,
+          message: res.message,
+        },
+      }));
+    } catch (err) {
+      setProviderTestResults((prev) => ({
+        ...prev,
+        [prov.id]: {
+          loading: false,
+          ok: false,
+          message: err instanceof Error ? err.message : 'Connection probe failed.',
+        },
+      }));
+    }
+  };
+
+  const handleToggleModel = async (m: AIModelRecord) => {
+    try {
+      await api.adminUpdateModel(m.id, { isActive: !m.isActive });
+      flashNotice(`${m.displayName} ${!m.isActive ? 'enabled' : 'disabled'}.`);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update model.');
+    }
+  };
+
+  const handleCreateModel = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.adminCreateModel({
+        ...newModel,
+        capabilities:
+          newModel.capabilities.length > 0 ? newModel.capabilities : (['chat'] as ModelCapability[]),
+        isActive: true,
+      });
+      setShowAddModel(false);
+      setNewModel({
+        ...newModel,
+        modelKey: '',
+        displayName: '',
+        description: '',
+        capabilities: ['chat', 'writing', 'coding'],
+      });
+      flashNotice('New AI model registered in router.');
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add model.');
+    }
+  };
+
+  const handleSaveModelEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingModel) return;
+    try {
+      await api.adminUpdateModel(editingModel.id, {
+        providerId: editingModel.providerId,
+        modelKey: editingModel.modelKey.trim(),
+        displayName: editingModel.displayName.trim(),
+        description: editingModel.description.trim(),
+        capabilities:
+          editingModel.capabilities.length > 0 ? editingModel.capabilities : ['chat'],
+        creditCostBase: Number(editingModel.creditCostBase),
+        creditCostPer1kTokens: Number(editingModel.creditCostPer1kTokens),
+        providerInputCostPer1m: Number(editingModel.providerInputCostPer1m),
+        providerOutputCostPer1m: Number(editingModel.providerOutputCostPer1m),
+        maxInputTokens: Number(editingModel.maxInputTokens),
+        maxOutputTokens: Number(editingModel.maxOutputTokens),
+        minPlanTier: Number(editingModel.minPlanTier),
+        isActive: editingModel.isActive,
+      });
+      flashNotice(`Updated ${editingModel.displayName}.`);
+      setEditingModel(null);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save model changes.');
+    }
+  };
+
+  const handleDeleteModel = async (m: AIModelRecord) => {
+    if (confirmDeleteModelId !== m.id) {
+      setConfirmDeleteModelId(m.id);
+      return;
+    }
+    try {
+      await api.adminDeleteModel(m.id);
+      setConfirmDeleteModelId(null);
+      if (editingModel?.id === m.id) setEditingModel(null);
+      flashNotice(`Removed model ${m.displayName}.`);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete model.');
+    }
+  };
+
+  const handleCreatePlan = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      const features = newPlan.featuresText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      await api.adminCreatePlan({
+        slug: newPlan.slug.trim().toLowerCase(),
+        name: newPlan.name.trim(),
+        targetAudience: newPlan.targetAudience.trim(),
+        tierLevel: Number(newPlan.tierLevel),
+        monthlyPriceUsd: Number(newPlan.monthlyPriceUsd),
+        yearlyPriceUsd: Number(newPlan.yearlyPriceUsd),
+        monthlyCredits: Number(newPlan.monthlyCredits),
+        maxInputTokens: Number(newPlan.maxInputTokens),
+        maxOutputTokens: Number(newPlan.maxOutputTokens),
+        maxFileSizeMb: Number(newPlan.maxFileSizeMb),
+        dailyRequestLimit: Number(newPlan.dailyRequestLimit),
+        allowedModelIds:
+          newPlan.allowedModelIds.length > 0 ? newPlan.allowedModelIds : ['*'],
+        features,
+        isActive: newPlan.isActive,
+      });
+      setShowAddPlan(false);
+      setNewPlan({
+        slug: '',
+        name: '',
+        targetAudience: '',
+        tierLevel: 1,
+        monthlyPriceUsd: 9,
+        yearlyPriceUsd: 90,
+        monthlyCredits: 1500,
+        maxInputTokens: 32000,
+        maxOutputTokens: 4096,
+        maxFileSizeMb: 20,
+        dailyRequestLimit: 200,
+        allowedModelIds: ['*'],
+        featuresText: 'Priority model access\nDocument & image analysis',
+        isActive: true,
+      });
+      flashNotice('Created new subscription plan.');
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create plan.');
+    }
+  };
+
+  const handleSavePlan = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingPlan) return;
+    try {
+      const features = editingPlanFeaturesText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      await api.adminUpdatePlan(editingPlan.id, {
+        name: editingPlan.name.trim(),
+        targetAudience: editingPlan.targetAudience.trim(),
+        tierLevel: Number(editingPlan.tierLevel),
+        monthlyPriceUsd: Number(editingPlan.monthlyPriceUsd),
+        yearlyPriceUsd: Number(editingPlan.yearlyPriceUsd),
+        monthlyCredits: Number(editingPlan.monthlyCredits),
+        maxInputTokens: Number(editingPlan.maxInputTokens),
+        maxOutputTokens: Number(editingPlan.maxOutputTokens),
+        maxFileSizeMb: Number(editingPlan.maxFileSizeMb),
+        dailyRequestLimit: Number(editingPlan.dailyRequestLimit),
+        allowedModelIds:
+          editingPlan.allowedModelIds.length > 0 ? editingPlan.allowedModelIds : ['*'],
+        features,
+        isActive: editingPlan.isActive,
+      });
+      setEditingPlan(null);
+      flashNotice(`Saved ${editingPlan.name} plan configuration.`);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update plan.');
+    }
+  };
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!settings) return;
+    try {
+      const prevPath = window.location.pathname;
+      const res = await api.adminUpdateSettings(settings);
+      if (auth.currentUser?.emailVerified) {
+        void saveFirestoreAppConfig({
+          siteName: settings.siteName,
+          tagline: settings.tagline,
+          supportEmail: settings.supportEmail,
+          allowRegistration: settings.allowRegistration,
+          defaultFreeCredits: settings.defaultFreeCredits,
+          updatedBy: user.email,
+        }).catch(() => {});
+      }
+      if (res.adminPortalPath && res.adminPortalPath !== prevPath) {
+        onPortalPathChanged?.(res.adminPortalPath);
+        flashNotice(
+          `Settings saved. Your secret Admin Portal URL is now ${res.adminPortalPath}. Bookmark it safely.`
+        );
+      } else {
+        flashNotice('System settings saved to local database and synced to Firebase.');
+      }
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save system settings.');
+    }
+  };
+
+  const handleSetAdminPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    const check = validateStrongAdminPassword(newAdminPassword);
+    if (!check.valid) {
+      setError(check.error || 'Admin password does not meet security requirements.');
+      return;
+    }
+    setSavingAdminPw(true);
+    setError(null);
+    try {
+      const res = await api.setAdminPassword({ newPassword: newAdminPassword });
+      setNewAdminPassword('');
+      const revokedNote =
+        res.revokedSessions && res.revokedSessions > 0
+          ? ` Revoked ${res.revokedSessions} other active session(s).`
+          : '';
+      flashNotice(`Strong admin password updated for ${user.email}.${revokedNote}`);
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update admin password.');
+    } finally {
+      setSavingAdminPw(false);
+    }
+  };
+
+  const handleStartTotpSetup = async () => {
+    setTotpBusy(true);
+    setError(null);
+    try {
+      const data = await api.adminTotpSetup();
+      setTotpSetupData(data);
+      setTotpVerifyCode('');
+      setShowDisableTotp(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start 2FA setup.');
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleEnableTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    setTotpBusy(true);
+    setError(null);
+    try {
+      await api.adminTotpEnable(totpVerifyCode.trim());
+      setTotpSetupData(null);
+      setTotpVerifyCode('');
+      flashNotice('Two-Factor Authentication (2FA) is now active on your administrator account.');
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid 6-digit verification code.');
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    setTotpBusy(true);
+    setError(null);
+    try {
+      await api.adminTotpDisable(totpDisableCode.trim());
+      setTotpDisableCode('');
+      setShowDisableTotp(false);
+      flashNotice('Two-Factor Authentication (2FA) has been disabled.');
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not disable 2FA.');
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    setRevokingSessions(true);
+    setError(null);
+    try {
+      const res = await api.adminRevokeSessions();
+      flashNotice(
+        res.revokedCount > 0
+          ? `Signed out ${res.revokedCount} other active admin session(s).`
+          : 'No other active admin sessions were found.'
+      );
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not revoke sessions.');
+    } finally {
+      setRevokingSessions(false);
+    }
+  };
+
+  const handleCopyTotpSecret = async () => {
+    if (!totpSetupData) return;
+    try {
+      await navigator.clipboard.writeText(totpSetupData.secret);
+      setCopiedSecret(true);
+      setTimeout(() => setCopiedSecret(false), 2000);
+    } catch {
+      // Clipboard fallback ignored
+    }
+  };
+
+  const navItems: Array<{ id: AdminTab; group: string; label: string; icon: typeof BarChart3 }> = [
+    { id: 'overview', group: 'Overview', label: 'Dashboard & Analytics', icon: BarChart3 },
+    { id: 'users', group: 'Users', label: 'User Management', icon: Users },
+    { id: 'providers', group: 'AI Router', label: 'AI Providers', icon: Server },
+    { id: 'models', group: 'AI Router', label: 'AI Models & Pricing', icon: Cpu },
+    { id: 'plans', group: 'Subscriptions', label: 'Subscription Plans', icon: Layers },
+    { id: 'financials', group: 'Financials', label: 'Payments & Revenue', icon: DollarSign },
+    { id: 'usage', group: 'Telemetry', label: 'Usage & API Costs', icon: Activity },
+    { id: 'settings', group: 'System', label: 'Settings & Audit Logs', icon: Settings },
+  ];
+
+  const sidebar = (
+    <div className="flex flex-col h-full bg-white dark:bg-[#0D1018] border-r border-slate-200 dark:border-[#1B2030]">
+      <div className="p-4 border-b border-slate-200 dark:border-[#1B2030] flex items-center justify-between">
+        <div>
+          <p className="font-display text-sm font-bold text-slate-950 dark:text-white">
+            Admin Console
+          </p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[165px]">
+            {user.email}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+          className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+        >
+          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+      </div>
+
+      <nav aria-label="Admin Navigation" className="flex-1 overflow-y-auto p-3 space-y-1">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setTab(item.id);
+                setMobileOpen(false);
+              }}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                active
+                  ? 'bg-[#4F6BFF]/12 text-[#3B5BFF] dark:text-[#8BA1FF]'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#151A28]'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="p-3 border-t border-slate-200 dark:border-[#1B2030] space-y-2">
+        <button
+          type="button"
+          onClick={onBackToWorkspace}
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#171C2C] transition-colors"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Return to Workspace</span>
+        </button>
+        <button
+          type="button"
+          onClick={onLogout}
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>Log out</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-screen flex overflow-hidden bg-[#F8F9FC] dark:bg-[#090B10] text-slate-900 dark:text-slate-100">
+      <aside className="hidden lg:block w-[256px] shrink-0 h-full">{sidebar}</aside>
+
+      <AnimatePresence>
+        {mobileOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden flex">
+            <motion.button
+              key="admin-drawer-backdrop"
+              type="button"
+              aria-label="Close admin sidebar"
+              variants={modalBackdropVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              onClick={() => setMobileOpen(false)}
+              className="absolute inset-0 bg-black/50 backdrop-blur-[1px]"
+            />
+            <motion.div
+              key="admin-drawer-panel"
+              variants={drawerSlideVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="relative z-10 w-[264px] max-w-[80vw] h-full shadow-2xl"
+            >
+              {sidebar}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        <header className="shrink-0 h-14 px-5 border-b border-slate-200 dark:border-[#1B2030] bg-white dark:bg-[#0D1018] flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              aria-label="Open admin navigation"
+              className="lg:hidden p-1.5 rounded-lg text-slate-600 dark:text-slate-300"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+              Admin / {navItems.find((n) => n.id === tab)?.label}
+            </h1>
+          </div>
+          <button
+            type="button"
+            onClick={onBackToWorkspace}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#171C2C] active:scale-[0.98] transition-all duration-150"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>User Workspace</span>
+          </button>
+        </header>
+
+        <main className="flex-1 overflow-y-auto px-6 py-7">
+          <div className="max-w-6xl mx-auto space-y-6">
+            {notice && (
+              <div
+                role="status"
+                className="rounded-lg border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+              >
+                {notice}
+              </div>
+            )}
+            {error && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-2.5 text-xs text-red-700 dark:text-red-300"
+              >
+                {error}
+              </div>
+            )}
+
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={tab}
+                variants={pageRouteVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                className="space-y-6"
+              >
+            {/* OVERVIEW TAB */}
+            {tab === 'overview' && kpis && (
+              <>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Total Users</p>
+                    <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-950 dark:text-white">
+                      {kpis.totalUsers}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
+                      {kpis.activeUsers} active · {kpis.suspendedUsers} suspended
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Verified Revenue</p>
+                    <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-950 dark:text-white">
+                      ${kpis.totalRevenueUsd.toLocaleString()}
+                    </p>
+                    <p className="mt-1 text-xs text-emerald-600 dark:text-emerald-400 font-mono">
+                      Est. profit: ${kpis.netProfitEstimateUsd.toLocaleString()}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">AI Requests &amp; Credits</p>
+                    <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-950 dark:text-white">
+                      {kpis.totalRequests.toLocaleString()}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
+                      {kpis.totalCreditsUsed.toLocaleString()} credits ·{' '}
+                      {kpis.totalTokens.toLocaleString()} tok
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Provider API Cost</p>
+                    <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-slate-950 dark:text-white">
+                      ${kpis.totalProviderCostUsd.toFixed(4)}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
+                      {kpis.activeSubscriptions} active subscriptions
+                    </p>
+                  </div>
+                </div>
+
+                {/* Usage Trend Chart */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
+                  <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white mb-4">
+                    Platform Request &amp; Credit Volume
+                  </h2>
+                  {dailyUsage.length === 0 ? (
+                    <div className="h-48 flex items-center justify-center rounded-lg border border-dashed border-slate-200 dark:border-[#1E2436] text-xs text-slate-500">
+                      No AI requests recorded yet. Live usage volume will appear here as users run prompts.
+                    </div>
+                  ) : (
+                    <div className="h-64 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={dailyUsage}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
+                          <XAxis dataKey="day" tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                          <YAxis tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: '#10131C',
+                              border: '1px solid #242B3E',
+                              borderRadius: '8px',
+                              fontSize: '12px',
+                              color: '#F1F5F9',
+                            }}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="credits"
+                            stroke="#4F6BFF"
+                            fill="#4F6BFF"
+                            fillOpacity={0.18}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+
+                {/* Model Performance Breakdown */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030]">
+                    <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                      Model Performance &amp; Cost Breakdown
+                    </h2>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                          <th className="py-3 px-4">Model</th>
+                          <th className="py-3 px-4">Provider</th>
+                          <th className="py-3 px-4 text-right">Requests</th>
+                          <th className="py-3 px-4 text-right">Credits</th>
+                          <th className="py-3 px-4 text-right">Est. API Cost</th>
+                          <th className="py-3 px-4 text-right">Avg Latency</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                        {modelBreakdown.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="py-8 px-4 text-center text-xs text-slate-500">
+                              No model usage recorded yet. Real usage metrics will appear here automatically.
+                            </td>
+                          </tr>
+                        ) : (
+                          modelBreakdown.map((m) => (
+                            <tr key={m.model_id}>
+                              <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
+                                {m.model_name}
+                              </td>
+                              <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
+                                {m.provider_slug === 'openrouter'
+                                  ? 'OpenRouter'
+                                  : m.provider_slug === 'openai'
+                                  ? 'OpenAI'
+                                  : m.provider_slug === 'deepseek'
+                                  ? 'DeepSeek'
+                                  : m.provider_slug === 'anthropic'
+                                  ? 'Anthropic'
+                                  : 'Google Gemini'}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {m.requests}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {m.credits}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                ${Number(m.cost_usd).toFixed(4)}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {Math.round(m.avg_latency_ms)} ms
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* USERS TAB */}
+            {tab === 'users' && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="admin-user-search" className="sr-only">
+                      Search users
+                    </label>
+                    <input
+                      id="admin-user-search"
+                      type="search"
+                      value={userSearch}
+                      onChange={(e) => setUserSearch(e.target.value)}
+                      placeholder="Search by email or name..."
+                      className="w-64 px-3.5 py-2 rounded-lg text-xs bg-white dark:bg-[#10131C] border border-slate-300 dark:border-[#242B3E] text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C]">
+                      {(['all', 'active', 'suspended'] as const).map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setUserFilter(f)}
+                          className={`px-3 py-1 rounded-md text-xs font-medium capitalize ${
+                            userFilter === f
+                              ? 'bg-[#4F6BFF] text-white'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {f}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadCsv(
+                          'zelora-users.csv',
+                          ['ID', 'Name', 'Email', 'Role', 'Status', 'Plan', 'Billing Cycle', 'Credits', 'Requests', 'Created At'],
+                          users.map((u) => [
+                            u.id,
+                            u.name,
+                            u.email,
+                            u.role,
+                            u.status,
+                            u.planName,
+                            u.billingCycle,
+                            u.creditsBalance,
+                            u.requestCount,
+                            u.createdAt,
+                          ])
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export CSV</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                          <th className="py-3 px-4">User</th>
+                          <th className="py-3 px-4">Role / Status</th>
+                          <th className="py-3 px-4">Plan</th>
+                          <th className="py-3 px-4 text-right">Credits</th>
+                          <th className="py-3 px-4 text-right">Requests</th>
+                          <th className="py-3 px-4 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                        {users.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="py-8 px-4 text-center text-xs text-slate-500">
+                              No registered users match this filter yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          users.map((u) => {
+                            const isOwnerOrSelf =
+                              u.id === user.id || u.email.toLowerCase() === OWNER_ADMIN_EMAIL;
+                            return (
+                              <tr key={u.id}>
+                                <td className="py-3 px-4">
+                                  <p className="font-medium text-slate-900 dark:text-white">{u.name}</p>
+                                  <p className="text-xs text-slate-500 font-mono">{u.email}</p>
+                                </td>
+                                <td className="py-3 px-4 text-xs">
+                                  <span className="font-medium capitalize">{u.role}</span>
+                                  <span className="mx-1.5 text-slate-400">·</span>
+                                  <span
+                                    className={
+                                      u.status === 'active'
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-red-600 dark:text-red-400'
+                                    }
+                                  >
+                                    {u.status}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300">
+                                  {u.planName} ({u.billingCycle})
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                  {u.creditsBalance.toLocaleString()}
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                  {u.requestCount}
+                                </td>
+                                <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleInspectUser(u)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-[#242B3E] text-xs hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                                  >
+                                    <History className="w-3 h-3" />
+                                    <span>History</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingUser(u);
+                                      setEditUserName(u.name);
+                                      setEditUserRole(u.role);
+                                      setSelectedUserPlan(u.planId);
+                                      setGrantPlanCredits(false);
+                                      setCreditDeltaInput('0');
+                                      setCreditReasonInput('Admin adjustment');
+                                      setConfirmDeleteUserId(null);
+                                    }}
+                                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-[#242B3E] text-xs hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                                  >
+                                    Manage
+                                  </button>
+                                  {!isOwnerOrSelf && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleUserStatus(u)}
+                                      className="px-2.5 py-1 rounded border border-slate-300 dark:border-[#242B3E] text-xs text-amber-600 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                                    >
+                                      {u.status === 'active' ? 'Suspend' : 'Reactivate'}
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {editingUser && (
+                  <form
+                    onSubmit={handleSaveUserEdit}
+                    className="rounded-xl border border-[#4F6BFF] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                        Manage Account: {editingUser.email}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingUser(null);
+                          setConfirmDeleteUserId(null);
+                        }}
+                        aria-label="Close user editor"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label
+                          htmlFor="edit-user-name"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                        >
+                          Full Name
+                        </label>
+                        <input
+                          id="edit-user-name"
+                          type="text"
+                          value={editUserName}
+                          onChange={(e) => setEditUserName(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="edit-user-role"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                        >
+                          Account Role
+                        </label>
+                        <select
+                          id="edit-user-role"
+                          value={editUserRole}
+                          disabled={
+                            editingUser.id === user.id ||
+                            editingUser.email.toLowerCase() === OWNER_ADMIN_EMAIL
+                          }
+                          onChange={(e) => setEditUserRole(e.target.value as 'user' | 'admin')}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs disabled:opacity-50"
+                        >
+                          <option value="user">Standard User</option>
+                          <option value="admin">Administrator</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="edit-user-plan"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                        >
+                          Subscription Plan
+                        </label>
+                        <select
+                          id="edit-user-plan"
+                          value={selectedUserPlan}
+                          onChange={(e) => setSelectedUserPlan(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        >
+                          {plans.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({p.monthlyCredits} cr/mo)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="edit-user-credits"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                        >
+                          Credit Adjustment (+/-)
+                        </label>
+                        <input
+                          id="edit-user-credits"
+                          type="number"
+                          value={creditDeltaInput}
+                          onChange={(e) => setCreditDeltaInput(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label
+                          htmlFor="edit-user-reason"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                        >
+                          Audit Note
+                        </label>
+                        <input
+                          id="edit-user-reason"
+                          type="text"
+                          value={creditReasonInput}
+                          onChange={(e) => setCreditReasonInput(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    {selectedUserPlan && selectedUserPlan !== editingUser.planId && (
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={grantPlanCredits}
+                          onChange={(e) => setGrantPlanCredits(e.target.checked)}
+                        />
+                        <span>Also grant the new plan&apos;s monthly credits immediately</span>
+                      </label>
+                    )}
+
+                    <div className="pt-3 border-t border-slate-200 dark:border-[#1E2436] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleRevokeUserSessions(editingUser.id, editingUser.email)
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>Force Logout Devices</span>
+                        </button>
+                        {editingUser.id !== user.id &&
+                          editingUser.email.toLowerCase() !== OWNER_ADMIN_EMAIL && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteUser(editingUser.id, editingUser.email)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-500/20"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>
+                                {confirmDeleteUserId === editingUser.id
+                                  ? 'Confirm Delete User'
+                                  : 'Delete User'}
+                              </span>
+                            </button>
+                          )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingUser(null);
+                            setConfirmDeleteUserId(null);
+                          }}
+                          className="px-3.5 py-2 rounded-lg text-xs text-slate-600 dark:text-slate-300"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
+                        >
+                          Apply Changes
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+
+                {inspectingUser && (
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                          Activity &amp; Credit Ledger: {inspectingUser.name}
+                        </h2>
+                        <p className="text-xs font-mono text-slate-500">{inspectingUser.email}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setInspectingUser(null)}
+                        aria-label="Close user activity panel"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    {inspectingUser.loading ? (
+                      <p className="text-xs text-slate-500 py-4">Loading usage and ledger history...</p>
+                    ) : (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        <div className="rounded-lg border border-slate-200 dark:border-[#1E2436] overflow-hidden">
+                          <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#0B0E17] border-b border-slate-200 dark:border-[#1E2436] text-xs font-semibold">
+                            Recent AI Requests ({inspectingUser.logs.length})
+                          </div>
+                          <div className="max-h-60 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#1B2030] text-xs">
+                            {inspectingUser.logs.length === 0 ? (
+                              <p className="p-4 text-slate-500">No AI requests recorded.</p>
+                            ) : (
+                              inspectingUser.logs.slice(0, 20).map((l) => (
+                                <div key={l.id} className="px-4 py-2.5 flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="font-medium truncate">{l.modelName}</p>
+                                    <p className="text-[11px] font-mono text-slate-500">
+                                      {new Date(l.createdAt).toLocaleString()} · {l.status}
+                                    </p>
+                                  </div>
+                                  <div className="text-right font-mono shrink-0">
+                                    <p>-{l.creditsUsed} cr</p>
+                                    <p className="text-[11px] text-slate-500">{l.latencyMs} ms</p>
+                                  </div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 dark:border-[#1E2436] overflow-hidden">
+                          <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#0B0E17] border-b border-slate-200 dark:border-[#1E2436] text-xs font-semibold">
+                            Credit Transactions ({inspectingUser.transactions.length})
+                          </div>
+                          <div className="max-h-60 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#1B2030] text-xs">
+                            {inspectingUser.transactions.length === 0 ? (
+                              <p className="p-4 text-slate-500">No credit transactions recorded.</p>
+                            ) : (
+                              inspectingUser.transactions.slice(0, 20).map((tx) => (
+                                <div key={tx.id} className="px-4 py-2.5 flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="font-medium truncate">{tx.description}</p>
+                                    <p className="text-[11px] font-mono text-slate-500">
+                                      {new Date(tx.createdAt).toLocaleString()} · {tx.type}
+                                    </p>
+                                  </div>
+                                  <div className="text-right font-mono shrink-0">
+                                    <p
+                                      className={
+                                        tx.amount >= 0
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : 'text-slate-700 dark:text-slate-300'
+                                      }
+                                    >
+                                      {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} cr
+                                    </p>
+                                    <p className="text-[11px] text-slate-500">
+                                      Bal: {tx.balanceAfter}
+                                    </p>
+                                  </div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* PROVIDERS TAB */}
+            {tab === 'providers' && (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-4 text-xs text-slate-600 dark:text-slate-300">
+                  Provider API keys are strictly managed via server-side environment secrets (never stored in browser state or entered via web forms). Toggle routing, test live connectivity, and adjust timeouts or rate limits below.
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {providers.map((prov) => {
+                    const testState = providerTestResults[prov.id];
+                    return (
+                      <div
+                        key={prov.id}
+                        className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 space-y-3"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <h3 className="font-display text-base font-semibold text-slate-950 dark:text-white">
+                              {prov.name}
+                            </h3>
+                            <p className="text-xs font-mono text-slate-500 truncate">{prov.baseUrl}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleProvider(prov)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium shrink-0 ${
+                              prov.isActive
+                                ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-200 dark:bg-[#1B2234] text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {prov.isActive ? 'Enabled' : 'Disabled'}
+                          </button>
+                        </div>
+                        <div className="text-xs text-slate-600 dark:text-slate-400 font-mono space-y-1">
+                          <p>
+                            Server Secret ({prov.envKeyName}):{' '}
+                            <span
+                              className={
+                                prov.isConfigured
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }
+                            >
+                              {prov.isConfigured ? 'Configured in server env' : 'Not set in server env'}
+                            </span>
+                          </p>
+                          <p>
+                            Rate limit: {prov.rateLimitRpm} RPM · Max retries: {prov.maxRetries} ·
+                            Timeout: {prov.timeoutMs / 1000}s
+                          </p>
+                        </div>
+
+                        {testState && !testState.loading && (
+                          <div
+                            className={`rounded-lg px-3 py-2 text-xs ${
+                              testState.ok
+                                ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20'
+                                : 'bg-red-500/10 text-red-700 dark:text-red-300 border border-red-500/20'
+                            }`}
+                          >
+                            {testState.message}
+                            {typeof testState.latencyMs === 'number' && ` (${testState.latencyMs} ms)`}
+                          </div>
+                        )}
+
+                        <div className="pt-1 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={testState?.loading}
+                            onClick={() => void handleTestProvider(prov)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C] disabled:opacity-50"
+                          >
+                            <Wifi className="w-3.5 h-3.5" />
+                            <span>{testState?.loading ? 'Testing...' : 'Test Connection'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingProvider({ ...prov })}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            <span>Configure</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {editingProvider && (
+                  <form
+                    onSubmit={handleSaveProviderConfig}
+                    className="rounded-xl border border-[#4F6BFF] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-sm font-semibold">
+                        Configure Provider: {editingProvider.name}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setEditingProvider(null)}
+                        aria-label="Close provider editor"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="md:col-span-2">
+                        <label htmlFor="ep-url" className="block text-xs mb-1 text-slate-500">
+                          HTTPS Base URL
+                        </label>
+                        <input
+                          id="ep-url"
+                          type="url"
+                          required
+                          value={editingProvider.baseUrl}
+                          onChange={(e) =>
+                            setEditingProvider({ ...editingProvider, baseUrl: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-rpm" className="block text-xs mb-1 text-slate-500">
+                          Rate Limit (RPM)
+                        </label>
+                        <input
+                          id="ep-rpm"
+                          type="number"
+                          min={1}
+                          max={10000}
+                          value={editingProvider.rateLimitRpm}
+                          onChange={(e) =>
+                            setEditingProvider({
+                              ...editingProvider,
+                              rateLimitRpm: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-retries" className="block text-xs mb-1 text-slate-500">
+                          Max Retries (0–5)
+                        </label>
+                        <input
+                          id="ep-retries"
+                          type="number"
+                          min={0}
+                          max={5}
+                          value={editingProvider.maxRetries}
+                          onChange={(e) =>
+                            setEditingProvider({
+                              ...editingProvider,
+                              maxRetries: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-timeout" className="block text-xs mb-1 text-slate-500">
+                          Timeout (ms, 5000–120000)
+                        </label>
+                        <input
+                          id="ep-timeout"
+                          type="number"
+                          min={5000}
+                          max={120000}
+                          step={1000}
+                          value={editingProvider.timeoutMs}
+                          onChange={(e) =>
+                            setEditingProvider({
+                              ...editingProvider,
+                              timeoutMs: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingProvider(null)}
+                        className="px-3.5 py-2 text-xs text-slate-500"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
+                      >
+                        Save Provider Config
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* MODELS TAB */}
+            {tab === 'models' && (
+              <div className="space-y-4">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddModel((v) => !v);
+                      setEditingModel(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add AI Model</span>
+                  </button>
+                </div>
+
+                {showAddModel && (
+                  <form
+                    onSubmit={handleCreateModel}
+                    className="rounded-xl border border-[#4F6BFF] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                        Register New AI Model
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddModel(false)}
+                        aria-label="Close new model form"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label htmlFor="nm-prov" className="block text-xs mb-1 text-slate-500">
+                          Provider
+                        </label>
+                        <select
+                          id="nm-prov"
+                          value={newModel.providerId}
+                          onChange={(e) => setNewModel({ ...newModel, providerId: e.target.value })}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        >
+                          {providers.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="nm-key" className="block text-xs mb-1 text-slate-500">
+                          Provider Model ID
+                        </label>
+                        <input
+                          id="nm-key"
+                          required
+                          value={newModel.modelKey}
+                          onChange={(e) => setNewModel({ ...newModel, modelKey: e.target.value })}
+                          placeholder="e.g. gpt-4o-mini"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-name" className="block text-xs mb-1 text-slate-500">
+                          Display Name
+                        </label>
+                        <input
+                          id="nm-name"
+                          required
+                          value={newModel.displayName}
+                          onChange={(e) => setNewModel({ ...newModel, displayName: e.target.value })}
+                          placeholder="e.g. GPT-4o Mini"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label htmlFor="nm-desc" className="block text-xs mb-1 text-slate-500">
+                          Description
+                        </label>
+                        <input
+                          id="nm-desc"
+                          value={newModel.description}
+                          onChange={(e) => setNewModel({ ...newModel, description: e.target.value })}
+                          placeholder="Short capability summary shown in Explore"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-base" className="block text-xs mb-1 text-slate-500">
+                          Base Credits
+                        </label>
+                        <input
+                          id="nm-base"
+                          type="number"
+                          min={0}
+                          value={newModel.creditCostBase}
+                          onChange={(e) =>
+                            setNewModel({ ...newModel, creditCostBase: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-1k" className="block text-xs mb-1 text-slate-500">
+                          Credits / 1K Tokens
+                        </label>
+                        <input
+                          id="nm-1k"
+                          type="number"
+                          min={0}
+                          step="0.1"
+                          value={newModel.creditCostPer1kTokens}
+                          onChange={(e) =>
+                            setNewModel({
+                              ...newModel,
+                              creditCostPer1kTokens: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-tier" className="block text-xs mb-1 text-slate-500">
+                          Min Plan Tier (0=Free, 2=Pro)
+                        </label>
+                        <input
+                          id="nm-tier"
+                          type="number"
+                          min={0}
+                          max={3}
+                          value={newModel.minPlanTier}
+                          onChange={(e) =>
+                            setNewModel({ ...newModel, minPlanTier: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-incost" className="block text-xs mb-1 text-slate-500">
+                          API Input Cost ($/1M tok)
+                        </label>
+                        <input
+                          id="nm-incost"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={newModel.providerInputCostPer1m}
+                          onChange={(e) =>
+                            setNewModel({
+                              ...newModel,
+                              providerInputCostPer1m: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-outcost" className="block text-xs mb-1 text-slate-500">
+                          API Output Cost ($/1M tok)
+                        </label>
+                        <input
+                          id="nm-outcost"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={newModel.providerOutputCostPer1m}
+                          onChange={(e) =>
+                            setNewModel({
+                              ...newModel,
+                              providerOutputCostPer1m: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="nm-maxout" className="block text-xs mb-1 text-slate-500">
+                          Max Output Tokens
+                        </label>
+                        <input
+                          id="nm-maxout"
+                          type="number"
+                          min={256}
+                          value={newModel.maxOutputTokens}
+                          onChange={(e) =>
+                            setNewModel({ ...newModel, maxOutputTokens: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-xs text-slate-500 mb-2">Capabilities</p>
+                      <div className="flex flex-wrap gap-3">
+                        {ALL_CAPABILITIES.map((cap) => {
+                          const checked = newModel.capabilities.includes(cap);
+                          return (
+                            <label key={cap} className="inline-flex items-center gap-1.5 text-xs capitalize">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const next = e.target.checked
+                                    ? [...newModel.capabilities, cap]
+                                    : newModel.capabilities.filter((c) => c !== cap);
+                                  setNewModel({ ...newModel, capabilities: next });
+                                }}
+                              />
+                              <span>{cap}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAddModel(false)}
+                        className="px-3.5 py-2 text-xs text-slate-500"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF]"
+                      >
+                        Create Model
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {editingModel && (
+                  <form
+                    onSubmit={handleSaveModelEdit}
+                    className="rounded-xl border border-[#4F6BFF] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                        Edit AI Model: {editingModel.displayName}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setEditingModel(null)}
+                        aria-label="Close model editor"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label htmlFor="em-prov" className="block text-xs mb-1 text-slate-500">
+                          Provider
+                        </label>
+                        <select
+                          id="em-prov"
+                          value={editingModel.providerId}
+                          onChange={(e) =>
+                            setEditingModel({ ...editingModel, providerId: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        >
+                          {providers.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="em-key" className="block text-xs mb-1 text-slate-500">
+                          Provider Model ID
+                        </label>
+                        <input
+                          id="em-key"
+                          required
+                          value={editingModel.modelKey}
+                          onChange={(e) =>
+                            setEditingModel({ ...editingModel, modelKey: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-name" className="block text-xs mb-1 text-slate-500">
+                          Display Name
+                        </label>
+                        <input
+                          id="em-name"
+                          required
+                          value={editingModel.displayName}
+                          onChange={(e) =>
+                            setEditingModel({ ...editingModel, displayName: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label htmlFor="em-desc" className="block text-xs mb-1 text-slate-500">
+                          Description
+                        </label>
+                        <input
+                          id="em-desc"
+                          value={editingModel.description}
+                          onChange={(e) =>
+                            setEditingModel({ ...editingModel, description: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-base" className="block text-xs mb-1 text-slate-500">
+                          Base Credits
+                        </label>
+                        <input
+                          id="em-base"
+                          type="number"
+                          min={0}
+                          value={editingModel.creditCostBase}
+                          onChange={(e) =>
+                            setEditingModel({
+                              ...editingModel,
+                              creditCostBase: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-1k" className="block text-xs mb-1 text-slate-500">
+                          Credits / 1K Tokens
+                        </label>
+                        <input
+                          id="em-1k"
+                          type="number"
+                          min={0}
+                          step="0.1"
+                          value={editingModel.creditCostPer1kTokens}
+                          onChange={(e) =>
+                            setEditingModel({
+                              ...editingModel,
+                              creditCostPer1kTokens: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-tier" className="block text-xs mb-1 text-slate-500">
+                          Min Plan Tier (0–3)
+                        </label>
+                        <input
+                          id="em-tier"
+                          type="number"
+                          min={0}
+                          max={3}
+                          value={editingModel.minPlanTier}
+                          onChange={(e) =>
+                            setEditingModel({
+                              ...editingModel,
+                              minPlanTier: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-incost" className="block text-xs mb-1 text-slate-500">
+                          API Input Cost ($/1M tok)
+                        </label>
+                        <input
+                          id="em-incost"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={editingModel.providerInputCostPer1m}
+                          onChange={(e) =>
+                            setEditingModel({
+                              ...editingModel,
+                              providerInputCostPer1m: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-outcost" className="block text-xs mb-1 text-slate-500">
+                          API Output Cost ($/1M tok)
+                        </label>
+                        <input
+                          id="em-outcost"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={editingModel.providerOutputCostPer1m}
+                          onChange={(e) =>
+                            setEditingModel({
+                              ...editingModel,
+                              providerOutputCostPer1m: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="em-maxout" className="block text-xs mb-1 text-slate-500">
+                          Max Output Tokens
+                        </label>
+                        <input
+                          id="em-maxout"
+                          type="number"
+                          min={256}
+                          value={editingModel.maxOutputTokens}
+                          onChange={(e) =>
+                            setEditingModel({
+                              ...editingModel,
+                              maxOutputTokens: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <p className="text-xs text-slate-500 mb-2">Capabilities</p>
+                        <div className="flex flex-wrap gap-3">
+                          {ALL_CAPABILITIES.map((cap) => {
+                            const checked = editingModel.capabilities.includes(cap);
+                            return (
+                              <label key={cap} className="inline-flex items-center gap-1.5 text-xs capitalize">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const next = e.target.checked
+                                      ? [...editingModel.capabilities, cap]
+                                      : editingModel.capabilities.filter((c) => c !== cap);
+                                    setEditingModel({ ...editingModel, capabilities: next });
+                                  }}
+                                />
+                                <span>{cap}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={editingModel.isActive}
+                          onChange={(e) =>
+                            setEditingModel({ ...editingModel, isActive: e.target.checked })
+                          }
+                        />
+                        <span>Model active</span>
+                      </label>
+                    </div>
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingModel(null)}
+                        className="px-3.5 py-2 text-xs text-slate-500"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
+                      >
+                        Save Model Changes
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                          <th className="py-3 px-4">Model</th>
+                          <th className="py-3 px-4">Provider</th>
+                          <th className="py-3 px-4 text-right">Credit Cost</th>
+                          <th className="py-3 px-4 text-right">Min Tier</th>
+                          <th className="py-3 px-4 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                        {models.map((m) => (
+                          <tr key={m.id}>
+                            <td className="py-3 px-4">
+                              <p className="font-medium text-slate-900 dark:text-white">
+                                {m.displayName}
+                              </p>
+                              <p className="text-xs font-mono text-slate-500">
+                                {m.modelKey} · {m.capabilities.join(', ')}
+                              </p>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
+                              {m.providerName}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                              {m.creditCostBase} + {m.creditCostPer1kTokens}/1k
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                              Tier {m.minPlanTier}
+                            </td>
+                            <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleModel(m)}
+                                className={`px-2.5 py-1 rounded text-xs font-medium ${
+                                  m.isActive
+                                    ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-slate-200 dark:bg-[#1B2234] text-slate-500'
+                                }`}
+                              >
+                                {m.isActive ? 'Active' : 'Disabled'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingModel({ ...m, capabilities: [...m.capabilities] });
+                                  setShowAddModel(false);
+                                  setConfirmDeleteModelId(null);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-[#242B3E] text-xs hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteModel(m)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-200 dark:border-red-500/30 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{confirmDeleteModelId === m.id ? 'Confirm' : 'Delete'}</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* PLANS TAB */}
+            {tab === 'plans' && (
+              <div className="space-y-5">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddPlan((v) => !v);
+                      setEditingPlan(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Create Plan</span>
+                  </button>
+                </div>
+
+                {showAddPlan && (
+                  <form
+                    onSubmit={handleCreatePlan}
+                    className="rounded-xl border border-[#4F6BFF] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-sm font-semibold">
+                        Create Subscription Plan
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddPlan(false)}
+                        aria-label="Close new plan form"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label htmlFor="np-slug" className="block text-xs mb-1 text-slate-500">
+                          Slug (lowercase)
+                        </label>
+                        <input
+                          id="np-slug"
+                          required
+                          value={newPlan.slug}
+                          onChange={(e) => setNewPlan({ ...newPlan, slug: e.target.value })}
+                          placeholder="e.g. team"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-name" className="block text-xs mb-1 text-slate-500">
+                          Plan Name
+                        </label>
+                        <input
+                          id="np-name"
+                          required
+                          value={newPlan.name}
+                          onChange={(e) => setNewPlan({ ...newPlan, name: e.target.value })}
+                          placeholder="e.g. Team"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-tier" className="block text-xs mb-1 text-slate-500">
+                          Tier Level (0–5)
+                        </label>
+                        <input
+                          id="np-tier"
+                          type="number"
+                          min={0}
+                          max={5}
+                          value={newPlan.tierLevel}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, tierLevel: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label htmlFor="np-aud" className="block text-xs mb-1 text-slate-500">
+                          Target Audience
+                        </label>
+                        <input
+                          id="np-aud"
+                          value={newPlan.targetAudience}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, targetAudience: e.target.value })
+                          }
+                          placeholder="e.g. Growing teams and studios"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-mprice" className="block text-xs mb-1 text-slate-500">
+                          Monthly Price (USD)
+                        </label>
+                        <input
+                          id="np-mprice"
+                          type="number"
+                          min={0}
+                          value={newPlan.monthlyPriceUsd}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, monthlyPriceUsd: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-yprice" className="block text-xs mb-1 text-slate-500">
+                          Yearly Price (USD)
+                        </label>
+                        <input
+                          id="np-yprice"
+                          type="number"
+                          min={0}
+                          value={newPlan.yearlyPriceUsd}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, yearlyPriceUsd: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-credits" className="block text-xs mb-1 text-slate-500">
+                          Monthly Credits
+                        </label>
+                        <input
+                          id="np-credits"
+                          type="number"
+                          min={0}
+                          value={newPlan.monthlyCredits}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, monthlyCredits: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-file" className="block text-xs mb-1 text-slate-500">
+                          Max File Upload (MB)
+                        </label>
+                        <input
+                          id="np-file"
+                          type="number"
+                          min={1}
+                          value={newPlan.maxFileSizeMb}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, maxFileSizeMb: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-req" className="block text-xs mb-1 text-slate-500">
+                          Daily Request Limit
+                        </label>
+                        <input
+                          id="np-req"
+                          type="number"
+                          min={1}
+                          value={newPlan.dailyRequestLimit}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, dailyRequestLimit: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="np-maxout" className="block text-xs mb-1 text-slate-500">
+                          Max Output Tokens
+                        </label>
+                        <input
+                          id="np-maxout"
+                          type="number"
+                          min={256}
+                          value={newPlan.maxOutputTokens}
+                          onChange={(e) =>
+                            setNewPlan({ ...newPlan, maxOutputTokens: Number(e.target.value) })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label htmlFor="np-features" className="block text-xs mb-1 text-slate-500">
+                          Feature Bullets (one per line)
+                        </label>
+                        <textarea
+                          id="np-features"
+                          rows={3}
+                          value={newPlan.featuresText}
+                          onChange={(e) => setNewPlan({ ...newPlan, featuresText: e.target.value })}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAddPlan(false)}
+                        className="px-3.5 py-2 text-xs text-slate-500"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF]"
+                      >
+                        Create Plan
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {plans.map((p) => (
+                    <div
+                      key={p.id}
+                      className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 flex flex-col justify-between"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                            {p.name}
+                          </h3>
+                          <span className="text-xs font-mono text-slate-500">
+                            {p.isActive ? 'Active' : 'Hidden'}
+                          </span>
+                        </div>
+                        <p className="mt-2 font-mono text-xl font-bold tabular-nums">
+                          ${p.monthlyPriceUsd}/mo · ${p.yearlyPriceUsd}/yr
+                        </p>
+                        <p className="mt-1 text-xs font-mono text-slate-500 tabular-nums">
+                          {p.monthlyCredits.toLocaleString()} credits · {p.maxFileSizeMb} MB ·{' '}
+                          {p.dailyRequestLimit} req/day
+                        </p>
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Tier {p.tierLevel} ·{' '}
+                          {p.allowedModelIds.includes('*')
+                            ? 'All models'
+                            : `${p.allowedModelIds.length} allowed model(s)`}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingPlan({
+                            ...p,
+                            allowedModelIds: [...p.allowedModelIds],
+                            features: [...p.features],
+                          });
+                          setEditingPlanFeaturesText(p.features.join('\n'));
+                          setShowAddPlan(false);
+                        }}
+                        className="mt-5 w-full py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                      >
+                        Configure Plan
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {editingPlan && (
+                  <form
+                    onSubmit={handleSavePlan}
+                    className="rounded-xl border border-[#4F6BFF] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-sm font-semibold">
+                        Edit Subscription Plan: {editingPlan.name}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setEditingPlan(null)}
+                        aria-label="Close plan editor"
+                      >
+                        <X className="w-4 h-4 text-slate-400" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label htmlFor="ep-name" className="block text-xs mb-1 text-slate-500">
+                          Plan Name
+                        </label>
+                        <input
+                          id="ep-name"
+                          value={editingPlan.name}
+                          onChange={(e) => setEditingPlan({ ...editingPlan, name: e.target.value })}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-aud" className="block text-xs mb-1 text-slate-500">
+                          Target Audience
+                        </label>
+                        <input
+                          id="ep-aud"
+                          value={editingPlan.targetAudience}
+                          onChange={(e) =>
+                            setEditingPlan({ ...editingPlan, targetAudience: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-tier" className="block text-xs mb-1 text-slate-500">
+                          Tier Level (0–5)
+                        </label>
+                        <input
+                          id="ep-tier"
+                          type="number"
+                          min={0}
+                          max={5}
+                          value={editingPlan.tierLevel}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              tierLevel: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-mprice" className="block text-xs mb-1 text-slate-500">
+                          Monthly Price (USD)
+                        </label>
+                        <input
+                          id="ep-mprice"
+                          type="number"
+                          value={editingPlan.monthlyPriceUsd}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              monthlyPriceUsd: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-yprice" className="block text-xs mb-1 text-slate-500">
+                          Yearly Price (USD)
+                        </label>
+                        <input
+                          id="ep-yprice"
+                          type="number"
+                          value={editingPlan.yearlyPriceUsd}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              yearlyPriceUsd: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-credits" className="block text-xs mb-1 text-slate-500">
+                          Monthly Credits
+                        </label>
+                        <input
+                          id="ep-credits"
+                          type="number"
+                          value={editingPlan.monthlyCredits}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              monthlyCredits: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-file" className="block text-xs mb-1 text-slate-500">
+                          Max File Upload (MB)
+                        </label>
+                        <input
+                          id="ep-file"
+                          type="number"
+                          value={editingPlan.maxFileSizeMb}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              maxFileSizeMb: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-req" className="block text-xs mb-1 text-slate-500">
+                          Daily Request Limit
+                        </label>
+                        <input
+                          id="ep-req"
+                          type="number"
+                          value={editingPlan.dailyRequestLimit}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              dailyRequestLimit: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ep-maxout" className="block text-xs mb-1 text-slate-500">
+                          Max Output Tokens
+                        </label>
+                        <input
+                          id="ep-maxout"
+                          type="number"
+                          value={editingPlan.maxOutputTokens}
+                          onChange={(e) =>
+                            setEditingPlan({
+                              ...editingPlan,
+                              maxOutputTokens: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label htmlFor="ep-features" className="block text-xs mb-1 text-slate-500">
+                          Feature List (one per line)
+                        </label>
+                        <textarea
+                          id="ep-features"
+                          rows={3}
+                          value={editingPlanFeaturesText}
+                          onChange={(e) => setEditingPlanFeaturesText(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#1E2436]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="inline-flex items-center gap-2 text-xs font-medium">
+                          <input
+                            type="checkbox"
+                            checked={editingPlan.allowedModelIds.includes('*')}
+                            onChange={(e) =>
+                              setEditingPlan({
+                                ...editingPlan,
+                                allowedModelIds: e.target.checked
+                                  ? ['*']
+                                  : models.filter((m) => m.isActive).map((m) => m.id),
+                              })
+                            }
+                          />
+                          <span>Allow all active models (*)</span>
+                        </label>
+                        <label className="inline-flex items-center gap-2 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={editingPlan.isActive}
+                            onChange={(e) =>
+                              setEditingPlan({ ...editingPlan, isActive: e.target.checked })
+                            }
+                          />
+                          <span>Plan visible &amp; active</span>
+                        </label>
+                      </div>
+
+                      {!editingPlan.allowedModelIds.includes('*') && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                          {models.map((m) => {
+                            const checked = editingPlan.allowedModelIds.includes(m.id);
+                            return (
+                              <label
+                                key={m.id}
+                                className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const next = e.target.checked
+                                      ? [...editingPlan.allowedModelIds, m.id]
+                                      : editingPlan.allowedModelIds.filter((id) => id !== m.id);
+                                    setEditingPlan({ ...editingPlan, allowedModelIds: next });
+                                  }}
+                                />
+                                <span className="truncate">{m.displayName}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingPlan(null)}
+                        className="px-3.5 py-2 text-xs text-slate-500"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF]"
+                      >
+                        Save Plan
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* FINANCIALS TAB */}
+            {tab === 'financials' && (
+              <div className="space-y-6">
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
+                      <h2 className="font-display text-sm font-semibold">
+                        Payment Transactions ({payments.length})
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadCsv(
+                          'zelora-payments.csv',
+                          ['Date', 'User Email', 'Plan', 'Billing Cycle', 'Gateway', 'Amount USD', 'Status'],
+                          payments.map((p) => [
+                            p.createdAt,
+                            p.userEmail || '',
+                            p.planName || '',
+                            p.billingCycle,
+                            p.gateway,
+                            p.amountUsd.toFixed(2),
+                            p.status,
+                          ])
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export CSV</span>
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                          <th className="py-3 px-4">Date</th>
+                          <th className="py-3 px-4">User</th>
+                          <th className="py-3 px-4">Plan</th>
+                          <th className="py-3 px-4">Gateway</th>
+                          <th className="py-3 px-4 text-right">Amount</th>
+                          <th className="py-3 px-4 text-right">Status</th>
+                          <th className="py-3 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                        {payments.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 px-4 text-center text-xs text-slate-500">
+                              No payment transactions recorded yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          payments.map((p) => (
+                            <tr key={p.id}>
+                              <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums">
+                                {new Date(p.createdAt).toLocaleDateString()}
+                              </td>
+                              <td className="py-3 px-4 text-xs font-mono">{p.userEmail}</td>
+                              <td className="py-3 px-4 text-xs">
+                                {p.planName} ({p.billingCycle})
+                              </td>
+                              <td className="py-3 px-4 text-xs font-mono uppercase">{p.gateway}</td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                ${p.amountUsd.toFixed(2)}
+                              </td>
+                              <td className="py-3 px-4 text-right text-xs font-mono">{p.status}</td>
+                              <td className="py-3 px-4 text-right">
+                                {p.status === 'verified' && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await api.adminUpdatePayment(p.id, 'refunded');
+                                        flashNotice(`Marked payment ${p.id} as refunded.`);
+                                        void loadTabData();
+                                      } catch (err) {
+                                        setError(
+                                          err instanceof Error ? err.message : 'Failed to refund payment.'
+                                        );
+                                      }
+                                    }}
+                                    className="text-xs text-amber-600 dark:text-amber-400 hover:underline"
+                                  >
+                                    Mark Refunded
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030]">
+                    <h2 className="font-display text-sm font-semibold">
+                      Subscriptions Ledger ({subscriptions.length})
+                    </h2>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                          <th className="py-3 px-4">Subscriber</th>
+                          <th className="py-3 px-4">Plan</th>
+                          <th className="py-3 px-4">Gateway</th>
+                          <th className="py-3 px-4">Status</th>
+                          <th className="py-3 px-4 text-right">Period End</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                        {subscriptions.length === 0 ? (
+                          <tr>
+                            <td colSpan={5} className="py-8 px-4 text-center text-xs text-slate-500">
+                              No subscriptions recorded yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          subscriptions.map((s) => (
+                            <tr key={s.id}>
+                              <td className="py-3 px-4 text-xs font-mono">{s.userEmail}</td>
+                              <td className="py-3 px-4 text-xs">
+                                {s.planName} ({s.billingCycle})
+                              </td>
+                              <td className="py-3 px-4 text-xs uppercase font-mono">{s.gateway}</td>
+                              <td className="py-3 px-4 text-xs">{s.status}</td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {new Date(s.currentPeriodEnd).toLocaleDateString()}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* USAGE LOGS TAB */}
+            {tab === 'usage' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="admin-usage-search" className="sr-only">
+                      Search usage logs
+                    </label>
+                    <input
+                      id="admin-usage-search"
+                      type="search"
+                      value={usageSearch}
+                      onChange={(e) => setUsageSearch(e.target.value)}
+                      placeholder="Filter by user email, model, or error..."
+                      className="w-64 px-3.5 py-2 rounded-lg text-xs bg-white dark:bg-[#10131C] border border-slate-300 dark:border-[#242B3E] text-slate-900 dark:text-slate-100"
+                    />
+                    <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C]">
+                      {(['all', 'success', 'error'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setUsageStatusFilter(st)}
+                          className={`px-3 py-1 rounded-md text-xs font-medium capitalize ${
+                            usageStatusFilter === st
+                              ? 'bg-[#4F6BFF] text-white'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void loadTabData()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Refresh</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadCsv(
+                          'zelora-usage-logs.csv',
+                          ['Timestamp', 'User', 'Model', 'Mode', 'Status', 'Input Tokens', 'Output Tokens', 'Credits', 'Est. Cost USD', 'Latency ms', 'Error'],
+                          usageLogs.map((l) => [
+                            l.createdAt,
+                            l.userEmail || '',
+                            l.modelName || '',
+                            l.mode,
+                            l.status,
+                            l.inputTokens,
+                            l.outputTokens,
+                            l.creditsUsed,
+                            l.estimatedCostUsd.toFixed(5),
+                            l.latencyMs,
+                            l.errorMessage || '',
+                          ])
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export CSV</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030]">
+                    <h2 className="font-display text-sm font-semibold">
+                      Global AI Request &amp; Cost Telemetry ({usageLogs.length})
+                    </h2>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                          <th className="py-3 px-4">Timestamp</th>
+                          <th className="py-3 px-4">User</th>
+                          <th className="py-3 px-4">Model</th>
+                          <th className="py-3 px-4">Status</th>
+                          <th className="py-3 px-4 text-right">Tokens</th>
+                          <th className="py-3 px-4 text-right">Credits</th>
+                          <th className="py-3 px-4 text-right">Est. Cost</th>
+                          <th className="py-3 px-4 text-right">Latency</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                        {usageLogs.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="py-8 px-4 text-center text-xs text-slate-500">
+                              No AI requests match this filter yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          usageLogs.map((l) => (
+                            <tr key={l.id}>
+                              <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                                {new Date(l.createdAt).toLocaleString()}
+                              </td>
+                              <td className="py-3 px-4 text-xs font-mono">{l.userEmail}</td>
+                              <td className="py-3 px-4 text-xs font-medium">{l.modelName}</td>
+                              <td className="py-3 px-4 text-xs">
+                                <span
+                                  className={
+                                    l.status === 'success'
+                                      ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                                      : 'font-medium text-red-600 dark:text-red-400'
+                                  }
+                                  title={l.errorMessage || undefined}
+                                >
+                                  {l.status}
+                                </span>
+                                {l.errorMessage && (
+                                  <p className="text-[11px] text-red-500 dark:text-red-400 truncate max-w-[200px]">
+                                    {l.errorMessage}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {(l.inputTokens + l.outputTokens).toLocaleString()}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {l.creditsUsed}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                ${l.estimatedCostUsd.toFixed(5)}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                                {l.latencyMs} ms
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* SETTINGS & AUDIT LOGS TAB */}
+            {tab === 'settings' && settings && (
+              <div className="space-y-6">
+                <form
+                  onSubmit={handleSaveSettings}
+                  className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-6"
+                >
+                  <div>
+                    <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                      Platform Branding, Feature Controls &amp; AI Defaults
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500">
+                      All switches below take effect immediately across the public app and AI API endpoints.
+                    </p>
+                  </div>
+
+                  {/* Branding & Defaults */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <label htmlFor="sys-name" className="block text-xs mb-1 text-slate-500">
+                        Website Name
+                      </label>
+                      <input
+                        id="sys-name"
+                        value={settings.siteName}
+                        onChange={(e) => setSettings({ ...settings, siteName: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="sys-email" className="block text-xs mb-1 text-slate-500">
+                        Support Email
+                      </label>
+                      <input
+                        id="sys-email"
+                        type="email"
+                        value={settings.supportEmail}
+                        onChange={(e) => setSettings({ ...settings, supportEmail: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label htmlFor="sys-tagline" className="block text-xs mb-1 text-slate-500">
+                        Tagline
+                      </label>
+                      <input
+                        id="sys-tagline"
+                        value={settings.tagline}
+                        onChange={(e) => setSettings({ ...settings, tagline: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="sys-credits" className="block text-xs mb-1 text-slate-500">
+                        Default Free Signup Credits
+                      </label>
+                      <input
+                        id="sys-credits"
+                        type="number"
+                        min={0}
+                        value={settings.defaultFreeCredits}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            defaultFreeCredits: Number(e.target.value),
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="sys-default-model" className="block text-xs mb-1 text-slate-500">
+                        Default Model for New Users
+                      </label>
+                      <select
+                        id="sys-default-model"
+                        value={settings.defaultNewUserModelId}
+                        onChange={(e) =>
+                          setSettings({ ...settings, defaultNewUserModelId: e.target.value })
+                        }
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                      >
+                        {models
+                          .filter((m) => m.isActive && isChatCapableModel(m))
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.displayName}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Maintenance & Announcement */}
+                  <div className="pt-4 border-t border-slate-200 dark:border-[#1E2436] space-y-4">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      Access, Maintenance &amp; Global Announcement
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-6">
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.allowRegistration}
+                          onChange={(e) =>
+                            setSettings({ ...settings, allowRegistration: e.target.checked })
+                          }
+                        />
+                        <span>Allow public registration</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-amber-700 dark:text-amber-300">
+                        <input
+                          type="checkbox"
+                          checked={settings.maintenanceMode}
+                          onChange={(e) =>
+                            setSettings({ ...settings, maintenanceMode: e.target.checked })
+                          }
+                        />
+                        <span>Maintenance mode (blocks non-admins)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.announcementEnabled}
+                          onChange={(e) =>
+                            setSettings({ ...settings, announcementEnabled: e.target.checked })
+                          }
+                        />
+                        <span>Show global announcement banner</span>
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label htmlFor="sys-maint-msg" className="block text-xs mb-1 text-slate-500">
+                          Maintenance Screen Message
+                        </label>
+                        <input
+                          id="sys-maint-msg"
+                          value={settings.maintenanceMessage}
+                          onChange={(e) =>
+                            setSettings({ ...settings, maintenanceMessage: e.target.value })
+                          }
+                          placeholder="We are upgrading our AI servers. Back in a few minutes."
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="sys-ann-text" className="block text-xs mb-1 text-slate-500">
+                          Announcement Banner Text
+                        </label>
+                        <input
+                          id="sys-ann-text"
+                          value={settings.announcementText}
+                          onChange={(e) =>
+                            setSettings({ ...settings, announcementText: e.target.value })
+                          }
+                          placeholder="New free AI models are now live across all accounts!"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Feature Kill-Switches & Guest Limits */}
+                  <div className="pt-4 border-t border-slate-200 dark:border-[#1E2436] space-y-4">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      Feature Kill-Switches &amp; Guest Controls
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.guestChatEnabled}
+                          onChange={(e) =>
+                            setSettings({ ...settings, guestChatEnabled: e.target.checked })
+                          }
+                        />
+                        <span>Guest trial chats enabled</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.voiceChatEnabled}
+                          onChange={(e) =>
+                            setSettings({ ...settings, voiceChatEnabled: e.target.checked })
+                          }
+                        />
+                        <span>Voice chat &amp; dictation</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.fileUploadEnabled}
+                          onChange={(e) =>
+                            setSettings({ ...settings, fileUploadEnabled: e.target.checked })
+                          }
+                        />
+                        <span>File &amp; document uploads</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.imageStudioEnabled}
+                          onChange={(e) =>
+                            setSettings({ ...settings, imageStudioEnabled: e.target.checked })
+                          }
+                        />
+                        <span>Image Generation Studio</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={settings.videoStudioEnabled}
+                          onChange={(e) =>
+                            setSettings({ ...settings, videoStudioEnabled: e.target.checked })
+                          }
+                        />
+                        <span>Video Generation Studio</span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="sys-guest-limit" className="text-xs text-slate-500 shrink-0">
+                          Guest chat limit:
+                        </label>
+                        <input
+                          id="sys-guest-limit"
+                          type="number"
+                          min={0}
+                          max={50}
+                          value={settings.guestChatLimit}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              guestChatLimit: Math.max(0, Math.min(50, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-20 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-2.5 py-1.5 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Global AI System Prompt & Secret Portal URL */}
+                  <div className="pt-4 border-t border-slate-200 dark:border-[#1E2436] space-y-4">
+                    <div>
+                      <label htmlFor="sys-global-prompt" className="block text-xs mb-1 text-slate-500">
+                        Global AI System Prompt (applied automatically to all AI chats)
+                      </label>
+                      <textarea
+                        id="sys-global-prompt"
+                        rows={3}
+                        value={settings.globalSystemPrompt}
+                        onChange={(e) =>
+                          setSettings({ ...settings, globalSystemPrompt: e.target.value })
+                        }
+                        placeholder="Optional global instructions, tone guidelines, or safety rules appended to every chat..."
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                      />
+                    </div>
+
+                    <div className="max-w-md">
+                      <label htmlFor="sys-portal-path" className="block text-xs mb-1 text-slate-500">
+                        Secret Admin Portal URL
+                      </label>
+                      <input
+                        id="sys-portal-path"
+                        value={settings.adminPortalPath ?? '/zelora-admin'}
+                        onChange={(e) =>
+                          setSettings({ ...settings, adminPortalPath: e.target.value })
+                        }
+                        placeholder="/zelora-admin"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Customize to hide the login page (e.g. <span className="font-mono">/ops-panel-92</span>). Old URLs automatically fall back to the public workspace.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
+                  >
+                    Save System Settings
+                  </button>
+                </form>
+
+                {/* ADMIN PORTAL SECURITY & 2FA CENTER */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-[#4F6BFF]/10 text-[#4F6BFF] flex items-center justify-center">
+                        <ShieldCheck className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                          Admin Portal Security &amp; 2FA
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          Brute-force lockout (5 attempts / 15 min), strict rate limits, and {securityInfo?.sessionTimeoutHours ?? 4}-hour admin session expiry are always active.
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium ${
+                        securityInfo?.totpEnabled
+                          ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      2FA: {securityInfo?.totpEnabled ? 'Active' : 'Not Enabled'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    {/* Authenticator 2FA Card */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-slate-50/60 dark:bg-[#0B0E17] p-4 space-y-3">
+                      <div className="flex items-center gap-2">
+                        <Smartphone className="w-4 h-4 text-slate-700 dark:text-slate-300" />
+                        <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                          Authenticator App (2FA)
+                        </h3>
+                      </div>
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        Require a 6-digit code from Google Authenticator or Authy whenever signing into the admin console with email &amp; password.
+                      </p>
+
+                      {!securityInfo?.totpEnabled && !totpSetupData && (
+                        <button
+                          type="button"
+                          disabled={totpBusy}
+                          onClick={() => void handleStartTotpSetup()}
+                          className="px-3.5 py-2 rounded-lg text-xs font-semibold text-white bg-[#0D0D0D] dark:bg-white dark:text-[#0D0D0D] hover:opacity-90 disabled:opacity-60"
+                        >
+                          {totpBusy ? 'Generating key...' : 'Set Up 2FA Authenticator'}
+                        </button>
+                      )}
+
+                      {totpSetupData && (
+                        <form onSubmit={handleEnableTotp} className="space-y-3 pt-1">
+                          <div className="rounded-lg border border-slate-200 dark:border-[#242B3E] bg-white dark:bg-[#10131C] p-3 space-y-2">
+                            <p className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                              1. Add this setup key manually in Google Authenticator or Authy (Time-based):
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <code className="flex-1 px-2.5 py-1.5 rounded bg-slate-100 dark:bg-[#0B0E17] font-mono text-xs tracking-wider text-slate-900 dark:text-white break-all">
+                                {totpSetupData.secret}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyTotpSecret()}
+                                aria-label="Copy 2FA setup key"
+                                className="p-2 rounded-lg border border-slate-200 dark:border-[#242B3E] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                              >
+                                {copiedSecret ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="totp-verify-input"
+                              className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                            >
+                              2. Enter the 6-digit code shown in your app
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id="totp-verify-input"
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                required
+                                value={totpVerifyCode}
+                                onChange={(e) =>
+                                  setTotpVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                                }
+                                placeholder="000000"
+                                className="w-32 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] px-3 py-1.5 text-xs font-mono tracking-widest text-center"
+                              />
+                              <button
+                                type="submit"
+                                disabled={totpBusy || totpVerifyCode.length !== 6}
+                                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60"
+                              >
+                                Verify &amp; Enable
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setTotpSetupData(null)}
+                                className="px-2.5 py-1.5 text-xs text-slate-500"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        </form>
+                      )}
+
+                      {securityInfo?.totpEnabled && !showDisableTotp && (
+                        <button
+                          type="button"
+                          onClick={() => setShowDisableTotp(true)}
+                          className="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-500/30 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                        >
+                          Disable 2FA
+                        </button>
+                      )}
+
+                      {securityInfo?.totpEnabled && showDisableTotp && (
+                        <form onSubmit={handleDisableTotp} className="flex flex-wrap items-center gap-2 pt-1">
+                          <label htmlFor="totp-disable-input" className="sr-only">
+                            6-digit Authenticator code to disable 2FA
+                          </label>
+                          <input
+                            id="totp-disable-input"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            required
+                            value={totpDisableCode}
+                            onChange={(e) =>
+                              setTotpDisableCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                            }
+                            placeholder="6-digit code"
+                            className="w-32 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] px-3 py-1.5 text-xs font-mono text-center"
+                          />
+                          <button
+                            type="submit"
+                            disabled={totpBusy || totpDisableCode.length !== 6}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60"
+                          >
+                            Confirm Disable
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowDisableTotp(false);
+                              setTotpDisableCode('');
+                            }}
+                            className="px-2 py-1.5 text-xs text-slate-500"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      )}
+                    </div>
+
+                    {/* Session Protection & Access PIN Status */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-slate-50/60 dark:bg-[#0B0E17] p-4 space-y-3">
+                      <div className="flex items-center gap-2">
+                        <KeyRound className="w-4 h-4 text-slate-700 dark:text-slate-300" />
+                        <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                          Sessions &amp; Portal Access PIN
+                        </h3>
+                      </div>
+                      <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+                        <p>
+                          Active Admin Sessions:{' '}
+                          <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                            {securityInfo?.activeAdminSessions ?? 1}
+                          </span>{' '}
+                          <span className="text-slate-500">
+                            (auto-expires after {securityInfo?.sessionTimeoutHours ?? 4}h)
+                          </span>
+                        </p>
+                        <p>
+                          Server Access PIN (<span className="font-mono">ADMIN_ACCESS_PIN</span>):{' '}
+                          <span
+                            className={
+                              securityInfo?.accessPinConfigured
+                                ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                                : 'font-medium text-slate-500'
+                            }
+                          >
+                            {securityInfo?.accessPinConfigured
+                              ? 'Configured & Required'
+                              : 'Optional (set in Environment Secrets)'}
+                          </span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={revokingSessions}
+                        onClick={() => void handleRevokeOtherSessions()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#171C2C] disabled:opacity-60"
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>
+                          {revokingSessions ? 'Revoking...' : 'Sign Out All Other Devices'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={handleSetAdminPassword}
+                  className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-4"
+                >
+                  <div>
+                    <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                      Administrator Portal Password
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Set or rotate a strong 12+ character password for <span className="font-mono">{user.email}</span>. Rotating your password immediately signs out all other admin sessions.
+                    </p>
+                  </div>
+                  <div className="max-w-sm">
+                    <label htmlFor="admin-new-pw" className="block text-xs mb-1 text-slate-500">
+                      New Admin Password (12+ chars, upper, lower, number, symbol)
+                    </label>
+                    <input
+                      id="admin-new-pw"
+                      type="password"
+                      required
+                      minLength={12}
+                      value={newAdminPassword}
+                      onChange={(e) => setNewAdminPassword(e.target.value)}
+                      placeholder="e.g. Strong#Pass2026!"
+                      className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingAdminPw}
+                    className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#0D0D0D] dark:bg-white dark:text-[#0D0D0D] hover:opacity-90 disabled:opacity-60"
+                  >
+                    {savingAdminPw ? 'Updating...' : 'Update Admin Password'}
+                  </button>
+                </form>
+
+                {/* ADMIN SECURITY & LOGIN AUDIT LOG */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030]">
+                    <h2 className="font-display text-sm font-semibold">
+                      Admin Security &amp; Login Audit Log ({securityEvents.length})
+                    </h2>
+                  </div>
+                  {securityEvents.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      No admin sign-in or security events recorded yet.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-[#1B2030] text-slate-500">
+                            <th className="py-3 px-4">Timestamp</th>
+                            <th className="py-3 px-4">Event</th>
+                            <th className="py-3 px-4">Account</th>
+                            <th className="py-3 px-4">IP Address</th>
+                            <th className="py-3 px-4">Outcome</th>
+                            <th className="py-3 px-4">Details</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                          {securityEvents.map((ev) => (
+                            <tr key={ev.id}>
+                              <td className="py-2.5 px-4 font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                                {new Date(ev.createdAt).toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 font-mono">{ev.eventType}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-300">
+                                {ev.emailMasked}
+                              </td>
+                              <td className="py-2.5 px-4 font-mono text-slate-500">
+                                {ev.ipAddress}
+                              </td>
+                              <td className="py-2.5 px-4">
+                                <span
+                                  className={
+                                    ev.success
+                                      ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                                      : 'font-medium text-red-600 dark:text-red-400'
+                                  }
+                                >
+                                  {ev.success ? 'Allowed' : 'Blocked'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">
+                                {ev.details}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030]">
+                    <h2 className="font-display text-sm font-semibold">
+                      Admin Activity Audit Log ({activityLogs.length})
+                    </h2>
+                  </div>
+                  {activityLogs.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      No administrative changes recorded yet.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-[#1B2030] text-slate-500">
+                            <th className="py-3 px-4">Timestamp</th>
+                            <th className="py-3 px-4">Admin</th>
+                            <th className="py-3 px-4">Action</th>
+                            <th className="py-3 px-4">Target</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                          {activityLogs.map((log) => (
+                            <tr key={log.id}>
+                              <td className="py-2.5 px-4 font-mono text-slate-500 tabular-nums">
+                                {new Date(log.createdAt).toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 font-mono">{log.adminEmail}</td>
+                              <td className="py-2.5 px-4 font-medium">{log.action}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-500">
+                                {log.targetType}:{log.targetId}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+              </motion.div>
+            </AnimatePresence>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}

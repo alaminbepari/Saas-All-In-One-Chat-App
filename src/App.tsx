@@ -1,0 +1,447 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { RefreshCw, Wrench } from 'lucide-react';
+import type { RuntimeConfigMap, UserProfile } from '../shared/types';
+import { GUEST_FREE_CHAT_LIMIT, isAdminPortalPath } from '../shared/billingLogic';
+import { api, getAuthToken, setAuthToken, setOnUnauthorizedHandler, setSessionActive } from './lib/api';
+import { auth } from './lib/firebase';
+import { ensureFirestoreUserProfile, subscribeAppSettings } from './lib/firestoreSync';
+import { pageRouteVariants } from './lib/motionConfig';
+import { AuthView } from './components/AuthView';
+import { UserWorkspace } from './components/UserWorkspace';
+import { AdminDashboard } from './components/AdminDashboard';
+import { AdminPortalGate } from './components/AdminPortalGate';
+import { LegalPageView, type LegalDocType } from './components/LegalPageView';
+
+function resolveLegalDocFromPath(rawPath: string): LegalDocType | null {
+  const clean = rawPath.trim().replace(/\/+$/, '').toLowerCase();
+  if (clean === '/privacy') return 'privacy';
+  if (clean === '/terms') return 'terms';
+  if (clean === '/refund-policy') return 'refund';
+  return null;
+}
+
+function getPathForLegalDoc(doc: LegalDocType): string {
+  if (doc === 'privacy') return '/privacy';
+  if (doc === 'terms') return '/terms';
+  return '/refund-policy';
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>('light');
+  const [pathname, setPathname] = useState<string>(() => window.location.pathname);
+  const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() =>
+    isAdminPortalPath(window.location.pathname)
+  );
+  const [checkingPortalPath, setCheckingPortalPath] = useState<boolean>(() => {
+    const p = window.location.pathname;
+    return p !== '/' && p !== '' && resolveLegalDocFromPath(p) === null;
+  });
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
+
+  const [authModal, setAuthModal] = useState<{
+    open: boolean;
+    mode: 'login' | 'register';
+    reason: string | null;
+  }>({
+    open: false,
+    mode: 'login',
+    reason: null,
+  });
+
+  const [branding, setBranding] = useState({
+    siteName: 'Zelora AI',
+    tagline: 'One Workspace. Multiple AI Models.',
+    supportEmail: 'support@zelora.ai',
+  });
+
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap>({
+    maintenanceMode: false,
+    maintenanceMessage:
+      'We are performing scheduled maintenance to upgrade our AI systems. Please check back shortly.',
+    announcementEnabled: false,
+    announcementText: '',
+    guestChatEnabled: true,
+    guestChatLimit: GUEST_FREE_CHAT_LIMIT,
+    voiceChatEnabled: true,
+    imageStudioEnabled: true,
+    videoStudioEnabled: true,
+    fileUploadEnabled: true,
+    defaultNewUserModelId: 'mdl-gemini-hydrogen',
+  });
+
+  const themeRef = useRef(theme);
+  useEffect(() => {
+    themeRef.current = theme;
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigatePath = useCallback((nextPath: string) => {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+  }, []);
+
+  // Verify stealth Admin Portal URL server-side without ever exposing the secret path publicly
+  useEffect(() => {
+    const clean = pathname.trim() || '/';
+    if (clean === '/' || resolveLegalDocFromPath(clean) !== null) {
+      setIsAdminPortal(false);
+      setCheckingPortalPath(false);
+      return;
+    }
+    let active = true;
+    setCheckingPortalPath(true);
+    api
+      .checkPortalAccess(clean)
+      .then((res) => {
+        if (active) {
+          setIsAdminPortal(Boolean(res.allowed));
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setIsAdminPortal(isAdminPortalPath(clean));
+        }
+      })
+      .finally(() => {
+        if (active) setCheckingPortalPath(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [pathname]);
+
+  const loadBranding = useCallback(async () => {
+    try {
+      const data = await api.getPublicCatalog();
+      setBranding(data.branding);
+      if (data.runtimeConfig) {
+        setRuntimeConfig(data.runtimeConfig);
+      }
+    } catch {
+      // Keep default branding if server is warming up
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadBranding();
+    const unsub = subscribeAppSettings((cloudBranding) => {
+      setBranding(cloudBranding);
+    });
+    return () => unsub();
+  }, [loadBranding]);
+
+  // Restore active session from HttpOnly cookie on page load/refresh
+  useEffect(() => {
+    let active = true;
+    api
+      .me({ silentAuth: true })
+      .then((res) => {
+        if (active && res.user) {
+          setSessionActive(true);
+          setUser(res.user);
+        }
+      })
+      .catch(() => {
+        // Guest visitor — keep silent without opening login modal
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Track Firebase Auth state and sync verified Google users with Firestore + backend session
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!active) return;
+      if (fbUser && fbUser.emailVerified) {
+        setFirebaseUid(fbUser.uid);
+        // Never overwrite an already-active in-memory session token (e.g. Admin Portal session)
+        if (getAuthToken()) return;
+        try {
+          const idToken = await fbUser.getIdToken();
+          const res = await api.firebaseLogin({ idToken });
+          if (active && 'token' in res && res.user) {
+            setAuthToken(res.token);
+            setSessionActive(true);
+            setUser((prev) => prev ?? res.user);
+            void ensureFirestoreUserProfile(fbUser, {
+              defaultModelId: res.user.defaultModelId,
+              theme: themeRef.current,
+              creditsBalance: res.user.creditsBalance,
+              planId: res.user.planId,
+              planName: res.user.planName,
+              billingCycle: res.user.billingCycle,
+            }).catch(() => {});
+          }
+        } catch {
+          void ensureFirestoreUserProfile(fbUser, { theme: themeRef.current }).catch(() => {});
+        }
+      } else {
+        setFirebaseUid(null);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    setOnUnauthorizedHandler((msg) => {
+      setSessionActive(false);
+      setUser(null);
+      if (!isAdminPortal) {
+        setAuthModal({
+          open: true,
+          mode: 'login',
+          reason: msg || 'Your session has expired. Please sign in again.',
+        });
+      }
+    });
+    return () => setOnUnauthorizedHandler(null);
+  }, [isAdminPortal]);
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+
+  const openAuthModal = (mode: 'login' | 'register' = 'login', reason?: string) => {
+    setAuthModal({
+      open: true,
+      mode,
+      reason: reason ?? null,
+    });
+  };
+
+  const handleAuthenticated = (authenticatedUser: UserProfile) => {
+    setSessionActive(true);
+    setUser(authenticatedUser);
+    setAuthModal({ open: false, mode: 'login', reason: null });
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+    setAuthToken(null);
+    setSessionActive(false);
+    setFirebaseUid(null);
+    setUser(null);
+  };
+
+  const legalDoc = resolveLegalDocFromPath(pathname);
+
+  const openLegalDoc = useCallback(
+    (doc: LegalDocType) => {
+      setAuthModal((prev) => ({ ...prev, open: false }));
+      navigatePath(getPathForLegalDoc(doc));
+    },
+    [navigatePath]
+  );
+
+  const routeKey = legalDoc
+    ? `legal-${legalDoc}`
+    : checkingPortalPath && !isAdminPortal && pathname !== '/'
+      ? 'checking'
+      : isAdminPortal
+      ? user && user.role === 'admin'
+        ? 'admin-dashboard'
+        : 'admin-gate'
+      : 'workspace';
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-screen bg-white dark:bg-[#212121]">
+        <AnimatePresence mode="wait">
+          {routeKey === 'checking' && (
+            <motion.div
+              key="route-checking"
+              variants={pageRouteVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="min-h-screen bg-[#F7F7F8] dark:bg-[#121214]"
+              aria-busy="true"
+            />
+          )}
+
+          {routeKey === 'admin-dashboard' && user && (
+            <motion.div
+              key="route-admin-dashboard"
+              variants={pageRouteVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="min-h-screen"
+            >
+              <AdminDashboard
+                user={user}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onBackToWorkspace={() => navigatePath('/')}
+                onLogout={() => void handleLogout()}
+                onCatalogUpdated={() => void loadBranding()}
+                onPortalPathChanged={(nextPath) => navigatePath(nextPath)}
+              />
+            </motion.div>
+          )}
+
+          {routeKey === 'admin-gate' && (
+            <motion.div
+              key="route-admin-gate"
+              variants={pageRouteVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="min-h-screen"
+            >
+              <AdminPortalGate
+                siteName={branding.siteName}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onAdminAuthenticated={handleAuthenticated}
+                onReturnToUserApp={() => navigatePath('/')}
+              />
+            </motion.div>
+          )}
+
+          {legalDoc && (
+            <motion.div
+              key={`route-legal-${legalDoc}`}
+              variants={pageRouteVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="min-h-screen"
+            >
+              <LegalPageView
+                doc={legalDoc}
+                siteName={branding.siteName}
+                supportEmail={branding.supportEmail}
+                onSelectDoc={openLegalDoc}
+                onBack={() => navigatePath('/')}
+              />
+            </motion.div>
+          )}
+
+          {routeKey === 'workspace' &&
+            (runtimeConfig.maintenanceMode && user?.role !== 'admin' ? (
+              <motion.div
+                key="route-maintenance"
+                variants={pageRouteVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                className="min-h-screen flex items-center justify-center px-6 py-12 bg-[#F8F9FC] dark:bg-[#0B0D12] text-[#0D0D0D] dark:text-[#ECECEC]"
+              >
+                <div className="w-full max-w-md rounded-3xl border border-[#E5E5E5] dark:border-[#262B38] bg-white dark:bg-[#141720] p-8 text-center shadow-sm space-y-5">
+                  <div className="w-12 h-12 rounded-2xl bg-amber-500/12 text-amber-600 dark:text-amber-400 mx-auto flex items-center justify-center">
+                    <Wrench className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                      Scheduled Maintenance
+                    </p>
+                    <h1 className="font-display text-2xl font-bold tracking-tight text-[#0D0D0D] dark:text-white">
+                      {branding.siteName} is updating
+                    </h1>
+                    <p className="text-sm text-[#5C5C5C] dark:text-[#A1A1AA] leading-relaxed">
+                      {runtimeConfig.maintenanceMessage}
+                    </p>
+                  </div>
+                  <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void loadBranding()}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] text-xs font-semibold hover:opacity-90 transition-opacity"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Check status</span>
+                    </button>
+                    <a
+                      href={`mailto:${branding.supportEmail}`}
+                      className="w-full sm:w-auto inline-flex items-center justify-center px-5 py-2.5 rounded-full border border-[#DCDCDC] dark:border-[#343A4A] text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#1D2230] transition-colors"
+                    >
+                      Contact support
+                    </a>
+                  </div>
+                </div>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="route-workspace"
+                variants={pageRouteVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                className="min-h-screen"
+              >
+                <UserWorkspace
+                  user={user}
+                  firebaseUid={firebaseUid}
+                  siteName={branding.siteName}
+                  theme={theme}
+                  runtimeConfig={runtimeConfig}
+                  onToggleTheme={toggleTheme}
+                  onUserUpdated={setUser}
+                  onLogout={() => void handleLogout()}
+                  onOpenAuth={openAuthModal}
+                  onOpenLegal={openLegalDoc}
+                  onOpenAdminPortal={
+                    user?.role === 'admin'
+                      ? () => navigatePath(user.adminPortalPath || '/zelora-admin')
+                      : undefined
+                  }
+                />
+              </motion.div>
+            ))}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {routeKey === 'workspace' && authModal.open && (
+            <AuthView
+              key="auth-modal"
+              asModal
+              siteName={branding.siteName}
+              tagline={branding.tagline}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              initialMode={authModal.mode}
+              reasonMessage={authModal.reason}
+              onAuthenticated={handleAuthenticated}
+              onOpenLegal={openLegalDoc}
+              onClose={() => setAuthModal((prev) => ({ ...prev, open: false }))}
+            />
+          )}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
+  );
+}

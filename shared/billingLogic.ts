@@ -1,0 +1,592 @@
+import type { AIModelRecord, BillingCycle, SubscriptionPlanRecord } from './types';
+
+export function estimateTokenCount(text: string): number {
+  if (!text) return 0;
+  // Standard BPE heuristic (~4 chars per token, minimum 1 for non-empty text)
+  return Math.max(1, Math.ceil(text.trim().length / 4));
+}
+
+export function calculateRequestCredits(params: {
+  creditCostBase: number;
+  creditCostPer1kTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+}): number {
+  const safeInput = Math.max(0, params.inputTokens);
+  const safeOutput = Math.max(0, params.outputTokens);
+  const totalTokens = safeInput + safeOutput;
+  const variableCost = (totalTokens / 1000) * Math.max(0, params.creditCostPer1kTokens);
+  const total = Math.max(0, params.creditCostBase) + variableCost;
+  return Math.max(1, Math.ceil(total));
+}
+
+export function estimateProviderCostUsd(params: {
+  providerInputCostPer1m: number;
+  providerOutputCostPer1m: number;
+  inputTokens: number;
+  outputTokens: number;
+}): number {
+  const inCost = (Math.max(0, params.inputTokens) / 1_000_000) * Math.max(0, params.providerInputCostPer1m);
+  const outCost = (Math.max(0, params.outputTokens) / 1_000_000) * Math.max(0, params.providerOutputCostPer1m);
+  return Number((inCost + outCost).toFixed(6));
+}
+
+export function canAccessModel(
+  plan: Pick<SubscriptionPlanRecord, 'allowedModelIds' | 'tierLevel' | 'isActive'>,
+  model: Pick<AIModelRecord, 'id' | 'minPlanTier' | 'isActive'>
+): { allowed: boolean; reason?: string } {
+  if (!model.isActive) {
+    return { allowed: false, reason: 'This model is currently disabled by the administrator.' };
+  }
+  if (!plan.isActive) {
+    return { allowed: false, reason: 'Your current subscription plan is inactive.' };
+  }
+  const explicitlyAllowed =
+    plan.allowedModelIds.includes('*') || plan.allowedModelIds.includes(model.id);
+  const tierAllowed = plan.tierLevel >= model.minPlanTier;
+
+  if (!explicitlyAllowed && !tierAllowed) {
+    return {
+      allowed: false,
+      reason: 'Upgrade your subscription plan to unlock this AI model.',
+    };
+  }
+  return { allowed: true };
+}
+
+export function validateCreditBalance(balance: number, requiredCredits: number): {
+  sufficient: boolean;
+  deficit: number;
+} {
+  const safeReq = Math.max(0, Math.ceil(requiredCredits));
+  if (balance < safeReq) {
+    return { sufficient: false, deficit: safeReq - balance };
+  }
+  return { sufficient: true, deficit: 0 };
+}
+
+export function isPremiumSubscription(
+  user: { planSlug?: string | null; planName?: string | null } | null | undefined
+): boolean {
+  if (!user) return false;
+  const slug = (user.planSlug || '').trim().toLowerCase();
+  const name = (user.planName || '').trim().toLowerCase();
+  if (!slug && !name) return false;
+  return slug !== 'free' && name !== 'free';
+}
+
+export function shouldResetBillingCycle(cycleRenewsAtIso: string, now: Date = new Date()): boolean {
+  const renewTime = Date.parse(cycleRenewsAtIso);
+  if (Number.isNaN(renewTime)) return false;
+  return now.getTime() >= renewTime;
+}
+
+export function getNextCycleDate(billingCycle: BillingCycle, from: Date = new Date()): string {
+  const next = new Date(from.getTime());
+  if (billingCycle === 'yearly') {
+    next.setUTCFullYear(next.getUTCFullYear() + 1);
+  } else {
+    next.setUTCMonth(next.getUTCMonth() + 1);
+  }
+  return next.toISOString();
+}
+
+export function isChatCapableModel(
+  model: Pick<AIModelRecord, 'capabilities'>
+): boolean {
+  if (!Array.isArray(model.capabilities) || model.capabilities.length === 0) return true;
+  return !model.capabilities.every((c) => c === 'image' || c === 'video');
+}
+
+export function validateAttachmentLimits(
+  attachments: Array<{ sizeBytes: number; mimeType: string }>,
+  maxFileSizeMb: number
+): { valid: boolean; error?: string } {
+  const allowedMimePrefixes = [
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'text/',
+    'application/json',
+    'application/pdf',
+    'application/xml',
+    'application/javascript',
+    'application/typescript',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ];
+  const maxBytes = Math.max(1, maxFileSizeMb) * 1024 * 1024;
+  if (attachments.length > 5) {
+    return { valid: false, error: 'You can attach up to 5 files per message.' };
+  }
+  for (const file of attachments) {
+    if (file.sizeBytes > maxBytes) {
+      return {
+        valid: false,
+        error: `Attachment exceeds your plan's ${maxFileSizeMb} MB file size limit.`,
+      };
+    }
+    const allowed = allowedMimePrefixes.some((prefix) => file.mimeType.startsWith(prefix));
+    if (!allowed) {
+      return {
+        valid: false,
+        error: `Unsupported file type (${file.mimeType}). Upload images, text, code, JSON, CSV, PDF, or Word (.docx) files.`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function validateRegistrationInput(input: {
+  name: string;
+  email: string;
+  password: string;
+}): { valid: boolean; error?: string } {
+  const trimmedName = input.name.trim();
+  const trimmedEmail = input.email.trim().toLowerCase();
+  if (trimmedName.length < 2 || trimmedName.length > 80) {
+    return { valid: false, error: 'Full name must be between 2 and 80 characters.' };
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+    return { valid: false, error: 'Please enter a valid email address.' };
+  }
+  if (input.password.length < 8) {
+    return { valid: false, error: 'Password must be at least 8 characters long.' };
+  }
+  return { valid: true };
+}
+
+export const GUEST_FREE_CHAT_LIMIT = 5;
+
+export function evaluateGuestChatQuota(
+  usedCount: number,
+  limit: number = GUEST_FREE_CHAT_LIMIT
+): {
+  allowed: boolean;
+  used: number;
+  remaining: number;
+  limit: number;
+} {
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const safeUsed = Math.max(0, Math.floor(usedCount));
+  const remaining = Math.max(0, safeLimit - safeUsed);
+  return {
+    allowed: safeUsed < safeLimit,
+    used: safeUsed,
+    remaining,
+    limit: safeLimit,
+  };
+}
+
+export function normalizePhoneNumber(rawPhone: string): string {
+  const trimmed = rawPhone.trim();
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (!digits) return '';
+  return hasPlus ? `+${digits}` : `+${digits}`;
+}
+
+export function validatePhoneInput(rawPhone: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const normalized = normalizePhoneNumber(rawPhone);
+  const digitCount = normalized.replace(/\D/g, '').length;
+  if (digitCount < 7 || digitCount > 15) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Please enter a valid phone number with country code (7 to 15 digits).',
+    };
+  }
+  return { valid: true, normalized };
+}
+
+export const ADMIN_PORTAL_PATH = '/zelora-admin';
+
+export function isAdminPortalPath(pathname: string): boolean {
+  const normalized = pathname.trim().replace(/\/+$/, '') || '/';
+  return normalized === ADMIN_PORTAL_PATH;
+}
+
+export function validateStrongAdminPassword(password: string): {
+  valid: boolean;
+  error?: string;
+} {
+  if (password.length < 12 || password.length > 128) {
+    return {
+      valid: false,
+      error: 'Administrator password must be between 12 and 128 characters long.',
+    };
+  }
+  if (!/[A-Z]/.test(password)) {
+    return { valid: false, error: 'Administrator password must include at least one uppercase letter.' };
+  }
+  if (!/[a-z]/.test(password)) {
+    return { valid: false, error: 'Administrator password must include at least one lowercase letter.' };
+  }
+  if (!/\d/.test(password)) {
+    return { valid: false, error: 'Administrator password must include at least one number.' };
+  }
+  if (!/[^A-Za-z0-9]/.test(password)) {
+    return {
+      valid: false,
+      error: 'Administrator password must include at least one special character (e.g. !@#$%^&*).',
+    };
+  }
+  return { valid: true };
+}
+
+export function normalizeAdminPortalPath(rawPath: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = rawPath.trim().replace(/\/+$/, '');
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  if (!/^\/[a-z0-9][a-z0-9_-]{3,47}$/i.test(withSlash)) {
+    return {
+      valid: false,
+      normalized: ADMIN_PORTAL_PATH,
+      error: 'Admin portal path must be 4–48 characters using letters, numbers, hyphens, or underscores (e.g. /portal-ops-92).',
+    };
+  }
+  const lower = withSlash.toLowerCase();
+  const reserved = new Set(['/api', '/assets', '/login', '/register', '/auth', '/admin-api', '/public']);
+  if (reserved.has(lower) || lower.startsWith('/api/')) {
+    return {
+      valid: false,
+      normalized: ADMIN_PORTAL_PATH,
+      error: 'That URL path is reserved by the application. Please choose a unique secret path.',
+    };
+  }
+  return { valid: true, normalized: lower };
+}
+
+export const STANDARD_IMAGE_ASPECT_RATIOS = ['1:1', '16:9', '4:3', '3:4', '9:16'] as const;
+export const EXTENDED_IMAGE_ASPECT_RATIOS = [
+  '1:1',
+  '16:9',
+  '4:3',
+  '3:4',
+  '9:16',
+  '4:1',
+  '1:4',
+  '8:1',
+  '1:8',
+] as const;
+export const IMAGE_RESOLUTIONS = ['1K', '2K', '4K'] as const;
+
+export interface ImageModelCapabilities {
+  aspectRatios: readonly ('1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1')[];
+  supportsImageSize: boolean;
+  resolutions: readonly ('1K' | '2K' | '4K')[];
+  supportsGoogleSearch: boolean;
+  supportsImageSearch: boolean;
+  supportsImageEditing: boolean;
+}
+
+export function getImageModelCapabilities(modelKey: string): ImageModelCapabilities {
+  if (modelKey === 'gemini-nano-banana-2.1' || modelKey === 'google/gemini-nano-banana-2.1') {
+    return {
+      aspectRatios: EXTENDED_IMAGE_ASPECT_RATIOS,
+      supportsImageSize: true,
+      resolutions: IMAGE_RESOLUTIONS,
+      supportsGoogleSearch: modelKey === 'gemini-nano-banana-2.1',
+      supportsImageSearch: modelKey === 'gemini-nano-banana-2.1',
+      supportsImageEditing: true,
+    };
+  }
+  if (modelKey === 'gemini-3-pro-image' || modelKey === 'google/gemini-3-pro-image') {
+    return {
+      aspectRatios: EXTENDED_IMAGE_ASPECT_RATIOS,
+      supportsImageSize: true,
+      resolutions: IMAGE_RESOLUTIONS,
+      supportsGoogleSearch: modelKey === 'gemini-3-pro-image',
+      supportsImageSearch: false,
+      supportsImageEditing: true,
+    };
+  }
+  return {
+    aspectRatios: STANDARD_IMAGE_ASPECT_RATIOS,
+    supportsImageSize: false,
+    resolutions: ['1K'],
+    supportsGoogleSearch: false,
+    supportsImageSearch: false,
+    supportsImageEditing: true,
+  };
+}
+
+export function extractOpenRouterImageUrl(payload: unknown): {
+  imageUrl: string | null;
+  revisedPrompt?: string;
+} {
+  if (!payload || typeof payload !== 'object') return { imageUrl: null };
+  const p = payload as {
+    choices?: Array<{
+      message?: {
+        content?:
+          | string
+          | Array<{
+              type?: string;
+              text?: string;
+              image_url?: { url?: string } | string;
+              inline_data?: { mime_type?: string; data?: string };
+            }>;
+        images?: Array<{
+          type?: string;
+          image_url?: { url?: string } | string;
+          url?: string;
+          b64_json?: string;
+        }>;
+      };
+    }>;
+    data?: Array<{ url?: string; b64_json?: string; revised_prompt?: string }>;
+  };
+
+  // Format 1: OpenRouter chat completions `message.images[]`
+  const msg = p.choices?.[0]?.message;
+  let revisedPrompt: string | undefined;
+  if (typeof msg?.content === 'string' && msg.content.trim()) {
+    revisedPrompt = msg.content.trim();
+  }
+
+  if (Array.isArray(msg?.images)) {
+    for (const img of msg.images) {
+      if (typeof img.image_url === 'string' && img.image_url) {
+        return { imageUrl: img.image_url, revisedPrompt };
+      }
+      if (img.image_url && typeof img.image_url === 'object' && img.image_url.url) {
+        return { imageUrl: img.image_url.url, revisedPrompt };
+      }
+      if (img.url) {
+        return { imageUrl: img.url, revisedPrompt };
+      }
+      if (img.b64_json) {
+        return { imageUrl: `data:image/png;base64,${img.b64_json}`, revisedPrompt };
+      }
+    }
+  }
+
+  // Format 2: Multipart `message.content[]`
+  if (Array.isArray(msg?.content)) {
+    const textParts: string[] = [];
+    let foundUrl: string | null = null;
+    for (const part of msg.content) {
+      if (part.text) textParts.push(part.text);
+      if (!foundUrl) {
+        if (typeof part.image_url === 'string' && part.image_url) {
+          foundUrl = part.image_url;
+        } else if (part.image_url && typeof part.image_url === 'object' && part.image_url.url) {
+          foundUrl = part.image_url.url;
+        } else if (part.inline_data?.data) {
+          const mime = part.inline_data.mime_type || 'image/png';
+          foundUrl = `data:${mime};base64,${part.inline_data.data}`;
+        }
+      }
+    }
+    if (foundUrl) {
+      return {
+        imageUrl: foundUrl,
+        revisedPrompt: textParts.join('\n').trim() || undefined,
+      };
+    }
+  }
+
+  // Format 3: OpenAI `/images/generations` style `data[]`
+  const firstData = p.data?.[0];
+  if (firstData?.b64_json) {
+    return {
+      imageUrl: `data:image/png;base64,${firstData.b64_json}`,
+      revisedPrompt: firstData.revised_prompt,
+    };
+  }
+  if (firstData?.url) {
+    return {
+      imageUrl: firstData.url,
+      revisedPrompt: firstData.revised_prompt,
+    };
+  }
+
+  return { imageUrl: null, revisedPrompt };
+}
+
+export function normalizeImageGenerationParams(
+  modelKey: string,
+  aspectRatio: string,
+  imageSize?: string
+): {
+  aspectRatio: '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1';
+  imageSize?: '1K' | '2K' | '4K';
+} {
+  const caps = getImageModelCapabilities(modelKey);
+  const validRatio = (caps.aspectRatios as readonly string[]).includes(aspectRatio)
+    ? (aspectRatio as '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1')
+    : '1:1';
+  if (!caps.supportsImageSize) {
+    return { aspectRatio: validRatio };
+  }
+  const validSize =
+    imageSize && (caps.resolutions as readonly string[]).includes(imageSize)
+      ? (imageSize as '1K' | '2K' | '4K')
+      : '1K';
+  return { aspectRatio: validRatio, imageSize: validSize };
+}
+
+export const DEFAULT_OPENROUTER_CHAT_MAX_TOKENS = 2048;
+
+export function resolveEffectiveOpenRouterMaxTokens(
+  requestedMaxTokens: number,
+  cap: number = DEFAULT_OPENROUTER_CHAT_MAX_TOKENS
+): number {
+  const safeCap = Math.max(256, Math.floor(cap));
+  if (!Number.isFinite(requestedMaxTokens) || requestedMaxTokens <= 0) {
+    return safeCap;
+  }
+  return Math.max(256, Math.min(Math.floor(requestedMaxTokens), safeCap));
+}
+
+export function parseOpenRouterAffordableTokens(rawInput: unknown): number | null {
+  const raw = rawInput instanceof Error ? rawInput.message : String(rawInput ?? '');
+  let extracted = raw;
+  try {
+    const outer = JSON.parse(raw) as { error?: { message?: string } };
+    if (outer.error?.message) {
+      extracted = outer.error.message;
+    }
+  } catch {
+    // Raw string
+  }
+  const match = extracted.match(/can only afford\s+(\d[\d,]*)/i);
+  if (!match) return null;
+  const affordable = Number.parseInt(match[1].replace(/,/g, ''), 10);
+  if (!Number.isFinite(affordable) || affordable < 160) {
+    return null;
+  }
+  // Leave a small safety margin so tokenizer/pricing drift does not trigger a second 402
+  const safeBudget = Math.min(affordable - 32, Math.floor(affordable * 0.92));
+  return safeBudget >= 128 ? safeBudget : null;
+}
+
+export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 'image' | 'video' = 'chat'): string {
+  const raw = rawInput instanceof Error ? rawInput.message : String(rawInput ?? '');
+  let extracted = raw;
+
+  try {
+    const outer = JSON.parse(raw) as { error?: { message?: string; code?: number; status?: string } };
+    const innerMsg = outer.error?.message;
+    if (innerMsg) {
+      try {
+        const inner = JSON.parse(innerMsg) as { error?: { message?: string } };
+        extracted = inner.error?.message || innerMsg;
+      } catch {
+        extracted = innerMsg;
+      }
+    }
+  } catch {
+    // Not raw JSON
+  }
+
+  const lower = extracted.toLowerCase();
+  if (
+    lower.includes('requires more credits') ||
+    lower.includes('fewer max_tokens') ||
+    lower.includes("key's monthly limit") ||
+    lower.includes('insufficient credits') ||
+    (lower.includes('openrouter.ai') && (lower.includes('credits') || lower.includes('limit')))
+  ) {
+    return 'This OpenRouter model is temporarily unavailable because the server OpenRouter key has reached its credit or monthly spending limit. Please switch to another model (such as Google Gemini) or ask the administrator to top up the OpenRouter key.';
+  }
+
+  if (
+    lower.includes('free_tier') ||
+    (lower.includes('limit: 0') && (lower.includes('quota') || lower.includes('429')))
+  ) {
+    if (context === 'image') {
+      return 'Google Gemini image models require a billing-enabled (Paid) API key—your current key has a free-tier quota limit of 0 for image generation. Enable billing on your Google AI Studio API key or select an OpenRouter image model after configuring OPENROUTER_API_KEY.';
+    }
+    if (context === 'video') {
+      return 'Google Gemini video models require a billing-enabled (Paid) API key. Enable billing on your Google AI Studio API key to generate videos.';
+    }
+    return 'This Gemini model requires a billing-enabled (Paid) Google API key. Switch to Gemini 4 Hydrogen, enable billing, or use an OpenRouter model.';
+  }
+
+  if (lower.includes('api key not valid') || lower.includes('api_key_invalid')) {
+    return 'The configured API key is invalid. Check your key in Settings > Secrets.';
+  }
+
+  if (lower.includes('503') || lower.includes('high demand') || lower.includes('unavailable')) {
+    return 'The AI model is temporarily experiencing high demand. Please retry in a few seconds.';
+  }
+
+  // Never leak provider workspace or key URLs in error banners
+  const sanitized = extracted
+    .replace(/https?:\/\/openrouter\.ai\/workspaces\/[^\s)]+/gi, 'OpenRouter billing settings')
+    .split('\n')[0]
+    .trim();
+
+  return sanitized || 'AI generation failed. Please try again.';
+}
+
+export function checkDailyRequestQuota(
+  usedToday: number,
+  dailyLimit: number
+): { allowed: boolean; used: number; limit: number; remaining: number } {
+  const safeLimit = Math.max(1, Math.floor(dailyLimit));
+  const safeUsed = Math.max(0, Math.floor(usedToday));
+  const remaining = Math.max(0, safeLimit - safeUsed);
+  return {
+    allowed: safeUsed < safeLimit,
+    used: safeUsed,
+    limit: safeLimit,
+    remaining,
+  };
+}
+
+export function escapeCsvCell(value: unknown): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  // Neutralize spreadsheet formula injection characters (=, +, -, @, tab, CR)
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const escaped = neutralized.replace(/"/g, '""');
+  return `"${escaped}"`;
+}
+
+export function isAllowedProviderBaseUrl(rawUrl: string): { valid: boolean; error?: string } {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') {
+      return { valid: false, error: 'Provider Base URL must use HTTPS.' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const unbracketed = host.replace(/^\[|\]$/g, '');
+    if (
+      host === 'localhost' ||
+      unbracketed === '127.0.0.1' ||
+      unbracketed === '::1' ||
+      unbracketed === '0.0.0.0' ||
+      unbracketed === '169.254.169.254' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^10\./.test(unbracketed) ||
+      /^192\.168\./.test(unbracketed) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(unbracketed) ||
+      /^169\.254\./.test(unbracketed) ||
+      /^(fc|fd|fe80:|::ffff:)/i.test(unbracketed)
+    ) {
+      return { valid: false, error: 'Provider Base URL cannot target local or private network addresses.' };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, error: 'Provider Base URL must be a valid HTTPS URL.' };
+  }
+}

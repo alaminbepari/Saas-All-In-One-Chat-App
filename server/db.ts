@@ -1,0 +1,1069 @@
+import Database from 'better-sqlite3';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isProviderEnvConfigured } from './aiRouter';
+
+const dbPath = path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/zelora.db');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+export const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+export function initDatabase(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS subscription_plans (
+      id TEXT PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      target_audience TEXT NOT NULL DEFAULT '',
+      monthly_price_usd REAL NOT NULL DEFAULT 0,
+      yearly_price_usd REAL NOT NULL DEFAULT 0,
+      monthly_credits INTEGER NOT NULL DEFAULT 100,
+      allowed_model_ids_json TEXT NOT NULL DEFAULT '[]',
+      max_input_tokens INTEGER NOT NULL DEFAULT 16000,
+      max_output_tokens INTEGER NOT NULL DEFAULT 4096,
+      max_file_size_mb INTEGER NOT NULL DEFAULT 5,
+      daily_request_limit INTEGER NOT NULL DEFAULT 50,
+      features_json TEXT NOT NULL DEFAULT '[]',
+      tier_level INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('user', 'admin')) DEFAULT 'user',
+      status TEXT NOT NULL CHECK(status IN ('active', 'suspended')) DEFAULT 'active',
+      credits_balance INTEGER NOT NULL DEFAULT 100,
+      plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
+      billing_cycle TEXT NOT NULL CHECK(billing_cycle IN ('monthly', 'yearly')) DEFAULT 'monthly',
+      cycle_renews_at TEXT NOT NULL,
+      default_model_id TEXT NOT NULL DEFAULT 'mdl-gemini-hydrogen',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+    CREATE TABLE IF NOT EXISTS otp_challenges (
+      id TEXT PRIMARY KEY,
+      channel TEXT NOT NULL CHECK(channel IN ('email', 'phone')),
+      target TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_otp_target ON otp_challenges(channel, target, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS ai_providers (
+      id TEXT PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      env_key_name TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      timeout_ms INTEGER NOT NULL DEFAULT 45000,
+      max_retries INTEGER NOT NULL DEFAULT 2,
+      rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_models (
+      id TEXT PRIMARY KEY,
+      provider_id TEXT NOT NULL REFERENCES ai_providers(id) ON DELETE CASCADE,
+      model_key TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      capabilities_json TEXT NOT NULL DEFAULT '["chat"]',
+      credit_cost_base INTEGER NOT NULL DEFAULT 1,
+      credit_cost_per_1k_tokens REAL NOT NULL DEFAULT 1,
+      provider_input_cost_per_1m REAL NOT NULL DEFAULT 0.25,
+      provider_output_cost_per_1m REAL NOT NULL DEFAULT 0.75,
+      max_input_tokens INTEGER NOT NULL DEFAULT 128000,
+      max_output_tokens INTEGER NOT NULL DEFAULT 8192,
+      min_plan_tier INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_models_provider ON ai_models(provider_id);
+
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS conversations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('chat', 'writing', 'coding', 'file')) DEFAULT 'chat',
+      model_id TEXT NOT NULL,
+      is_saved INTEGER NOT NULL DEFAULT 0,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversations_user_updated ON conversations(user_id, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
+      content TEXT NOT NULL,
+      model_id TEXT,
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      credits_charged INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
+      billing_cycle TEXT NOT NULL CHECK(billing_cycle IN ('monthly', 'yearly')) DEFAULT 'monthly',
+      status TEXT NOT NULL CHECK(status IN ('active', 'canceled', 'expired', 'past_due')) DEFAULT 'active',
+      gateway TEXT NOT NULL DEFAULT 'manual',
+      external_sub_id TEXT,
+      current_period_start TEXT NOT NULL,
+      current_period_end TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_user ON subscriptions(user_id);
+
+    CREATE TABLE IF NOT EXISTS usage_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT,
+      model_id TEXT NOT NULL,
+      provider_slug TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'chat',
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      credits_used INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK(status IN ('success', 'error', 'aborted')) DEFAULT 'success',
+      error_message TEXT,
+      idempotency_key TEXT UNIQUE,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_usage_logs_user_date ON usage_logs(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS credit_transactions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      amount INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL,
+      type TEXT NOT NULL CHECK(type IN ('usage', 'cycle_reset', 'admin_adjustment', 'plan_upgrade', 'refund')),
+      description TEXT NOT NULL,
+      idempotency_key TEXT UNIQUE,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_credit_tx_user ON credit_transactions(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS payments (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
+      billing_cycle TEXT NOT NULL CHECK(billing_cycle IN ('monthly', 'yearly')) DEFAULT 'monthly',
+      amount_usd REAL NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'USD',
+      gateway TEXT NOT NULL CHECK(gateway IN ('stripe', 'sslcommerz', 'bkash', 'manual')),
+      gateway_session_id TEXT,
+      status TEXT NOT NULL CHECK(status IN ('pending', 'verified', 'failed', 'refunded', 'unconfigured_gateway')) DEFAULT 'pending',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_activity_logs (
+      id TEXT PRIMARY KEY,
+      admin_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_logs_created ON admin_activity_logs(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS guest_usage (
+      guest_key TEXT PRIMARY KEY,
+      chat_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_login_attempts (
+      attempt_key TEXT PRIMARY KEY,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      locked_until TEXT,
+      last_ip TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_security_events (
+      id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      email_masked TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT 'unknown',
+      success INTEGER NOT NULL DEFAULT 0,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_sec_events_created ON admin_security_events(created_at DESC);
+  `);
+
+  // Safe migrations for pre-existing databases
+  const convCols = db.prepare('PRAGMA table_info(conversations)').all() as Array<{ name: string }>;
+  const colNames = new Set(convCols.map((c) => c.name));
+  if (!colNames.has('is_pinned')) {
+    db.exec('ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!colNames.has('project_id')) {
+    db.exec('ALTER TABLE conversations ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;');
+  }
+
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  const userColNames = new Set(userCols.map((c) => c.name));
+  if (!userColNames.has('phone')) {
+    db.exec('ALTER TABLE users ADD COLUMN phone TEXT;');
+  }
+  if (!userColNames.has('totp_secret')) {
+    db.exec('ALTER TABLE users ADD COLUMN totp_secret TEXT;');
+  }
+  if (!userColNames.has('totp_enabled')) {
+    db.exec('ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;');
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone IS NOT NULL;');
+
+  seedInitialCatalog();
+}
+
+function seedInitialCatalog(): void {
+  const now = new Date().toISOString();
+
+  // 1. Seed Subscription Plans (only if empty so admin edits persist)
+  const planCount = (db.prepare('SELECT COUNT(*) as c FROM subscription_plans').get() as { c: number }).c;
+  if (planCount === 0) {
+    const insertPlan = db.prepare(`
+      INSERT INTO subscription_plans (
+        id, slug, name, target_audience, monthly_price_usd, yearly_price_usd,
+        monthly_credits, allowed_model_ids_json, max_input_tokens, max_output_tokens,
+        max_file_size_mb, daily_request_limit, features_json, tier_level, is_active, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `);
+
+    const plans = [
+      [
+        'plan-free',
+        'free',
+        'Free',
+        'For students and solo explorers',
+        0,
+        0,
+        250,
+        JSON.stringify(['mdl-gemini-hydrogen', 'mdl-gemini-flash-lite', 'mdl-gemini-image', 'mdl-gemini-video']),
+        32000,
+        4096,
+        4,
+        40,
+        JSON.stringify([
+          '250 monthly workspace credits',
+          'Gemini 4 Hydrogen & Flash Lite access',
+          'Image & Video Generation Studios',
+          'AI Chat, Writing & Coding modes',
+        ]),
+        0,
+        now,
+      ],
+      [
+        'plan-starter',
+        'starter',
+        'Starter',
+        'For creators and independent builders',
+        15,
+        144,
+        2500,
+        JSON.stringify([
+          'mdl-gemini-hydrogen',
+          'mdl-gemini-flash-lite',
+          'mdl-gemini-image',
+          'mdl-gemini-video',
+        ]),
+        64000,
+        8192,
+        10,
+        250,
+        JSON.stringify([
+          '2,500 monthly workspace credits',
+          'Gemini 4 Hydrogen & 3.1 Flash Lite',
+          'Image & Video Generation Studios',
+          '10 MB file assistant uploads',
+        ]),
+        1,
+        now,
+      ],
+      [
+        'plan-pro',
+        'pro',
+        'Pro',
+        'For full-stack engineers and power users',
+        39,
+        374,
+        9000,
+        JSON.stringify(['*']),
+        128000,
+        16384,
+        25,
+        1000,
+        JSON.stringify([
+          '9,000 monthly workspace credits',
+          'All Google Gemini 4 Models (Hydrogen, Neon, Carbon)',
+          'Priority Image & Video Generation Studios',
+          '25 MB multi-file assistant uploads',
+        ]),
+        2,
+        now,
+      ],
+      [
+        'plan-business',
+        'business',
+        'Business',
+        'For scaling teams and high-volume agencies',
+        99,
+        948,
+        30000,
+        JSON.stringify(['*']),
+        256000,
+        32768,
+        50,
+        5000,
+        JSON.stringify([
+          '30,000 monthly workspace credits',
+          'Unrestricted Google Gemini 4 model suite',
+          '50 MB document & dataset analysis',
+          'Dedicated billing invoice ledger & SLA',
+        ]),
+        3,
+        now,
+      ],
+    ];
+
+    const tx = db.transaction(() => {
+      for (const p of plans) insertPlan.run(...p);
+    });
+    tx();
+  }
+
+  // 2. Seed AI Providers
+  const providerCount = (db.prepare('SELECT COUNT(*) as c FROM ai_providers').get() as { c: number }).c;
+  if (providerCount === 0) {
+    const insertProvider = db.prepare(`
+      INSERT INTO ai_providers (
+        id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+    `);
+    const providers = [
+      ['prov-google', 'google', 'Google Gemini', 'https://generativelanguage.googleapis.com', 'GEMINI_API_KEY', 60000, 2, 120, now],
+      ['prov-openai', 'openai', 'OpenAI', 'https://api.openai.com/v1', 'OPENAI_API_KEY', 60000, 2, 90, now],
+      ['prov-anthropic', 'anthropic', 'Anthropic Claude', 'https://api.anthropic.com/v1', 'ANTHROPIC_API_KEY', 60000, 2, 60, now],
+      ['prov-deepseek', 'deepseek', 'DeepSeek', 'https://api.deepseek.com', 'DEEPSEEK_API_KEY', 60000, 2, 90, now],
+    ];
+    const tx = db.transaction(() => {
+      for (const p of providers) insertProvider.run(...p);
+    });
+    tx();
+  }
+
+  // 3. Seed AI Models
+  const modelCount = (db.prepare('SELECT COUNT(*) as c FROM ai_models').get() as { c: number }).c;
+  if (modelCount === 0) {
+    const insertModel = db.prepare(`
+      INSERT INTO ai_models (
+        id, provider_id, model_key, display_name, description, capabilities_json,
+        credit_cost_base, credit_cost_per_1k_tokens, provider_input_cost_per_1m,
+        provider_output_cost_per_1m, max_input_tokens, max_output_tokens,
+        min_plan_tier, is_active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+    `);
+
+    const models = [
+      [
+        'mdl-gemini-hydrogen',
+        'prov-google',
+        'gemini-4-hydrogen',
+        'Gemini 4 Hydrogen',
+        'Fast, versatile multimodal model for daily chat, writing, code, and file analysis.',
+        JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+        1,
+        0.5,
+        0.15,
+        0.6,
+        128000,
+        8192,
+        0,
+        now,
+        now,
+      ],
+      [
+        'mdl-gemini-flash-lite',
+        'prov-google',
+        'gemini-3.1-flash-lite',
+        'Gemini 3.1 Flash Lite',
+        'Ultra-low latency model optimized for rapid drafts, formatting, and high-volume tasks.',
+        JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+        1,
+        0.25,
+        0.075,
+        0.3,
+        128000,
+        8192,
+        0,
+        now,
+        now,
+      ],
+      [
+        'mdl-gemini-image',
+        'prov-google',
+        'gemini-3.1-flash-lite-image',
+        'Gemini Image Studio',
+        'Native image synthesis model for editorial visuals, product mockups, and creative direction.',
+        JSON.stringify(['image']),
+        15,
+        0,
+        0.03,
+        0.03,
+        8000,
+        1024,
+        1,
+        now,
+        now,
+      ],
+      [
+        'mdl-openai-4o',
+        'prov-openai',
+        'gpt-4o',
+        'GPT-4o',
+        'OpenAI flagship omni-modal reasoning model for complex coding and structured synthesis.',
+        JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+        4,
+        2.0,
+        2.5,
+        10.0,
+        128000,
+        16384,
+        2,
+        now,
+        now,
+      ],
+      [
+        'mdl-openai-4o-mini',
+        'prov-openai',
+        'gpt-4o-mini',
+        'GPT-4o Mini',
+        'Cost-efficient OpenAI assistant for structured writing, summaries, and light engineering.',
+        JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+        2,
+        0.6,
+        0.15,
+        0.6,
+        128000,
+        16384,
+        1,
+        now,
+        now,
+      ],
+      [
+        'mdl-claude-sonnet',
+        'prov-anthropic',
+        'claude-sonnet-4-20250514',
+        'Claude Sonnet 4',
+        'Anthropic editorial & software engineering specialist with crisp long-form prose.',
+        JSON.stringify(['chat', 'writing', 'coding', 'reasoning']),
+        5,
+        2.5,
+        3.0,
+        15.0,
+        200000,
+        8192,
+        2,
+        now,
+        now,
+      ],
+      [
+        'mdl-deepseek-chat',
+        'prov-deepseek',
+        'deepseek-chat',
+        'DeepSeek V3',
+        'High-efficiency open-weights model strong in backend architecture and multilingual prose.',
+        JSON.stringify(['chat', 'writing', 'coding']),
+        1,
+        0.5,
+        0.27,
+        1.1,
+        64000,
+        8192,
+        1,
+        now,
+        now,
+      ],
+      [
+        'mdl-deepseek-reasoner',
+        'prov-deepseek',
+        'deepseek-reasoner',
+        'DeepSeek R1',
+        'Step-by-step analytical reasoning model for algorithms, math, and root-cause debugging.',
+        JSON.stringify(['chat', 'coding', 'reasoning']),
+        3,
+        1.5,
+        0.55,
+        2.19,
+        64000,
+        8192,
+        2,
+        now,
+        now,
+      ],
+    ];
+
+    const tx = db.transaction(() => {
+      for (const m of models) insertModel.run(...m);
+    });
+    tx();
+  }
+
+  // Ensure full Google Gemini model lineup exists on both fresh and pre-existing databases
+  const upsertGeminiModel = db.prepare(`
+    INSERT OR IGNORE INTO ai_models (
+      id, provider_id, model_key, display_name, description, capabilities_json,
+      credit_cost_base, credit_cost_per_1k_tokens, provider_input_cost_per_1m,
+      provider_output_cost_per_1m, max_input_tokens, max_output_tokens,
+      min_plan_tier, is_active, created_at, updated_at
+    ) VALUES (?, 'prov-google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+  `);
+
+  upsertGeminiModel.run(
+    'mdl-gemini-neon',
+    'gemini-4-neon',
+    'Gemini 4 Neon',
+    'Flagship Google Gemini reasoning and engineering model for complex coding, math, and analysis.',
+    JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+    3,
+    1.5,
+    1.25,
+    5.0,
+    200000,
+    16384,
+    2,
+    now,
+    now
+  );
+
+  upsertGeminiModel.run(
+    'mdl-gemini-carbon',
+    'gemini-4-carbon',
+    'Gemini 4 Carbon',
+    'Deep reasoning Google Gemini model built for architecture, security auditing, and hard debugging.',
+    JSON.stringify(['chat', 'coding', 'reasoning']),
+    5,
+    2.0,
+    2.5,
+    10.0,
+    200000,
+    16384,
+    2,
+    now,
+    now
+  );
+
+  upsertGeminiModel.run(
+    'mdl-gemini-nano-banana-21',
+    'gemini-nano-banana-2.1',
+    'Nano Banana 2.1 (1K–4K)',
+    'High-resolution Gemini image generation & editing with 1K, 2K, and 4K output, ultra-wide ratios, and Web + Image Search grounding.',
+    JSON.stringify(['image']),
+    25,
+    0,
+    0.06,
+    0.06,
+    8000,
+    1024,
+    0,
+    now,
+    now
+  );
+
+  upsertGeminiModel.run(
+    'mdl-gemini-pro-image',
+    'gemini-3-pro-image',
+    'Gemini 3 Pro Image',
+    'Pro-grade Gemini image synthesis and editing built for studio lighting, intricate typography, and 1K–4K detail.',
+    JSON.stringify(['image']),
+    30,
+    0,
+    0.08,
+    0.08,
+    8000,
+    1024,
+    0,
+    now,
+    now
+  );
+
+  upsertGeminiModel.run(
+    'mdl-gemini-video',
+    'gemini-omni-1.2-flash',
+    'Gemini Omni Video',
+    'Multimodal text-to-video, image-to-video animation, and multi-turn video extension via Gemini Interactions API.',
+    JSON.stringify(['video']),
+    35,
+    0,
+    0.15,
+    0.15,
+    8000,
+    1024,
+    0,
+    now,
+    now
+  );
+
+  // Ensure OpenRouter unified multi-provider gateway exists on both fresh and pre-existing databases
+  db.prepare(`
+    INSERT OR IGNORE INTO ai_providers (
+      id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
+    ) VALUES ('prov-openrouter', 'openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1', 'OPENROUTER_API_KEY', 1, 90000, 2, 120, ?)
+  `).run(now);
+
+  const upsertOpenRouterModel = db.prepare(`
+    INSERT OR IGNORE INTO ai_models (
+      id, provider_id, model_key, display_name, description, capabilities_json,
+      credit_cost_base, credit_cost_per_1k_tokens, provider_input_cost_per_1m,
+      provider_output_cost_per_1m, max_input_tokens, max_output_tokens,
+      min_plan_tier, is_active, created_at, updated_at
+    ) VALUES (?, 'prov-openrouter', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+  `);
+
+  const openRouterModels: Array<
+    [string, string, string, string, string, number, number, number, number, number, number, number]
+  > = [
+    [
+      'mdl-or-auto',
+      'openrouter/auto',
+      'Auto Router',
+      'Automatically routes every prompt to the best available frontier model via your single OpenRouter API key.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      2,
+      1.0,
+      0.5,
+      1.5,
+      128000,
+      8192,
+      0,
+    ],
+    [
+      'mdl-or-gpt4o',
+      'openai/gpt-4o',
+      'GPT-4o',
+      'OpenAI flagship omni-modal model for coding, writing, vision, and complex tasks via OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      4,
+      2.0,
+      2.5,
+      10.0,
+      128000,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-gpt4o-mini',
+      'openai/gpt-4o-mini',
+      'GPT-4o Mini',
+      'Fast, cost-efficient OpenAI assistant routed through OpenRouter for everyday chat, writing, and vision.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      1,
+      0.5,
+      0.15,
+      0.6,
+      128000,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-claude-sonnet',
+      'anthropic/claude-sonnet-5.5',
+      'Claude Sonnet 5.5',
+      'Anthropic editorial, architecture, and software engineering specialist via OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      5,
+      2.5,
+      3.0,
+      15.0,
+      200000,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-deepseek-pro',
+      'deepseek/deepseek-v4-pro-0813',
+      'DeepSeek V4 Pro',
+      'High-efficiency DeepSeek reasoning and coding powerhouse accessed through OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'reasoning']),
+      2,
+      1.0,
+      0.5,
+      2.0,
+      128000,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-llama-33',
+      'meta-llama/llama-3.3-70b-instruct',
+      'Llama 3.3 70B',
+      'Meta open-weights 70B model via OpenRouter for fast multilingual writing and analysis.',
+      JSON.stringify(['chat', 'writing', 'coding']),
+      1,
+      0.4,
+      0.12,
+      0.3,
+      128000,
+      8192,
+      0,
+    ],
+    [
+      'mdl-or-nano-banana-21',
+      'google/gemini-nano-banana-2.1',
+      'Nano Banana 2.1',
+      'High-resolution 1K–4K Gemini image generation & editing routed through OpenRouter.',
+      JSON.stringify(['image']),
+      25,
+      0,
+      0.06,
+      0.06,
+      8000,
+      1024,
+      0,
+    ],
+    [
+      'mdl-or-gpt5-image-mini',
+      'openai/gpt-5-image-mini',
+      'GPT-5 Image Mini',
+      'Fast OpenAI image generation and editing via your single OpenRouter API key.',
+      JSON.stringify(['image']),
+      20,
+      0,
+      0.04,
+      0.04,
+      8000,
+      1024,
+      0,
+    ],
+    [
+      'mdl-or-gpt5-image',
+      'openai/gpt-5-image',
+      'GPT-5 Image',
+      'Flagship OpenAI photorealistic image synthesis and detailed text rendering via OpenRouter.',
+      JSON.stringify(['image']),
+      30,
+      0,
+      0.08,
+      0.08,
+      8000,
+      1024,
+      0,
+    ],
+  ];
+
+  for (const m of openRouterModels) {
+    upsertOpenRouterModel.run(...m, now, now);
+  }
+
+  const openRouterFreeModels: Array<
+    [string, string, string, string, string, number, number, number, number, number, number, number]
+  > = [
+    [
+      'mdl-or-free-router',
+      'openrouter/free',
+      'Free Models Router',
+      'Automatically routes your prompt to the best available free model at zero API cost.',
+      JSON.stringify(['chat', 'writing', 'coding']),
+      1,
+      0.25,
+      0,
+      0,
+      128000,
+      4096,
+      0,
+    ],
+    [
+      'mdl-or-gemma-4-31b',
+      'google/gemma-4-31b-it:free',
+      'Gemma 4 31B',
+      'Fast, capable open-weights Google Gemma 4 31B model available on the free tier.',
+      JSON.stringify(['chat', 'writing', 'coding']),
+      1,
+      0.25,
+      0,
+      0,
+      128000,
+      4096,
+      0,
+    ],
+    [
+      'mdl-or-nemotron-ultra',
+      'nvidia/nemotron-3-ultra-550b-a55b:free',
+      'Nemotron 3 Ultra',
+      'NVIDIA 550B reasoning and coding powerhouse available free of charge.',
+      JSON.stringify(['chat', 'writing', 'coding', 'reasoning']),
+      1,
+      0.25,
+      0,
+      0,
+      128000,
+      4096,
+      0,
+    ],
+    [
+      'mdl-or-nemotron-super-vl',
+      'nvidia/nemotron-3.5-super-vl:free',
+      'Nemotron 3.5 Super VL',
+      'Multimodal vision and language model from NVIDIA available on the free tier.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      1,
+      0.25,
+      0,
+      0,
+      128000,
+      4096,
+      0,
+    ],
+  ];
+
+  for (const m of openRouterFreeModels) {
+    upsertOpenRouterModel.run(...m, now, now);
+  }
+
+  // Strip provider name suffixes from existing model display names so only clean model names appear
+  db.prepare(
+    "UPDATE ai_models SET display_name = TRIM(REPLACE(display_name, '(OpenRouter)', '')) WHERE display_name LIKE '%(OpenRouter)%'"
+  ).run();
+  db.prepare(
+    "UPDATE ai_models SET display_name = 'Auto Router' WHERE id = 'mdl-or-auto' AND display_name = 'OpenRouter Auto Router'"
+  ).run();
+
+  const hasOpenRouterKey = isProviderEnvConfigured('OPENROUTER_API_KEY');
+
+  // Active free-first lineup: Google Gemini (built-in) + OpenRouter :free models (if key present).
+  // Paid OpenAI & paid OpenRouter models stay registered in Admin Panel and paused for now to prevent $0 credit errors.
+  const activeProviderSlugs: string[] = ['google'];
+  if (hasOpenRouterKey) {
+    activeProviderSlugs.push('openrouter');
+  }
+  const slugPlaceholders = activeProviderSlugs.map(() => '?').join(', ');
+  db.prepare(`UPDATE ai_providers SET is_active = 1 WHERE slug IN (${slugPlaceholders})`).run(...activeProviderSlugs);
+  db.prepare(`UPDATE ai_providers SET is_active = 0 WHERE slug NOT IN (${slugPlaceholders})`).run(...activeProviderSlugs);
+
+  // Pause all models first, then explicitly enable verified free models
+  db.prepare('UPDATE ai_models SET is_active = 0').run();
+
+  db.prepare(
+    "UPDATE ai_models SET display_name = 'Gemini Flash Image (Nano Banana Lite)', description = 'Fast general-purpose Gemini image generation and editing across standard aspect ratios.' WHERE id = 'mdl-gemini-image'"
+  ).run();
+
+  // Enable all Google Gemini free-tier chat, reasoning, image & video models across plans
+  db.prepare(
+    `UPDATE ai_models SET min_plan_tier = 0, is_active = 1
+     WHERE id IN (
+       'mdl-gemini-hydrogen',
+       'mdl-gemini-flash-lite',
+       'mdl-gemini-neon',
+       'mdl-gemini-carbon',
+       'mdl-gemini-image',
+       'mdl-gemini-nano-banana-21',
+       'mdl-gemini-pro-image',
+       'mdl-gemini-video'
+     )`
+  ).run();
+
+  if (hasOpenRouterKey) {
+    db.prepare(
+      `UPDATE ai_models SET min_plan_tier = 0, is_active = 1
+       WHERE id IN (
+         'mdl-or-free-router',
+         'mdl-or-nemotron-ultra',
+         'mdl-or-nemotron-super-vl'
+       )`
+    ).run();
+  }
+
+  // Ensure users whose default_model_id pointed to a paused paid model fall back cleanly to Gemini 4 Hydrogen
+  db.prepare(
+    `UPDATE users SET default_model_id = 'mdl-gemini-hydrogen'
+     WHERE default_model_id NOT IN (SELECT id FROM ai_models WHERE is_active = 1)`
+  ).run();
+
+  // Align subscription plans on existing databases to all active free models
+  const coreAllowedModels = JSON.stringify([
+    'mdl-gemini-hydrogen',
+    'mdl-gemini-flash-lite',
+    'mdl-gemini-neon',
+    'mdl-gemini-carbon',
+    'mdl-gemini-image',
+    'mdl-gemini-nano-banana-21',
+    'mdl-gemini-pro-image',
+    'mdl-gemini-video',
+    'mdl-or-free-router',
+    'mdl-or-nemotron-ultra',
+    'mdl-or-nemotron-super-vl',
+  ]);
+  db.prepare("UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ? WHERE id = 'plan-free'").run(
+    coreAllowedModels,
+    JSON.stringify([
+      '250 monthly workspace credits',
+      'Gemini 4 Hydrogen, Neon, Carbon & Flash Lite access',
+      'Free open-weights models (Nemotron Ultra, Super VL & Free Router)',
+      'AI Chat, Writing, Coding, Image & Video modes',
+    ])
+  );
+  db.prepare("UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ? WHERE id = 'plan-starter'").run(
+    coreAllowedModels,
+    JSON.stringify([
+      '2,500 monthly workspace credits',
+      'All Gemini 4 & Free Open-Weights Models',
+      'All Image Generation Studios (1K–4K & Editing)',
+      '10 MB file assistant uploads',
+    ])
+  );
+  db.prepare("UPDATE subscription_plans SET features_json = ? WHERE id = 'plan-pro'").run(
+    JSON.stringify([
+      '9,000 monthly workspace credits',
+      'All Active Frontier & Open-Weights Models',
+      'Priority Image (up to 4K) & Video Studios',
+      '25 MB multi-file assistant uploads',
+    ])
+  );
+  db.prepare("UPDATE subscription_plans SET features_json = ? WHERE id = 'plan-business'").run(
+    JSON.stringify([
+      '30,000 monthly workspace credits',
+      'Unrestricted Workspace Model Suite',
+      '50 MB document & dataset analysis',
+      'Dedicated billing invoice ledger & SLA',
+    ])
+  );
+
+  // 4. Seed System Settings
+  const settingCount = (db.prepare('SELECT COUNT(*) as c FROM system_settings').get() as { c: number }).c;
+  if (settingCount === 0) {
+    const insertSetting = db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)'
+    );
+    const defaults: Array<[string, string]> = [
+      ['siteName', 'Zelora AI'],
+      ['tagline', 'One Workspace. Multiple AI Models.'],
+      ['supportEmail', 'support@zelora.ai'],
+      ['allowRegistration', 'true'],
+      ['defaultFreeCredits', '250'],
+      ['maintenanceMode', 'false'],
+    ];
+    const tx = db.transaction(() => {
+      for (const [k, v] of defaults) insertSetting.run(k, v, now);
+    });
+    tx();
+  }
+
+  // 5. Ensure no legacy demo/sample seed rows remain in the database (real user & workspace data only)
+  const cleanupDemoTx = db.transaction(() => {
+    db.prepare("DELETE FROM usage_logs WHERE id LIKE 'usg-seed-%' OR user_id LIKE 'usr-seed-%'").run();
+    db.prepare("DELETE FROM payments WHERE id LIKE 'pay-seed-%' OR user_id LIKE 'usr-seed-%'").run();
+    db.prepare("DELETE FROM subscriptions WHERE id LIKE 'sub-seed-%' OR user_id LIKE 'usr-seed-%'").run();
+    db.prepare("DELETE FROM users WHERE id LIKE 'usr-seed-%'").run();
+  });
+  cleanupDemoTx();
+}
+
+export function getSystemSettings(): Record<string, string> {
+  const rows = db.prepare('SELECT key, value FROM system_settings').all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  const map: Record<string, string> = {};
+  for (const row of rows) map[row.key] = row.value;
+  return map;
+}
+
+export function getRuntimeConfig() {
+  const raw = getSystemSettings();
+  const parsedGuestLimit = Number.parseInt(raw.guestChatLimit ?? '5', 10);
+  const guestChatLimit = Number.isFinite(parsedGuestLimit)
+    ? Math.max(0, Math.min(100, parsedGuestLimit))
+    : 5;
+
+  return {
+    maintenanceMode: raw.maintenanceMode === 'true',
+    maintenanceMessage:
+      raw.maintenanceMessage?.trim() ||
+      'Zelora AI is undergoing scheduled maintenance. Please check back shortly.',
+    announcementEnabled: raw.announcementEnabled === 'true',
+    announcementText: raw.announcementText?.trim() || '',
+    guestChatEnabled: raw.guestChatEnabled !== 'false',
+    guestChatLimit,
+    voiceChatEnabled: raw.voiceChatEnabled !== 'false',
+    imageStudioEnabled: raw.imageStudioEnabled !== 'false',
+    videoStudioEnabled: raw.videoStudioEnabled !== 'false',
+    fileUploadEnabled: raw.fileUploadEnabled !== 'false',
+    defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-gemini-hydrogen',
+    globalSystemPrompt: raw.globalSystemPrompt?.trim() || '',
+  };
+}
+
+export function logAdminActivity(params: {
+  adminUserId: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details?: Record<string, unknown>;
+}): void {
+  db.prepare(`
+    INSERT INTO admin_activity_logs (id, admin_user_id, action, target_type, target_id, details_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    'alog-' + crypto.randomUUID(),
+    params.adminUserId,
+    params.action,
+    params.targetType,
+    params.targetId,
+    JSON.stringify(params.details ?? {}),
+    new Date().toISOString()
+  );
+}
