@@ -590,3 +590,60 @@ export function isAllowedProviderBaseUrl(rawUrl: string): { valid: boolean; erro
     return { valid: false, error: 'Provider Base URL must be a valid HTTPS URL.' };
   }
 }
+
+export function verifySslCommerzValidationPayload(params: {
+  payload: {
+    status?: unknown;
+    tran_id?: unknown;
+    amount?: unknown;
+    currency?: unknown;
+  };
+  expectedTranId: string;
+  expectedAmountBdt: number;
+  expectedAmountUsd: number;
+}): { valid: boolean; reason?: string } {
+  const status = typeof params.payload.status === 'string' ? params.payload.status.toUpperCase() : '';
+  if (status !== 'VALID' && status !== 'VALIDATED') {
+    return { valid: false, reason: 'Payment status is not valid.' };
+  }
+
+  const returnedTranId =
+    typeof params.payload.tran_id === 'string' ? params.payload.tran_id.trim() : '';
+  if (!returnedTranId || returnedTranId !== params.expectedTranId) {
+    return { valid: false, reason: 'Transaction ID does not match the payment order.' };
+  }
+
+  const paidAmount = Number(params.payload.amount);
+  if (!Number.isFinite(paidAmount) || paidAmount <= 0) {
+    return { valid: false, reason: 'Missing or invalid paid amount from gateway.' };
+  }
+
+  const currency =
+    typeof params.payload.currency === 'string' ? params.payload.currency.toUpperCase() : 'BDT';
+  const expectedAmount = currency === 'USD' ? params.expectedAmountUsd : params.expectedAmountBdt;
+  if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
+    return { valid: false, reason: 'Stored payment order amount is invalid.' };
+  }
+
+  // Allow tiny rounding variance (max 1% or 1 unit) while rejecting underpayments
+  const minAccepted = Math.max(0.01, expectedAmount - Math.max(1, expectedAmount * 0.01));
+  if (paidAmount < minAccepted) {
+    return {
+      valid: false,
+      reason: `Paid amount (${paidAmount} ${currency}) is lower than expected (${expectedAmount} ${currency}).`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export function isSafeExternalCheckoutUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+

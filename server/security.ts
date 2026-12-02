@@ -307,6 +307,31 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
+export function optionalAuth(req: Request, _res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    next();
+    return;
+  }
+
+  const tokenHash = hashSessionToken(token);
+  const row = db
+    .prepare(
+      `SELECT u.id, u.email, u.name, u.role, u.status, u.credits_balance, u.plan_id,
+              u.billing_cycle, u.cycle_renews_at, u.default_model_id, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash) as (AuthenticatedUserRow & { expires_at: string }) | undefined;
+
+  if (row && Date.parse(row.expires_at) > Date.now() && row.status !== 'suspended') {
+    req.authUser = row;
+    req.sessionTokenHash = tokenHash;
+  }
+  next();
+}
+
 export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   requireAuth(req, res, () => {
     if (!req.authUser || req.authUser.role !== 'admin') {

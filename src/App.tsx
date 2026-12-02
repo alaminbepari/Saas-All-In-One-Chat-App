@@ -11,13 +11,24 @@ import type { RuntimeConfigMap, UserProfile } from '../shared/types';
 import { GUEST_FREE_CHAT_LIMIT, isAdminPortalPath } from '../shared/billingLogic';
 import { api, getAuthToken, setAuthToken, setOnUnauthorizedHandler, setSessionActive } from './lib/api';
 import { auth } from './lib/firebase';
-import { ensureFirestoreUserProfile, subscribeAppSettings } from './lib/firestoreSync';
+import {
+  clearFirestoreSyncQueue,
+  ensureFirestoreUserProfile,
+  subscribeAppSettings,
+} from './lib/firestoreSync';
+import { readPersistedTheme, savePersistedTheme } from './lib/themeUtils';
 import { pageRouteVariants } from './lib/motionConfig';
 import { AuthView } from './components/AuthView';
 import { UserWorkspace } from './components/UserWorkspace';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AdminPortalGate } from './components/AdminPortalGate';
 import { LegalPageView, type LegalDocType } from './components/LegalPageView';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  computeViewportHeightPx,
+  isKeyboardLikelyOpen,
+  shouldLockDocumentScroll,
+} from './lib/viewportUtils';
 
 function resolveLegalDocFromPath(rawPath: string): LegalDocType | null {
   const clean = rawPath.trim().replace(/\/+$/, '').toLowerCase();
@@ -34,7 +45,7 @@ function getPathForLegalDoc(doc: LegalDocType): string {
 }
 
 export default function App() {
-  const [theme, setTheme] = useState<'dark' | 'light'>('light');
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => readPersistedTheme('light'));
   const [pathname, setPathname] = useState<string>(() => window.location.pathname);
   const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() =>
     isAdminPortalPath(window.location.pathname)
@@ -80,11 +91,33 @@ export default function App() {
   const themeRef = useRef(theme);
   useEffect(() => {
     themeRef.current = theme;
+    savePersistedTheme(theme);
     const root = document.documentElement;
+    const bgColor = theme === 'dark' ? '#212121' : '#ffffff';
     if (theme === 'dark') {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
+    }
+    root.style.colorScheme = theme;
+    root.style.backgroundColor = bgColor;
+    document.body.style.backgroundColor = bgColor;
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', bgColor);
+    }
+    const metaNavButton = document.querySelector('meta[name="msapplication-navbutton-color"]');
+    if (metaNavButton) {
+      metaNavButton.setAttribute('content', bgColor);
+    }
+    const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+    if (metaColorScheme) {
+      metaColorScheme.setAttribute('content', theme);
+    }
+    const metaStatusBar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (metaStatusBar) {
+      metaStatusBar.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
     }
   }, [theme]);
 
@@ -177,8 +210,12 @@ export default function App() {
       if (!active) return;
       if (fbUser && fbUser.emailVerified) {
         setFirebaseUid(fbUser.uid);
-        // Never overwrite an already-active in-memory session token (e.g. Admin Portal session)
-        if (getAuthToken()) return;
+        // Never overwrite an already-active in-memory session token (e.g. Admin Portal session),
+        // but still ensure the Firestore users/{uid} profile doc exists for subcollection rules.
+        if (getAuthToken()) {
+          void ensureFirestoreUserProfile(fbUser, { theme: themeRef.current }).catch(() => {});
+          return;
+        }
         try {
           const idToken = await fbUser.getIdToken();
           const res = await api.firebaseLogin({ idToken });
@@ -189,10 +226,6 @@ export default function App() {
             void ensureFirestoreUserProfile(fbUser, {
               defaultModelId: res.user.defaultModelId,
               theme: themeRef.current,
-              creditsBalance: res.user.creditsBalance,
-              planId: res.user.planId,
-              planName: res.user.planName,
-              billingCycle: res.user.billingCycle,
             }).catch(() => {});
           }
         } catch {
@@ -250,6 +283,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    clearFirestoreSyncQueue();
     setAuthToken(null);
     setSessionActive(false);
     setFirebaseUid(null);
@@ -276,9 +310,60 @@ export default function App() {
         : 'admin-gate'
       : 'workspace';
 
+  const isMaintenanceActive = runtimeConfig.maintenanceMode && user?.role !== 'admin';
+  const lockDocumentScroll = shouldLockDocumentScroll(routeKey, isMaintenanceActive);
+
+  // Keep --app-height synced to the real visual viewport so the header stays locked
+  // at the top and the composer docks smoothly above the mobile keyboard.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (lockDocumentScroll) {
+      root.classList.add('zelora-app-locked');
+      window.scrollTo(0, 0);
+    } else {
+      root.classList.remove('zelora-app-locked', 'zelora-keyboard-open');
+    }
+
+    const syncViewport = () => {
+      const vv = window.visualViewport;
+      const heightPx = computeViewportHeightPx(vv?.height, window.innerHeight);
+      if (heightPx !== null) {
+        root.style.setProperty('--app-height', `${heightPx}px`);
+      }
+      const layoutHeight = window.innerHeight || document.documentElement.clientHeight;
+      const keyboardOpen = isKeyboardLikelyOpen(vv?.height, layoutHeight);
+      root.classList.toggle('zelora-keyboard-open', lockDocumentScroll && keyboardOpen);
+
+      if (lockDocumentScroll && (window.scrollY !== 0 || window.scrollX !== 0)) {
+        window.scrollTo(0, 0);
+      }
+    };
+
+    syncViewport();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', syncViewport, { passive: true });
+    window.addEventListener('orientationchange', syncViewport, { passive: true });
+    vv?.addEventListener('resize', syncViewport, { passive: true });
+    vv?.addEventListener('scroll', syncViewport, { passive: true });
+
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+      root.classList.remove('zelora-app-locked', 'zelora-keyboard-open');
+    };
+  }, [lockDocumentScroll]);
+
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen bg-white dark:bg-[#212121]">
+      <div
+        className={
+          lockDocumentScroll
+            ? 'h-[var(--app-height,100dvh)] w-full max-w-full overflow-hidden bg-white dark:bg-[#212121]'
+            : 'min-h-[100dvh] w-full max-w-full overflow-x-hidden bg-white dark:bg-[#212121]'
+        }
+      >
         <AnimatePresence mode="wait">
           {routeKey === 'checking' && (
             <motion.div
@@ -401,7 +486,7 @@ export default function App() {
                 initial="initial"
                 animate="animate"
                 exit="exit"
-                className="min-h-screen"
+                className="h-full w-full max-w-full overflow-hidden"
               >
                 <UserWorkspace
                   user={user}
@@ -441,6 +526,7 @@ export default function App() {
             />
           )}
         </AnimatePresence>
+        <OfflineIndicator />
       </div>
     </MotionConfig>
   );

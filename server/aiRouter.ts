@@ -92,10 +92,22 @@ export function isProviderEnvConfigured(envKeyName: string): boolean {
 
 export function buildModeSystemInstruction(
   mode: WorkspaceMode,
-  modeOptions?: Record<string, string>
+  modeOptions?: Record<string, string>,
+  isVoiceMode = false
 ): string {
-  const base =
-    'You are Zelora AI, a precise, helpful, and structured assistant. Format code in fenced Markdown blocks with language identifiers. Be direct, thorough, and clear.';
+  const multilingualRule =
+    'AUTOMATIC LANGUAGE MATCHING: Always detect the exact language, dialect, and script of the user\'s latest message (such as English, বাংলা/Bangla, Banglish/Romanized Bengali, हिन्दी/Hindi, Hinglish, اردو/Urdu, العربية/Arabic, Español, Français, etc.) and respond naturally and fluently in that exact same language and script—unless the user explicitly asks you to translate or respond in a different language. Never ask the user to switch languages manually.';
+
+  const voiceRule = isVoiceMode
+    ? ' LIVE VOICE MODE: You are in a real-time spoken voice conversation. Keep your reply warm, natural, direct, and easy to listen to aloud (typically 1 to 4 concise spoken sentences unless the user asks for a detailed explanation). Avoid raw Markdown symbols, bullet characters, tables, or code fences unless specifically requested, and speak natively in the user\'s detected language.'
+    : '';
+
+  const base = `You are Zelora AI, a precise, helpful, and structured assistant. ${multilingualRule}${voiceRule} ${
+    isVoiceMode
+      ? ''
+      : 'Format code in fenced Markdown blocks with language identifiers. Be direct, thorough, and clear.'
+  }`.trim();
+
   if (mode === 'writing') {
     const tone = modeOptions?.tone || 'Executive & Clear';
     const format = modeOptions?.format || 'Article / Essay';
@@ -117,7 +129,7 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getGeminiClient(): GoogleGenAI {
+function getGeminiClient(apiVersion?: 'v1' | 'v1beta'): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey.startsWith('MY_')) {
     throw new Error(
@@ -126,6 +138,7 @@ function getGeminiClient(): GoogleGenAI {
   }
   return new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -764,27 +777,58 @@ export async function routeVideoGeneration(params: {
   duration: '5s' | '8s' | '10s' | '15s';
   resolution: '360p' | '720p' | '1080p';
   referenceImage?: { dataBase64: string; mimeType: string };
+  endFrameImage?: { dataBase64: string; mimeType: string };
   previousInteractionId?: string;
-}): Promise<{ videoDataUrl: string; mimeType: string; interactionId: string }> {
+  signal?: AbortSignal;
+}): Promise<{ videoDataUrl: string; mimeType: string; interactionId: string; duration: '5s' | '8s' | '10s' | '15s' }> {
   if (params.providerSlug !== 'google') {
     throw new Error(`Provider ${params.providerSlug} does not support video generation.`);
   }
 
   const ai = getGeminiClient();
 
-  const inputPayload = params.referenceImage
-    ? [
-        {
-          type: 'image' as const,
-          mime_type: params.referenceImage.mimeType,
-          data: params.referenceImage.dataBase64,
-        },
-        {
-          type: 'text' as const,
-          text: params.prompt,
-        },
-      ]
-    : params.prompt;
+  const hasStart = Boolean(params.referenceImage);
+  const hasEnd = Boolean(params.endFrameImage);
+  // Keyframe interpolation (start + end frame) supports durations up to 10s
+  const effectiveDuration: '5s' | '8s' | '10s' | '15s' =
+    hasStart && hasEnd && params.duration === '15s' ? '10s' : params.duration;
+
+  let inputPayload:
+    | string
+    | Array<{ type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }>;
+
+  if (hasStart || hasEnd) {
+    const parts: Array<
+      { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
+    > = [];
+    if (params.referenceImage) {
+      parts.push({
+        type: 'image',
+        mime_type: params.referenceImage.mimeType,
+        data: params.referenceImage.dataBase64,
+      });
+    }
+    if (params.endFrameImage) {
+      parts.push({
+        type: 'image',
+        mime_type: params.endFrameImage.mimeType,
+        data: params.endFrameImage.dataBase64,
+      });
+    }
+    const frameGuidance =
+      hasStart && hasEnd
+        ? 'Use the first image as the opening frame and smoothly transition to the second image as the final frame. '
+        : hasEnd
+        ? 'Build the motion smoothly so the clip finishes on the provided ending frame. '
+        : '';
+    parts.push({
+      type: 'text',
+      text: `${frameGuidance}${params.prompt}`.trim(),
+    });
+    inputPayload = parts;
+  } else {
+    inputPayload = params.prompt;
+  }
 
   try {
     const requestParams: Record<string, unknown> = {
@@ -796,7 +840,7 @@ export async function routeVideoGeneration(params: {
       response_format: {
         type: 'video',
         aspect_ratio: params.aspectRatio,
-        duration: params.duration,
+        duration: effectiveDuration,
         resolution: params.resolution,
       },
     };
@@ -806,7 +850,7 @@ export async function routeVideoGeneration(params: {
 
     const interaction = (await ai.interactions.create(
       requestParams as Parameters<typeof ai.interactions.create>[0],
-      { timeout: 300000 }
+      { timeout: 300000, signal: params.signal }
     )) as unknown as {
       id?: string;
       output_video?: { data?: string; uri?: string; mime_type?: string } | null;
@@ -835,6 +879,7 @@ export async function routeVideoGeneration(params: {
         videoDataUrl: `data:${mimeType};base64,${videoPart.data}`,
         mimeType,
         interactionId: interaction.id || '',
+        duration: effectiveDuration,
       };
     }
 
@@ -842,6 +887,7 @@ export async function routeVideoGeneration(params: {
       const apiKey = process.env.GEMINI_API_KEY || '';
       const dlRes = await fetch(videoPart.uri, {
         headers: { 'x-goog-api-key': apiKey },
+        signal: params.signal,
       });
       if (!dlRes.ok) {
         throw new Error(`Failed to fetch generated video asset (${dlRes.status}).`);
@@ -852,6 +898,7 @@ export async function routeVideoGeneration(params: {
         videoDataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
         mimeType,
         interactionId: interaction.id || '',
+        duration: effectiveDuration,
       };
     }
 
@@ -862,4 +909,166 @@ export async function routeVideoGeneration(params: {
     throw new Error(formatProviderError(err));
   }
 }
+
+export async function enhanceVideoPromptWithGemini(params: {
+  prompt: string;
+  style?: string;
+  camera?: string;
+  motionIntensity?: 'subtle' | 'normal' | 'dynamic';
+  aspectRatio?: '16:9' | '9:16';
+}): Promise<{ enhancedPrompt: string }> {
+  const ai = getGeminiClient();
+  const hints = [
+    params.style ? `Style preference: ${params.style}` : null,
+    params.camera ? `Camera motion preference: ${params.camera}` : null,
+    params.motionIntensity ? `Motion intensity: ${params.motionIntensity}` : null,
+    params.aspectRatio ? `Aspect ratio framing: ${params.aspectRatio}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const instruction = [
+    'You are an award-winning cinematography director specializing in AI video generation prompts.',
+    'Rewrite the user idea (which may be in Bangla, Banglish, or English) into ONE rich, vivid, production-ready English video prompt (2-4 sentences, max 450 characters).',
+    'Include specific subject action, camera movement, lens/framing, lighting, atmosphere, and natural audio mood.',
+    'Output ONLY the final enhanced prompt text with no quotes, markdown, labels, or explanation.',
+    hints ? `\nUser studio controls:\n${hints}` : '',
+    `\nUser idea: ${params.prompt.trim()}`,
+  ].join('\n');
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: instruction,
+    });
+    const cleaned = (response.text ?? '')
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .slice(0, 1200);
+    if (!cleaned) {
+      throw new Error('Could not enhance prompt right now.');
+    }
+    return { enhancedPrompt: cleaned };
+  } catch (err) {
+    throw new Error(formatProviderError(err));
+  }
+}
+
+
+export type GeminiVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+
+export async function transcribeAudioWithGemini(params: {
+  audioBase64: string;
+  mimeType: string;
+}): Promise<{ transcript: string }> {
+  const audioPart = {
+    inlineData: {
+      mimeType: params.mimeType,
+      data: params.audioBase64,
+    },
+  };
+
+  const transcribePrompt =
+    'Automatically detect the spoken language(s) and transcribe this audio verbatim in its exact original language without translating or adding commentary. Output only the spoken transcript. If there is only silence or background noise with no speech, output an empty string.';
+
+  const attempts: Array<{ model: string; apiVersion: 'v1beta' | 'v1' }> = [
+    { model: 'gemini-3.5-transcribe', apiVersion: 'v1beta' },
+    { model: 'gemini-4-hydrogen', apiVersion: 'v1beta' },
+    { model: 'gemini-4-hydrogen', apiVersion: 'v1' },
+  ];
+
+  let lastError: unknown = null;
+
+  for (const attempt of attempts) {
+    try {
+      const ai = getGeminiClient(attempt.apiVersion);
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents: {
+          parts: [audioPart, { text: transcribePrompt }],
+        },
+      });
+
+      const raw = (response.text ?? '').trim();
+      // Guard against models echoing silence placeholders
+      const cleaned = /^(?:\[?(?:silence|no speech|inaudible|blank_audio|background noise)\]?|\.{2,})$/i.test(
+        raw
+      )
+        ? ''
+        : raw;
+
+      return { transcript: cleaned };
+    } catch (err) {
+      lastError = err;
+      const msg = formatProviderError(err).toLowerCase();
+      // Stop immediately on invalid API key; retry next candidate on 404/unsupported/model errors
+      if (msg.includes('api key not valid') || msg.includes('api_key_invalid')) {
+        break;
+      }
+    }
+  }
+
+  throw new Error(formatProviderError(lastError));
+}
+
+export async function synthesizeSpeechWithGemini(params: {
+  text: string;
+  voiceName?: GeminiVoiceName;
+}): Promise<{ audioBase64: string; mimeType: 'audio/wav' }> {
+  const ai = getGeminiClient('v1beta');
+  const voiceName: GeminiVoiceName = params.voiceName || 'Kore';
+
+  const runTts = async (includeSpeechConfig: boolean) => {
+    const config: Record<string, unknown> = {
+      responseModalities: ['AUDIO'],
+    };
+    if (includeSpeechConfig) {
+      config.speechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+      };
+    }
+    return ai.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: params.text }],
+        },
+      ],
+      config: config as Parameters<typeof ai.models.generateContent>[0]['config'],
+    });
+  };
+
+  try {
+    let response;
+    try {
+      response = await runTts(true);
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (msg.includes('speechConfig') || msg.includes('Cannot find field')) {
+        response = await runTts(false);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const base64Audio =
+      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+    if (!base64Audio) {
+      throw new Error('Speech synthesis did not return audio data.');
+    }
+
+    return {
+      audioBase64: base64Audio,
+      mimeType: 'audio/wav',
+    };
+  } catch (err) {
+    throw new Error(formatProviderError(err));
+  }
+}
+
 

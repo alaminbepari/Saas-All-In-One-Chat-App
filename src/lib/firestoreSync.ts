@@ -21,7 +21,51 @@ import type {
   ProjectRecord,
   WorkspaceMode,
 } from '../../shared/types';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  isBrowserOffline,
+  isFirestoreOfflineError,
+  normalizeUsageLogMode,
+  shouldReportFirestoreError,
+} from './firestoreErrorUtils';
+
+const verifiedUserProfileUids = new Set<string>();
+const inflightUserProfilePromises = new Map<string, Promise<boolean>>();
+
+const pendingOnlineRetries = new Map<string, () => Promise<void>>();
+let onlineRetryListenerBound = false;
+
+export function clearFirestoreSyncQueue(): void {
+  pendingOnlineRetries.clear();
+  verifiedUserProfileUids.clear();
+  inflightUserProfilePromises.clear();
+}
+
+function scheduleRetryWhenOnline(key: string, task: () => Promise<void>): void {
+  if (typeof window === 'undefined') return;
+  pendingOnlineRetries.set(key, task);
+  if (!onlineRetryListenerBound) {
+    onlineRetryListenerBound = true;
+    window.addEventListener('online', () => {
+      const entries = Array.from(pendingOnlineRetries.entries());
+      pendingOnlineRetries.clear();
+      for (const [, fn] of entries) {
+        void fn().catch(() => {});
+      }
+    });
+  }
+}
+
+function reportFirestoreFailure(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): void {
+  if (!shouldReportFirestoreError(error)) {
+    return;
+  }
+  handleFirestoreError(error, operationType, path);
+}
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const VALID_MODES = new Set<WorkspaceMode>(['chat', 'writing', 'coding', 'file']);
@@ -67,10 +111,6 @@ export async function ensureFirestoreUserProfile(
   options?: {
     defaultModelId?: string;
     theme?: 'light' | 'dark';
-    creditsBalance?: number;
-    planId?: string;
-    planName?: string;
-    billingCycle?: 'monthly' | 'yearly';
   }
 ): Promise<void> {
   if (!firebaseUser.uid || !firebaseUser.email || !firebaseUser.emailVerified) {
@@ -88,18 +128,10 @@ export async function ensureFirestoreUserProfile(
   const photoURL = clampString(firebaseUser.photoURL, 1024, '');
   const defaultModelId = sanitizeId(options?.defaultModelId || 'mdl-gemini-hydrogen', 'mdl').slice(0, 100);
   const theme: 'light' | 'dark' = options?.theme === 'dark' ? 'dark' : 'light';
-  const accountMeta: Record<string, unknown> = {};
-  if (typeof options?.creditsBalance === 'number' && Number.isFinite(options.creditsBalance)) {
-    accountMeta.creditsBalance = Math.max(0, Math.min(100000000, Math.round(options.creditsBalance)));
-  }
-  if (options?.planId) {
-    accountMeta.planId = clampString(options.planId, 100, 'plan-free');
-  }
-  if (options?.planName) {
-    accountMeta.planName = clampString(options.planName, 100, 'Free');
-  }
-  if (options?.billingCycle === 'monthly' || options?.billingCycle === 'yearly') {
-    accountMeta.billingCycle = options.billingCycle;
+
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(path, () => ensureFirestoreUserProfile(firebaseUser, options));
+    return;
   }
 
   try {
@@ -112,7 +144,6 @@ export async function ensureFirestoreUserProfile(
         ...(photoURL ? { photoURL } : {}),
         defaultModelId,
         theme,
-        ...accountMeta,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -123,13 +154,47 @@ export async function ensureFirestoreUserProfile(
         ...(photoURL ? { photoURL } : {}),
         defaultModelId,
         theme,
-        ...accountMeta,
         updatedAt: serverTimestamp(),
       });
     }
+    pendingOnlineRetries.delete(path);
+    verifiedUserProfileUids.add(uid);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(path, () => ensureFirestoreUserProfile(firebaseUser, options));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.WRITE, path);
   }
+}
+
+async function ensureActiveUserDocExists(safeUid: string): Promise<boolean> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    return false;
+  }
+  if (sanitizeId(currentUser.uid, 'usr') !== safeUid) {
+    return false;
+  }
+  if (verifiedUserProfileUids.has(safeUid)) {
+    return true;
+  }
+  const existing = inflightUserProfilePromises.get(safeUid);
+  if (existing) {
+    return existing;
+  }
+  const task = (async () => {
+    try {
+      await ensureFirestoreUserProfile(currentUser);
+      return verifiedUserProfileUids.has(safeUid);
+    } catch {
+      return false;
+    } finally {
+      inflightUserProfilePromises.delete(safeUid);
+    }
+  })();
+  inflightUserProfilePromises.set(safeUid, task);
+  return task;
 }
 
 export async function upsertFirestoreProject(
@@ -141,6 +206,17 @@ export async function upsertFirestoreProject(
   const path = `users/${safeUid}/projects/${safeId}`;
   const ref = doc(db, 'users', safeUid, 'projects', safeId);
   const name = clampString(project.name, 80, 'Untitled Project');
+
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(path, () => upsertFirestoreProject(uid, project));
+    return;
+  }
+
+  const hasUserDoc = await ensureActiveUserDocExists(safeUid);
+  if (!hasUserDoc) {
+    scheduleRetryWhenOnline(path, () => upsertFirestoreProject(uid, project));
+    return;
+  }
 
   try {
     const snap = await getDoc(ref);
@@ -158,8 +234,13 @@ export async function upsertFirestoreProject(
         updatedAt: serverTimestamp(),
       });
     }
+    pendingOnlineRetries.delete(path);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(path, () => upsertFirestoreProject(uid, project));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.WRITE, path);
   }
 }
 
@@ -167,10 +248,19 @@ export async function deleteFirestoreProject(uid: string, projectId: string): Pr
   const safeUid = sanitizeId(uid, 'usr');
   const safeId = sanitizeId(projectId, 'proj');
   const path = `users/${safeUid}/projects/${safeId}`;
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreProject(uid, projectId));
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'users', safeUid, 'projects', safeId));
+    pendingOnlineRetries.delete(`delete:${path}`);
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreProject(uid, projectId));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -201,7 +291,7 @@ export function subscribeFirestoreProjects(
       onProjects(items);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreFailure(error, OperationType.LIST, path);
     }
   );
 }
@@ -217,7 +307,7 @@ export async function upsertFirestoreConversation(
     isSaved?: boolean;
     isPinned?: boolean;
   }
-): Promise<void> {
+): Promise<boolean> {
   const safeUid = sanitizeId(uid, 'usr');
   const safeId = sanitizeId(conv.id, 'conv');
   const path = `users/${safeUid}/conversations/${safeId}`;
@@ -227,6 +317,21 @@ export async function upsertFirestoreConversation(
   const safeTitle = clampString(conv.title, 200, 'New Conversation');
   const safeMode: WorkspaceMode = VALID_MODES.has(conv.mode) ? conv.mode : 'chat';
   const safeModelId = sanitizeId(conv.modelId || 'mdl-gemini-hydrogen', 'mdl').slice(0, 100);
+
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(path, async () => {
+      await upsertFirestoreConversation(uid, conv);
+    });
+    return false;
+  }
+
+  const hasUserDoc = await ensureActiveUserDocExists(safeUid);
+  if (!hasUserDoc) {
+    scheduleRetryWhenOnline(path, async () => {
+      await upsertFirestoreConversation(uid, conv);
+    });
+    return false;
+  }
 
   try {
     const snap = await getDoc(ref);
@@ -253,8 +358,17 @@ export async function upsertFirestoreConversation(
         updatedAt: serverTimestamp(),
       });
     }
+    pendingOnlineRetries.delete(path);
+    return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(path, async () => {
+        await upsertFirestoreConversation(uid, conv);
+      });
+      return false;
+    }
+    reportFirestoreFailure(error, OperationType.WRITE, path);
+    return false;
   }
 }
 
@@ -265,10 +379,19 @@ export async function deleteFirestoreConversation(
   const safeUid = sanitizeId(uid, 'usr');
   const safeId = sanitizeId(conversationId, 'conv');
   const path = `users/${safeUid}/conversations/${safeId}`;
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreConversation(uid, conversationId));
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'users', safeUid, 'conversations', safeId));
+    pendingOnlineRetries.delete(`delete:${path}`);
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreConversation(uid, conversationId));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -309,7 +432,7 @@ export function subscribeFirestoreConversations(
       onConversations(items);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreFailure(error, OperationType.LIST, path);
     }
   );
 }
@@ -322,7 +445,20 @@ export async function saveFirestoreMessages(
   const safeUid = sanitizeId(uid, 'usr');
   const safeConvId = sanitizeId(conversation.id, 'conv');
 
-  await upsertFirestoreConversation(safeUid, conversation);
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(`users/${safeUid}/conversations/${safeConvId}/messages`, () =>
+      saveFirestoreMessages(uid, conversation, messages)
+    );
+    return;
+  }
+
+  const convReady = await upsertFirestoreConversation(safeUid, conversation);
+  if (!convReady) {
+    scheduleRetryWhenOnline(`users/${safeUid}/conversations/${safeConvId}/messages`, () =>
+      saveFirestoreMessages(uid, conversation, messages)
+    );
+    return;
+  }
 
   for (const msg of messages) {
     if (msg.role !== 'user' && msg.role !== 'assistant') continue;
@@ -345,7 +481,13 @@ export async function saveFirestoreMessages(
         createdAt: serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      if (isFirestoreOfflineError(error)) {
+        scheduleRetryWhenOnline(`users/${safeUid}/conversations/${safeConvId}/messages`, () =>
+          saveFirestoreMessages(uid, conversation, messages)
+        );
+        return;
+      }
+      reportFirestoreFailure(error, OperationType.CREATE, path);
     }
   }
 }
@@ -387,7 +529,7 @@ export function subscribeFirestoreMessages(
       onMessages(items);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreFailure(error, OperationType.LIST, path);
     }
   );
 }
@@ -409,7 +551,23 @@ export async function saveFirestoreImageRecord(
   const path = `users/${safeUid}/imageHistory/${safeId}`;
   const ref = doc(db, 'users', safeUid, 'imageHistory', safeId);
 
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(path, () => saveFirestoreImageRecord(uid, record));
+    return;
+  }
+
+  const hasUserDoc = await ensureActiveUserDocExists(safeUid);
+  if (!hasUserDoc) {
+    scheduleRetryWhenOnline(path, () => saveFirestoreImageRecord(uid, record));
+    return;
+  }
+
   try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      pendingOnlineRetries.delete(path);
+      return;
+    }
     await setDoc(ref, {
       id: safeId,
       userId: safeUid,
@@ -421,8 +579,114 @@ export async function saveFirestoreImageRecord(
       creditsUsed: Math.max(0, Math.min(100000, Number(record.creditsUsed) || 0)),
       createdAt: serverTimestamp(),
     });
+    pendingOnlineRetries.delete(path);
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(path, () => saveFirestoreImageRecord(uid, record));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteFirestoreImageRecord(uid: string, itemId: string): Promise<void> {
+  const safeUid = sanitizeId(uid, 'usr');
+  const safeId = sanitizeId(itemId, 'img');
+  const path = `users/${safeUid}/imageHistory/${safeId}`;
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreImageRecord(uid, itemId));
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'users', safeUid, 'imageHistory', safeId));
+    pendingOnlineRetries.delete(`delete:${path}`);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreImageRecord(uid, itemId));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.DELETE, path);
+  }
+}
+
+const VALID_VIDEO_RATIOS = new Set(['16:9', '9:16']);
+const VALID_VIDEO_DURATIONS = new Set(['5s', '8s', '10s', '15s']);
+const VALID_VIDEO_RESOLUTIONS = new Set(['360p', '720p', '1080p']);
+
+export async function saveFirestoreVideoRecord(
+  uid: string,
+  record: {
+    id: string;
+    prompt: string;
+    modelId: string;
+    aspectRatio: string;
+    duration: string;
+    resolution: string;
+    interactionId?: string;
+    creditsUsed: number;
+  }
+): Promise<void> {
+  const safeUid = sanitizeId(uid, 'usr');
+  const safeId = sanitizeId(record.id, 'vid');
+  const path = `users/${safeUid}/videoHistory/${safeId}`;
+  const ref = doc(db, 'users', safeUid, 'videoHistory', safeId);
+
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(path, () => saveFirestoreVideoRecord(uid, record));
+    return;
+  }
+
+  const hasUserDoc = await ensureActiveUserDocExists(safeUid);
+  if (!hasUserDoc) {
+    scheduleRetryWhenOnline(path, () => saveFirestoreVideoRecord(uid, record));
+    return;
+  }
+
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      pendingOnlineRetries.delete(path);
+      return;
+    }
+    await setDoc(ref, {
+      id: safeId,
+      userId: safeUid,
+      prompt: clampString(record.prompt, 4000, 'Video prompt'),
+      modelId: sanitizeId(record.modelId, 'mdl').slice(0, 100),
+      aspectRatio: VALID_VIDEO_RATIOS.has(record.aspectRatio) ? record.aspectRatio : '16:9',
+      duration: VALID_VIDEO_DURATIONS.has(record.duration) ? record.duration : '5s',
+      resolution: VALID_VIDEO_RESOLUTIONS.has(record.resolution) ? record.resolution : '720p',
+      interactionId: clampString(record.interactionId, 200, ''),
+      creditsUsed: Math.max(0, Math.min(100000, Number(record.creditsUsed) || 0)),
+      createdAt: serverTimestamp(),
+    });
+    pendingOnlineRetries.delete(path);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(path, () => saveFirestoreVideoRecord(uid, record));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteFirestoreVideoRecord(uid: string, itemId: string): Promise<void> {
+  const safeUid = sanitizeId(uid, 'usr');
+  const safeId = sanitizeId(itemId, 'vid');
+  const path = `users/${safeUid}/videoHistory/${safeId}`;
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreVideoRecord(uid, itemId));
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'users', safeUid, 'videoHistory', safeId));
+    pendingOnlineRetries.delete(`delete:${path}`);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(`delete:${path}`, () => deleteFirestoreVideoRecord(uid, itemId));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.DELETE, path);
   }
 }
 
@@ -442,19 +706,41 @@ export async function saveFirestoreUsageLog(
   const path = `users/${safeUid}/usageLogs/${safeId}`;
   const ref = doc(db, 'users', safeUid, 'usageLogs', safeId);
 
+  if (isBrowserOffline()) {
+    scheduleRetryWhenOnline(path, () => saveFirestoreUsageLog(uid, entry));
+    return;
+  }
+
+  const hasUserDoc = await ensureActiveUserDocExists(safeUid);
+  if (!hasUserDoc) {
+    scheduleRetryWhenOnline(path, () => saveFirestoreUsageLog(uid, entry));
+    return;
+  }
+
   try {
+    // usageLogs is append-only (allow update: if false) — skip if already logged
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      pendingOnlineRetries.delete(path);
+      return;
+    }
     await setDoc(ref, {
       id: safeId,
       userId: safeUid,
       modelId: clampString(entry.modelId, 100, 'mdl-gemini-hydrogen'),
-      mode: entry.mode,
+      mode: normalizeUsageLogMode(entry.mode),
       inputTokens: Math.max(0, Math.min(2000000, Number(entry.inputTokens) || 0)),
       outputTokens: Math.max(0, Math.min(2000000, Number(entry.outputTokens) || 0)),
       creditsCharged: Math.max(0, Math.min(1000000, Number(entry.creditsCharged) || 0)),
       createdAt: serverTimestamp(),
     });
+    pendingOnlineRetries.delete(path);
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    if (isFirestoreOfflineError(error)) {
+      scheduleRetryWhenOnline(path, () => saveFirestoreUsageLog(uid, entry));
+      return;
+    }
+    reportFirestoreFailure(error, OperationType.CREATE, path);
   }
 }
 
@@ -518,6 +804,6 @@ export async function saveFirestoreAppConfig(config: {
       { merge: true }
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    reportFirestoreFailure(error, OperationType.WRITE, path);
   }
 }

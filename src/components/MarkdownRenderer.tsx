@@ -22,9 +22,9 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50 dark:bg-[#0B0E17]">
-      <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-[#1E2436] text-xs text-slate-500 dark:text-slate-400">
-        <span className="font-mono">{language || 'text'}</span>
+    <div className="my-3 w-full max-w-full min-w-0 overflow-hidden rounded-xl border border-slate-200 dark:border-[#1E2436] bg-slate-50 dark:bg-[#0B0E17]">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-200 dark:border-[#1E2436] text-xs text-slate-500 dark:text-slate-400">
+        <span className="font-mono truncate">{language || 'text'}</span>
         <button
           type="button"
           onClick={handleCopy}
@@ -35,7 +35,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      <pre className="p-3.5 overflow-x-auto text-[13px] leading-relaxed font-mono text-slate-800 dark:text-slate-200">
+      <pre className="p-3.5 w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] text-[13px] leading-relaxed font-mono text-slate-800 dark:text-slate-200">
         <code>{code}</code>
       </pre>
     </div>
@@ -44,10 +44,25 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 
 export function MarkdownRenderer({ content }: MarkdownRendererProps) {
   return (
-    <div className="zelora-prose text-[15px] text-slate-800 dark:text-slate-200 break-words">
+    <div className="zelora-prose w-full max-w-full min-w-0 overflow-x-hidden text-[15px] text-slate-800 dark:text-slate-200 break-words [overflow-wrap:anywhere]">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          table({ children }) {
+            return (
+              <div
+                data-testid="markdown-table-scroll"
+                className="zelora-table-wrap my-3.5 w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] rounded-xl border border-[#E5E5E5] dark:border-[#343434] bg-white dark:bg-[#1B1B1B]"
+              >
+                <table className="w-full min-w-max border-collapse text-[13.5px]">
+                  {children}
+                </table>
+              </div>
+            );
+          },
+          thead({ children }) {
+            return <thead className="bg-[#F7F7F8] dark:bg-[#262626]">{children}</thead>;
+          },
           code({ className, children, ...props }) {
             const match = /language-([\w-]+)/.exec(className || '');
             const text = String(children).replace(/\n$/, '');
@@ -57,7 +72,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
             }
             return (
               <code
-                className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1A2033] font-mono text-[13px] text-indigo-700 dark:text-indigo-300"
+                className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1A2033] font-mono text-[13px] text-indigo-700 dark:text-indigo-300 break-words [overflow-wrap:anywhere]"
                 {...props}
               >
                 {children}
@@ -67,14 +82,18 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
           a({ href, children }) {
             const safe = href && isSafeHttpUrl(href) ? href : undefined;
             if (!safe) {
-              return <span className="underline decoration-slate-400">{children}</span>;
+              return (
+                <span className="underline decoration-slate-400 break-words [overflow-wrap:anywhere]">
+                  {children}
+                </span>
+              );
             }
             return (
               <a
                 href={safe}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-[#3B5BFF] dark:text-[#7B93FF] underline underline-offset-2 hover:opacity-80"
+                className="text-[#3B5BFF] dark:text-[#7B93FF] underline underline-offset-2 hover:opacity-80 break-words [overflow-wrap:anywhere]"
               >
                 {children}
               </a>
@@ -82,7 +101,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
           },
           blockquote({ children }) {
             return (
-              <blockquote className="my-3 rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50/70 dark:bg-[#121624] px-4 py-3 text-slate-600 dark:text-slate-300 italic">
+              <blockquote className="my-3 max-w-full rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50/70 dark:bg-[#121624] px-4 py-3 text-slate-600 dark:text-slate-300 italic">
                 {children}
               </blockquote>
             );

@@ -242,6 +242,25 @@ export function initDatabase(): void {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_admin_sec_events_created ON admin_security_events(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS media_gallery (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('image', 'video')),
+      prompt TEXT NOT NULL,
+      revised_prompt TEXT,
+      model_id TEXT NOT NULL,
+      model_name TEXT NOT NULL,
+      aspect_ratio TEXT NOT NULL DEFAULT '16:9',
+      resolution TEXT,
+      duration TEXT,
+      interaction_id TEXT,
+      mime_type TEXT NOT NULL DEFAULT 'image/png',
+      media_data_url TEXT NOT NULL,
+      credits_used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_gallery_user_kind ON media_gallery(user_id, kind, created_at DESC);
   `);
 
   // Safe migrations for pre-existing databases
@@ -921,6 +940,7 @@ function seedInitialCatalog(): void {
       `UPDATE ai_models SET min_plan_tier = 0, is_active = 1
        WHERE id IN (
          'mdl-or-free-router',
+         'mdl-or-gemma-4-31b',
          'mdl-or-nemotron-ultra',
          'mdl-or-nemotron-super-vl'
        )`
@@ -944,6 +964,7 @@ function seedInitialCatalog(): void {
     'mdl-gemini-pro-image',
     'mdl-gemini-video',
     'mdl-or-free-router',
+    'mdl-or-gemma-4-31b',
     'mdl-or-nemotron-ultra',
     'mdl-or-nemotron-super-vl',
   ]);
@@ -952,7 +973,7 @@ function seedInitialCatalog(): void {
     JSON.stringify([
       '250 monthly workspace credits',
       'Gemini 4 Hydrogen, Neon, Carbon & Flash Lite access',
-      'Free open-weights models (Nemotron Ultra, Super VL & Free Router)',
+      '4 Free OpenRouter models (Free Router, Gemma 4 31B, Nemotron Ultra & Super VL)',
       'AI Chat, Writing, Coding, Image & Video modes',
     ])
   );

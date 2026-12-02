@@ -315,6 +315,60 @@
       },
       "required": ["id", "userId", "prompt", "revisedPrompt", "modelId", "aspectRatio", "imageSize", "creditsUsed", "createdAt"]
     },
+    "VideoHistoryDoc": {
+      "title": "VideoHistoryDoc",
+      "description": "Lightweight metadata log for generated videos (never stores video bytes).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "aspectRatio": {
+          "type": "string",
+          "enum": ["16:9", "9:16"]
+        },
+        "duration": {
+          "type": "string",
+          "enum": ["5s", "8s", "10s", "15s"]
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["360p", "720p", "1080p"]
+        },
+        "interactionId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "creditsUsed": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "prompt", "modelId", "aspectRatio", "duration", "resolution", "interactionId", "creditsUsed", "createdAt"]
+    },
     "UsageLogDoc": {
       "title": "UsageLogDoc",
       "description": "Append-only user credit & token usage log synced to Firestore.",
@@ -386,6 +440,10 @@
     "/users/{userId}/imageHistory/{itemId}": {
       "schema": { "$ref": "#/entities/ImageHistoryDoc" },
       "description": "Metadata records for user-generated AI images."
+    },
+    "/users/{userId}/videoHistory/{itemId}": {
+      "schema": { "$ref": "#/entities/VideoHistoryDoc" },
+      "description": "Metadata records for user-generated AI videos."
     },
     "/users/{userId}/usageLogs/{logId}": {
       "schema": { "$ref": "#/entities/UsageLogDoc" },

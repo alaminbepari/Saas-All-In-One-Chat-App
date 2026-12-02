@@ -82,3 +82,34 @@ export const messageItemVariants: Variants = {
   initial: { opacity: 0, y: 8 },
   animate: { opacity: 1, y: 0, transition: { duration: 0.24, ease: SMOOTH_EASE } },
 };
+
+export const dropdownMenuVariants: Variants = {
+  initial: { opacity: 0, scale: 0.96, y: -6 },
+  animate: {
+    opacity: 1,
+    scale: 1,
+    y: 0,
+    transition: { duration: 0.26, ease: SMOOTH_EASE },
+  },
+  exit: {
+    opacity: 0,
+    scale: 0.96,
+    y: -6,
+    transition: { duration: 0.2, ease: SMOOTH_EASE },
+  },
+};
+
+export const bottomSheetVariants: Variants = {
+  initial: { opacity: 0, y: 36 },
+  animate: {
+    opacity: 1,
+    y: 0,
+    transition: overlayTransition,
+  },
+  exit: {
+    opacity: 0,
+    y: 36,
+    transition: { duration: 0.24, ease: SMOOTH_EASE },
+  },
+};
+

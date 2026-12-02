@@ -11,6 +11,7 @@ import type {
   GatewayStatusInfo,
   ImageAspectRatio,
   ImageResolution,
+  MediaGalleryItem,
   PaymentRecord,
   ProjectRecord,
   RuntimeConfigMap,
@@ -98,16 +99,30 @@ async function requestJson<T>(
   const res = await fetch(path, { ...fetchInit, credentials: 'include', headers });
   const text = await res.text();
   let data: unknown = {};
+  let jsonParseFailed = false;
   try {
     data = text ? JSON.parse(text) : {};
   } catch {
-    data = { error: text || `Request failed with status ${res.status}` };
+    jsonParseFailed = true;
+    const isHtmlResponse = /^\s*<!doctype|^\s*<html/i.test(text);
+    data = {
+      error: isHtmlResponse
+        ? 'Unexpected server response. Please refresh the page and try again.'
+        : text || `Request failed with status ${res.status}`,
+    };
   }
 
-  if (!res.ok) {
+  if (!res.ok || (jsonParseFailed && text.trim().length > 0)) {
     const errObj = data as { error?: string; message?: string; code?: string };
-    const errMsg = errObj.error || errObj.message || `HTTP ${res.status}`;
-    handleSessionExpiredIfApplicable(path, res.status, errMsg, errObj.code, silentAuth);
+    const errMsg =
+      errObj.error ||
+      errObj.message ||
+      (jsonParseFailed
+        ? 'Unexpected server response. Please refresh the page and try again.'
+        : `HTTP ${res.status}`);
+    if (!res.ok) {
+      handleSessionExpiredIfApplicable(path, res.status, errMsg, errObj.code, silentAuth);
+    }
     const err = new Error(errMsg);
     (err as Error & { status?: number; payload?: unknown }).status = res.status;
     (err as Error & { status?: number; payload?: unknown }).payload = data;
@@ -254,7 +269,9 @@ export const api = {
   logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST', silentAuth: true }),
 
   me: (options?: { silentAuth?: boolean }) =>
-    requestJson<{ user: UserProfile }>('/api/auth/me', { silentAuth: options?.silentAuth }),
+    requestJson<{ user: UserProfile | null; authenticated?: boolean }>('/api/auth/me', {
+      silentAuth: options?.silentAuth,
+    }),
 
   updateProfile: (payload: { name?: string; defaultModelId?: string }) =>
     requestJson<{ user: UserProfile }>('/api/auth/profile', {
@@ -319,6 +336,29 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  transcribeVoice: (payload: { audioBase64: string; mimeType?: string }) =>
+    requestJson<{
+      transcript: string;
+      detectedLanguage: string;
+      languageLabel: string;
+      locale: string;
+    }>('/api/voice/transcribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  synthesizeVoiceSpeech: (payload: {
+    text: string;
+    voiceName?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+  }) =>
+    requestJson<{
+      audioBase64: string;
+      mimeType: string;
+    }>('/api/voice/speak', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   getModels: () => requestJson<{ models: AIModelRecord[] }>('/api/models'),
 
   getProjects: () => requestJson<{ projects: ProjectRecord[] }>('/api/projects'),
@@ -379,16 +419,22 @@ export const api = {
       method: 'DELETE',
     }),
 
-  generateImage: (payload: {
-    prompt: string;
-    modelId: string;
-    aspectRatio: ImageAspectRatio;
-    imageSize?: ImageResolution;
-    referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
-    useGoogleSearch?: boolean;
-    idempotencyKey?: string;
-  }) =>
+  generateImage: (
+    payload: {
+      prompt: string;
+      modelId: string;
+      aspectRatio: ImageAspectRatio;
+      imageSize?: ImageResolution;
+      referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
+      useGoogleSearch?: boolean;
+      idempotencyKey?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
     requestJson<{
+      id?: string;
+      createdAt?: string;
+      modelName?: string;
       imageDataUrl: string;
       revisedPrompt?: string;
       creditsUsed: number;
@@ -397,19 +443,40 @@ export const api = {
     }>('/api/images/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: options?.signal,
     }),
 
-  generateVideo: (payload: {
+  enhanceVideoPrompt: (payload: {
     prompt: string;
-    modelId: string;
-    aspectRatio: '16:9' | '9:16';
-    duration: '5s' | '8s' | '10s' | '15s';
-    resolution: '360p' | '720p' | '1080p';
-    referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
-    previousInteractionId?: string;
-    idempotencyKey?: string;
+    style?: string;
+    camera?: string;
+    motionIntensity?: 'subtle' | 'normal' | 'dynamic';
+    aspectRatio?: '16:9' | '9:16';
   }) =>
+    requestJson<{ enhancedPrompt: string }>('/api/videos/enhance-prompt', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateVideo: (
+    payload: {
+      prompt: string;
+      modelId: string;
+      aspectRatio: '16:9' | '9:16';
+      duration: '5s' | '8s' | '10s' | '15s';
+      resolution: '360p' | '720p' | '1080p';
+      referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
+      endFrameImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
+      previousInteractionId?: string;
+      idempotencyKey?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
     requestJson<{
+      id?: string;
+      createdAt?: string;
+      modelName?: string;
+      duration?: string;
       videoDataUrl: string;
       mimeType: string;
       interactionId: string;
@@ -419,6 +486,17 @@ export const api = {
     }>('/api/videos/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: options?.signal,
+    }),
+
+  getMediaGallery: (kind?: 'image' | 'video') => {
+    const suffix = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+    return requestJson<{ items: MediaGalleryItem[] }>(`/api/media/gallery${suffix}`);
+  },
+
+  deleteMediaGalleryItem: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/media/gallery/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   getUsage: () =>
@@ -698,6 +776,7 @@ export async function streamChatRequest(
     idempotencyKey?: string;
     replaceFromMessageId?: string;
     regenerate?: boolean;
+    isVoiceMode?: boolean;
   },
   callbacks: StreamChatCallbacks,
   signal: AbortSignal
@@ -790,6 +869,7 @@ export async function streamGuestChatRequest(
     modelId?: string;
     mode: 'chat' | 'writing' | 'coding';
     modeOptions?: Record<string, string>;
+    isVoiceMode?: boolean;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   },
   callbacks: GuestStreamCallbacks,

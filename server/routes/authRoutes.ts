@@ -1110,9 +1110,44 @@ authRouter.post('/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-authRouter.get('/me', requireAuth, (req, res) => {
-  const user = loadUserProfile(req.authUser!.id);
-  res.json({ user });
+authRouter.get('/me', (req, res) => {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.json({ user: null, authenticated: false });
+    return;
+  }
+
+  const tokenHash = hashSessionToken(token);
+  const row = db
+    .prepare(
+      `SELECT u.id, u.status, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash) as { id: string; status: string; expires_at: string } | undefined;
+
+  if (!row) {
+    clearSessionCookie(req, res);
+    res.json({ user: null, authenticated: false });
+    return;
+  }
+
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    clearSessionCookie(req, res);
+    res.json({ user: null, authenticated: false });
+    return;
+  }
+
+  if (row.status === 'suspended') {
+    clearSessionCookie(req, res);
+    res.status(403).json({ error: 'Your account has been suspended. Contact support for assistance.' });
+    return;
+  }
+
+  const user = loadUserProfile(row.id);
+  res.json({ user, authenticated: true });
 });
 
 const updateProfileSchema = z.object({

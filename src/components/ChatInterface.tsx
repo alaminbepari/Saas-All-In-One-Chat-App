@@ -3,18 +3,17 @@ import { AnimatePresence, motion } from 'motion/react';
 import { messageItemVariants, pageRouteVariants, popoverVariants } from '../lib/motionConfig';
 import {
   AlertCircle,
+  ArrowDown,
   ArrowUp,
   AudioLines,
   Bookmark,
   Check,
-  ChevronDown,
   Clapperboard,
   Code2,
   Copy,
   FileText,
   Image as ImageIcon,
   Mic,
-  MicOff,
   PanelLeft,
   Paperclip,
   PenTool,
@@ -23,6 +22,7 @@ import {
   RefreshCw,
   Sparkles,
   Square,
+  SquarePen,
   X,
 } from 'lucide-react';
 import { isChatCapableModel } from '../../shared/billingLogic';
@@ -35,7 +35,16 @@ import type {
   WorkspaceMode,
 } from '../../shared/types';
 import { api, streamChatRequest, streamGuestChatRequest } from '../lib/api';
+import {
+  computeScrollTopOnContainerResize,
+  isNearBottomScroll,
+  shouldAutoScrollOnStreamUpdate,
+  shouldSmoothAnimateResize,
+} from '../lib/viewportUtils';
+import { CustomSelectDropdown } from './CustomSelectDropdown';
+import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { VoiceChatOverlay } from './VoiceChatOverlay';
 
 export interface GuestQuotaState {
@@ -58,6 +67,8 @@ interface ChatInterfaceProps {
   onConversationSynced: (conversationId: string, newCreditsBalance?: number) => void;
   onToggleSaveConversation: (conversation: Conversation) => void;
   onOpenUpgrade: () => void;
+  onNewChat?: () => void;
+  isPremiumUser?: boolean;
   guestQuota: GuestQuotaState;
   onGuestQuotaChange: (quota: GuestQuotaState) => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
@@ -76,37 +87,6 @@ interface ChatInterfaceProps {
   guestChatEnabled?: boolean;
 }
 
-interface BrowserSpeechRecognitionEvent {
-  resultIndex: number;
-  results: ArrayLike<{
-    isFinal: boolean;
-    0: { transcript: string };
-  }>;
-}
-
-interface BrowserSpeechRecognition {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
-
-function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    SpeechRecognition?: BrowserSpeechRecognitionCtor;
-    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
-  };
-  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
-}
-
 const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: string }> = {
   chat: {
     heading: 'What can I help with?',
@@ -114,15 +94,15 @@ const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: strin
   },
   writing: {
     heading: 'What would you like to write?',
-    placeholder: 'Describe what you want to draft or refine...',
+    placeholder: 'Write or refine...',
   },
   coding: {
     heading: 'What are we building today?',
-    placeholder: 'Ask a coding question or paste a snippet to debug...',
+    placeholder: 'Ask or debug code...',
   },
   file: {
     heading: 'Upload a file to analyze',
-    placeholder: 'Ask questions about your attached documents or images...',
+    placeholder: 'Ask about your file...',
   },
 };
 
@@ -163,6 +143,8 @@ export function ChatInterface({
   onConversationSynced,
   onToggleSaveConversation,
   onOpenUpgrade,
+  onNewChat,
+  isPremiumUser = false,
   guestQuota,
   onGuestQuotaChange,
   onOpenAuth,
@@ -203,6 +185,7 @@ export function ChatInterface({
   const [latestVoiceReply, setLatestVoiceReply] = useState<{ id: number; text: string } | null>(
     null
   );
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   // Mode-specific controls
   const [writingTone, setWritingTone] = useState('Executive & Clear');
@@ -215,23 +198,216 @@ export function ChatInterface({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const voiceChatOpenRef = useRef(false);
   const voiceReplyCounterRef = useRef(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const prevMsgCountRef = useRef(messages.length);
 
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streamingText]);
+    const prevCount = prevMsgCountRef.current;
+    prevMsgCountRef.current = messages.length;
+    const lastMsg = messages[messages.length - 1];
+    const isNewUserMessage = messages.length > prevCount && lastMsg?.role === 'user';
 
-  // Auto-resize composer textarea cleanly up to 160px
+    if (
+      shouldAutoScrollOnStreamUpdate({
+        wasNearBottom: isNearBottomRef.current,
+        isNewUserMessage,
+      })
+    ) {
+      if (isNewUserMessage) {
+        isNearBottomRef.current = true;
+        scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      } else if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+      }
+    }
+  }, [messages.length, streamingText, messages]);
+
+  // Keep latest chat messages cleanly anchored above the mobile keyboard when viewport
+  // shrinks AND smoothly aligned above the composer when the keyboard dismisses.
+  const hasMessagesView = messages.length > 0 || isStreaming;
+  useEffect(() => {
+    if (!hasMessagesView) {
+      setShowScrollToBottom(false);
+      isNearBottomRef.current = true;
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    let prevClientHeight = el.clientHeight;
+    let lastKnownScrollTop = el.scrollTop;
+    let wasNearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+    isNearBottomRef.current = wasNearBottom;
+    let isProgrammaticScroll = false;
+    let scrollAnimRafId: number | null = null;
+    let resizeRafId: number | null = null;
+
+    const updateScrollButtonState = () => {
+      const hasOverflow = el.scrollHeight - el.clientHeight > 64;
+      const nearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 72);
+      setShowScrollToBottom(hasOverflow && !nearBottom);
+    };
+
+    const cancelScrollAnimation = () => {
+      if (scrollAnimRafId !== null) {
+        cancelAnimationFrame(scrollAnimRafId);
+        scrollAnimRafId = null;
+      }
+      isProgrammaticScroll = false;
+    };
+
+    const animateScrollTo = (targetScrollTop: number, durationMs = 240) => {
+      cancelScrollAnimation();
+      const startScrollTop = el.scrollTop;
+      const distance = targetScrollTop - startScrollTop;
+      if (Math.abs(distance) < 2) {
+        el.scrollTop = targetScrollTop;
+        lastKnownScrollTop = el.scrollTop;
+        updateScrollButtonState();
+        return;
+      }
+
+      isProgrammaticScroll = true;
+      const startTime = performance.now();
+
+      const step = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = Math.min(1, elapsed / durationMs);
+        // Smooth ease-out cubic matching native iOS/Android sheet deceleration
+        const eased = 1 - Math.pow(1 - progress, 3);
+        el.scrollTop = startScrollTop + distance * eased;
+        lastKnownScrollTop = el.scrollTop;
+
+        if (progress < 1) {
+          scrollAnimRafId = requestAnimationFrame(step);
+        } else {
+          scrollAnimRafId = null;
+          el.scrollTop = targetScrollTop;
+          lastKnownScrollTop = el.scrollTop;
+          isProgrammaticScroll = false;
+          wasNearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+          updateScrollButtonState();
+        }
+      };
+
+      scrollAnimRafId = requestAnimationFrame(step);
+    };
+
+    const syncScrollForContainerResize = () => {
+      const nextClientHeight = el.clientHeight;
+      const nextScrollHeight = el.scrollHeight;
+      if (nextClientHeight <= 0) return;
+
+      if (nextClientHeight !== prevClientHeight) {
+        const deltaHeight = prevClientHeight - nextClientHeight;
+        const nextScrollTop = computeScrollTopOnContainerResize({
+          prevScrollTop: lastKnownScrollTop,
+          prevClientHeight,
+          nextClientHeight,
+          nextScrollHeight,
+          wasNearBottom,
+        });
+
+        prevClientHeight = nextClientHeight;
+        const currentScrollTop = el.scrollTop;
+        const prefersReducedMotion =
+          typeof window !== 'undefined' &&
+          window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+        if (
+          shouldSmoothAnimateResize({
+            deltaHeight,
+            scrollDiff: nextScrollTop - currentScrollTop,
+            prefersReducedMotion,
+          })
+        ) {
+          animateScrollTo(nextScrollTop, 230);
+        } else {
+          cancelScrollAnimation();
+          isProgrammaticScroll = true;
+          el.scrollTop = nextScrollTop;
+          lastKnownScrollTop = el.scrollTop;
+          requestAnimationFrame(() => {
+            isProgrammaticScroll = false;
+          });
+          wasNearBottom = isNearBottomScroll(el.scrollTop, nextClientHeight, nextScrollHeight);
+          updateScrollButtonState();
+        }
+      } else {
+        updateScrollButtonState();
+      }
+    };
+
+    const handleScroll = () => {
+      // If the container height changed before ResizeObserver ran (Android Chrome),
+      // handle the resize first using the true pre-clamp lastKnownScrollTop.
+      if (el.clientHeight !== prevClientHeight) {
+        syncScrollForContainerResize();
+        return;
+      }
+      if (isProgrammaticScroll) return;
+      lastKnownScrollTop = el.scrollTop;
+      wasNearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 72);
+      isNearBottomRef.current = wasNearBottom;
+      updateScrollButtonState();
+    };
+
+    const handleUserScrollInterrupt = () => {
+      if (scrollAnimRafId !== null) {
+        cancelScrollAnimation();
+      }
+    };
+
+    const handleViewportResize = () => {
+      syncScrollForContainerResize();
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        syncScrollForContainerResize();
+      });
+    };
+
+    updateScrollButtonState();
+    el.addEventListener('scroll', handleScroll, { passive: true });
+    el.addEventListener('touchstart', handleUserScrollInterrupt, { passive: true });
+    el.addEventListener('wheel', handleUserScrollInterrupt, { passive: true });
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncScrollForContainerResize);
+      observer.observe(el);
+    }
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', handleViewportResize);
+
+    return () => {
+      cancelScrollAnimation();
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      el.removeEventListener('scroll', handleScroll);
+      el.removeEventListener('touchstart', handleUserScrollInterrupt);
+      el.removeEventListener('wheel', handleUserScrollInterrupt);
+      observer?.disconnect();
+      vv?.removeEventListener('resize', handleViewportResize);
+    };
+  }, [hasMessagesView]);
+
+  // Auto-resize composer textarea cleanly from exact single-row 40px up to 160px
+  // without allowing long placeholder text to inflate the empty composer on mobile.
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (!input) {
+      el.style.height = '40px';
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [input]);
+    el.style.height = `${Math.max(40, Math.min(el.scrollHeight, 160))}px`;
+  }, [input, mode]);
 
   // Clear stale error messages when switching between guest and authenticated user
   useEffect(() => {
@@ -262,33 +438,10 @@ export function ChatInterface({
     };
   }, [attachMenuOpen]);
 
-  // Clean up dictation recognition on unmount
-  useEffect(() => {
-    return () => {
-      try {
-        recognitionRef.current?.abort();
-      } catch {
-        // ignore
-      }
-    };
-  }, []);
-
   const notifyVoiceReply = (rawText: string) => {
     if (!voiceChatOpenRef.current) return;
     voiceReplyCounterRef.current += 1;
     setLatestVoiceReply({ id: voiceReplyCounterRef.current, text: rawText });
-  };
-
-  const stopRecognition = () => {
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
-    }
-    setIsDictating(false);
   };
 
   const getModeOptions = (): Record<string, string> | undefined => {
@@ -318,61 +471,46 @@ export function ChatInterface({
     }
   };
 
-  const handleToggleDictation = () => {
-    if (isDictating) {
-      stopRecognition();
-      return;
-    }
-    const SpeechRec = getSpeechRecognitionCtor();
-    if (!SpeechRec) {
-      setError('Voice input is not supported in this browser. Try Chrome or Edge.');
-      return;
-    }
+  const handleStartDictation = () => {
+    if (isStreaming) return;
+    setAttachMenuOpen(false);
     setError(null);
-    stopRecognition();
-    const recognition = new SpeechRec();
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.lang = navigator.language || 'en-US';
-    const baseText = input.trim();
+    setIsDictating(true);
+  };
 
-    recognition.onresult = (event) => {
-      let transcript = '';
-      for (let i = 0; i < event.results.length; i += 1) {
-        transcript += event.results[i][0].transcript;
-      }
-      const next = baseText ? `${baseText} ${transcript.trim()}` : transcript.trim();
-      setInput(next);
-    };
-    recognition.onerror = (ev) => {
-      setIsDictating(false);
-      recognitionRef.current = null;
-      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-        setError('Microphone permission was denied. Allow mic access in your browser to use voice input.');
-      } else if (ev.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
-        setError('Could not capture voice input. Please try again.');
-      }
-    };
-    recognition.onend = () => {
-      setIsDictating(false);
-      recognitionRef.current = null;
-    };
-
-    try {
-      recognitionRef.current = recognition;
-      setIsDictating(true);
-      recognition.start();
-    } catch {
-      setIsDictating(false);
-      recognitionRef.current = null;
-      setError('Unable to start microphone. Check your browser microphone permissions.');
-    }
+  const handleDictationTranscribed = (transcript: string) => {
+    setIsDictating(false);
+    const cleaned = typeof transcript === 'string' ? transcript.trim() : '';
+    if (!cleaned) return;
+    setInput((prev) => {
+      const base = typeof prev === 'string' ? prev.trim() : '';
+      return base ? `${base} ${cleaned}` : cleaned;
+    });
+    window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 40);
   };
 
   const handleOpenVoiceChat = () => {
     setAttachMenuOpen(false);
-    stopRecognition();
+    setIsDictating(false);
     setError(null);
+    if (isGuest) {
+      if (!guestChatEnabled) {
+        onOpenAuth(
+          'login',
+          `Guest trial chats are currently paused. Log in or sign up for free to talk with ${siteName}.`
+        );
+        return;
+      }
+      if (!guestQuota.allowed || guestQuota.remaining <= 0) {
+        onOpenAuth(
+          'register',
+          `You've used all ${guestQuota.limit} free guest chats. Log in or sign up for free to continue with Live Voice.`
+        );
+        return;
+      }
+    }
     setVoiceChatOpen(true);
     voiceChatOpenRef.current = true;
   };
@@ -478,7 +616,11 @@ export function ChatInterface({
     }
   };
 
-  const executeGuestStream = async (opts: { content: string; regenerate?: boolean }) => {
+  const executeGuestStream = async (opts: {
+    content: string;
+    regenerate?: boolean;
+    isVoiceMode?: boolean;
+  }) => {
     if (isStreaming) return;
     setError(null);
 
@@ -540,6 +682,7 @@ export function ChatInterface({
           content: opts.content,
           modelId: activeModel?.id,
           mode: mode === 'writing' || mode === 'coding' ? mode : 'chat',
+          isVoiceMode: opts.isVoiceMode,
           history: opts.regenerate ? historySnapshot.slice(0, -1) : historySnapshot,
         },
         {
@@ -630,6 +773,7 @@ export function ChatInterface({
     attachmentsToSend?: AttachmentPayload[];
     replaceFromMessageId?: string;
     regenerate?: boolean;
+    isVoiceMode?: boolean;
   }) => {
     if (!user || !activeModel || isStreaming) return;
     setError(null);
@@ -709,6 +853,7 @@ export function ChatInterface({
           idempotencyKey: 'chat-' + crypto.randomUUID(),
           replaceFromMessageId: opts.replaceFromMessageId,
           regenerate: opts.regenerate,
+          isVoiceMode: opts.isVoiceMode,
         },
         {
           onMeta: (meta) => {
@@ -781,7 +926,7 @@ export function ChatInterface({
   };
 
   const submitVoicePrompt = (spokenText: string) => {
-    const trimmed = spokenText.trim();
+    const trimmed = typeof spokenText === 'string' ? spokenText.trim() : '';
     if (!trimmed || isStreaming) return;
     if (isGuest) {
       if (!guestQuota.allowed || guestQuota.remaining <= 0) {
@@ -792,17 +937,17 @@ export function ChatInterface({
         );
         return;
       }
-      void executeGuestStream({ content: trimmed });
+      void executeGuestStream({ content: trimmed, isVoiceMode: true });
       return;
     }
-    void executeAuthenticatedStream({ content: trimmed });
+    void executeAuthenticatedStream({ content: trimmed, isVoiceMode: true });
   };
 
   const handleSend = () => {
     const trimmed = input.trim();
     if (!trimmed && attachments.length === 0) return;
     if (isDictating) {
-      stopRecognition();
+      setIsDictating(false);
     }
 
     if (isGuest) {
@@ -912,7 +1057,7 @@ export function ChatInterface({
         </div>
       )}
 
-      <div className="relative rounded-[28px] border border-[#E5E5E5] dark:border-[#3F3F3F] bg-white dark:bg-[#2F2F2F] shadow-[0_2px_12px_rgba(0,0,0,0.05)] dark:shadow-[0_2px_12px_rgba(0,0,0,0.2)] hover:border-[#D4D4D4] dark:hover:border-[#4F4F4F] px-3 py-2 flex items-end gap-1.5 transition-all duration-200 focus-within:border-[#BDBDBD] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.08)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.32)]">
+      <div className="relative rounded-[28px] border border-[#E6E6E8] dark:border-[#3D3D3D] bg-white dark:bg-[#2B2B2B] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] hover:border-[#D4D4D8] dark:hover:border-[#4F4F4F] px-2 sm:px-2.5 py-1.5 flex items-end gap-1 transition-all duration-200 focus-within:border-[#C7C7CC] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.09)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.34)]">
         <input
           ref={fileInputRef}
           type="file"
@@ -930,206 +1075,219 @@ export function ChatInterface({
           className="hidden"
         />
 
-        {/* ChatGPT-style Multi-Option Attach (+) Menu */}
-        <div ref={attachMenuRef} className="relative shrink-0">
-          <button
-            type="button"
-            onClick={() => setAttachMenuOpen((prev) => !prev)}
-            disabled={isStreaming}
-            aria-label="Add photos, files, or tools"
-            aria-expanded={attachMenuOpen}
-            aria-haspopup="menu"
-            className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 ${
-              attachMenuOpen
-                ? 'bg-[#EFEFEF] dark:bg-[#3F3F3F] text-[#0D0D0D] dark:text-white'
-                : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D]'
-            }`}
-          >
-            <Plus
-              className={`w-5 h-5 stroke-[1.8] transition-transform duration-200 ${
-                attachMenuOpen ? 'rotate-45' : ''
+        {isDictating ? (
+          <InlineDictationBar
+            onTranscribed={handleDictationTranscribed}
+            onCancel={() => setIsDictating(false)}
+            onError={(msg) => setError(msg)}
+          />
+        ) : (
+          <>
+            {/* ChatGPT-style Multi-Option Attach (+) Menu */}
+            <div ref={attachMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setAttachMenuOpen((prev) => !prev)}
+                disabled={isStreaming}
+                aria-label="Add photos, files, or tools"
+                aria-expanded={attachMenuOpen}
+                aria-haspopup="menu"
+                className={`w-10 h-10 rounded-full inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 ${
+                  attachMenuOpen
+                    ? 'bg-[#EFEFEF] dark:bg-[#3F3F3F] text-[#0D0D0D] dark:text-white'
+                    : 'text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D]'
+                }`}
+              >
+                <Plus
+                  className={`w-[21px] h-[21px] stroke-[1.9] transition-transform duration-200 ${
+                    attachMenuOpen ? 'rotate-45' : ''
+                  }`}
+                />
+              </button>
+
+              <AnimatePresence>
+                {attachMenuOpen && (
+                  <motion.div
+                    key="attach-menu-popover"
+                    role="menu"
+                    aria-label="Attachment and tool options"
+                    variants={popoverVariants}
+                    initial="initial"
+                    animate="animate"
+                    exit="exit"
+                    className="absolute bottom-full left-0 mb-2.5 w-60 rounded-2xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 z-40 origin-bottom-left"
+                  >
+                    {fileUploadEnabled && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => triggerFilePicker('all')}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <Paperclip className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>Add photos &amp; files</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => triggerFilePicker('image')}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <ImageIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>Upload image</span>
+                        </button>
+                        <div className="my-1.5 border-t border-[#EBEBEB] dark:border-[#383838]" />
+                      </>
+                    )}
+
+                    {imageStudioEnabled && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          onNavigateSection?.('images');
+                        }}
+                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                      >
+                        <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                        <span>Create image</span>
+                      </button>
+                    )}
+                    {videoStudioEnabled && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          onNavigateSection?.('videos');
+                        }}
+                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                      >
+                        <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                        <span>Create video</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        onNavigateSection?.('writing');
+                      }}
+                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                    >
+                      <PenTool className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                      <span>AI Writing</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        onNavigateSection?.('coding');
+                      }}
+                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                    >
+                      <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                      <span>AI Coding</span>
+                    </button>
+                    {fileUploadEnabled && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          onNavigateSection?.('file');
+                        }}
+                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                      >
+                        <FileText className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                        <span>Analyze document</span>
+                      </button>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
+            <label htmlFor="chat-composer" className="sr-only">
+              {modeMeta.placeholder}
+            </label>
+            <textarea
+              ref={textareaRef}
+              id="chat-composer"
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              disabled={isStreaming}
+              placeholder={modeMeta.placeholder}
+              className={`flex-1 min-w-0 max-h-40 resize-none bg-transparent py-2 px-1 text-[16px] sm:text-[15px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
+                !input ? 'h-10 overflow-hidden' : ''
               }`}
             />
-          </button>
 
-          <AnimatePresence>
-            {attachMenuOpen && (
-              <motion.div
-                key="attach-menu-popover"
-                role="menu"
-                aria-label="Attachment and tool options"
-                variants={popoverVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-                className="absolute bottom-full left-0 mb-2.5 w-60 rounded-2xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 z-40 origin-bottom-left"
-              >
-              {fileUploadEnabled && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => triggerFilePicker('all')}
-                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                  >
-                    <Paperclip className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                    <span>Add photos &amp; files</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => triggerFilePicker('image')}
-                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                  >
-                    <ImageIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                    <span>Upload image</span>
-                  </button>
-                  <div className="my-1.5 border-t border-[#EBEBEB] dark:border-[#383838]" />
-                </>
-              )}
-
-              {imageStudioEnabled && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setAttachMenuOpen(false);
-                    onNavigateSection?.('images');
-                  }}
-                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                >
-                  <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                  <span>Create image</span>
-                </button>
-              )}
-              {videoStudioEnabled && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setAttachMenuOpen(false);
-                    onNavigateSection?.('videos');
-                  }}
-                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                >
-                  <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                  <span>Create video</span>
-                </button>
-              )}
+            {/* ChatGPT-style Voice Dictation Mic Button (Auto-detects any spoken language) */}
+            {voiceChatEnabled && (
               <button
                 type="button"
-                role="menuitem"
-                onClick={() => {
-                  setAttachMenuOpen(false);
-                  onNavigateSection?.('writing');
-                }}
-                className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                onClick={handleStartDictation}
+                disabled={isStreaming}
+                aria-label="Voice dictation"
+                title="Dictate in any language"
+                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D] active:scale-95 transition-all disabled:opacity-40"
               >
-                <PenTool className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                <span>AI Writing</span>
+                <Mic className="w-[20px] h-[20px] stroke-[1.9]" />
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setAttachMenuOpen(false);
-                  onNavigateSection?.('coding');
-                }}
-                className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-              >
-                <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                <span>AI Coding</span>
-              </button>
-              {fileUploadEnabled && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setAttachMenuOpen(false);
-                    onNavigateSection?.('file');
-                  }}
-                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                >
-                  <FileText className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                  <span>Analyze document</span>
-                </button>
-              )}
-              </motion.div>
             )}
-          </AnimatePresence>
-        </div>
 
-        <label htmlFor="chat-composer" className="sr-only">
-          {modeMeta.placeholder}
-        </label>
-        <textarea
-          ref={textareaRef}
-          id="chat-composer"
-          rows={1}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={handleKeyDown}
-          disabled={isStreaming}
-          placeholder={isDictating ? 'Listening...' : modeMeta.placeholder}
-          className="flex-1 max-h-40 resize-none bg-transparent py-2 px-1 text-[15px] leading-relaxed text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] focus:outline-none"
-        />
-
-        {/* Voice Dictation Mic Button */}
-        {voiceChatEnabled && (
-          <button
-            type="button"
-            onClick={handleToggleDictation}
-            disabled={isStreaming}
-            aria-label={isDictating ? 'Stop voice dictation' : 'Voice dictation'}
-            title={isDictating ? 'Stop listening' : 'Dictate message'}
-            className={`w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center transition-colors disabled:opacity-40 ${
-              isDictating
-                ? 'bg-red-500/15 text-red-600 dark:text-red-400 animate-pulse'
-                : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D]'
-            }`}
-          >
-            {isDictating ? (
-              <MicOff className="w-[18px] h-[18px]" />
+            {/* Rightmost Circular Primary Action: Stop / Send / Electric-Blue Live Voice */}
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={handleStop}
+                aria-label="Stop generating"
+                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-all duration-150"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+            ) : hasDraft ? (
+              <button
+                type="button"
+                onClick={handleSend}
+                aria-label="Send message"
+                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.3)] active:scale-95 transition-all duration-150"
+              >
+                <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
+              </button>
+            ) : voiceChatEnabled ? (
+              <button
+                type="button"
+                onClick={handleOpenVoiceChat}
+                aria-label="Start live voice chat"
+                title="Live Voice (Auto language)"
+                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.32)] active:scale-95 transition-all duration-150"
+              >
+                <AudioLines className="w-[20px] h-[20px] stroke-[2.1]" />
+              </button>
             ) : (
-              <Mic className="w-[18px] h-[18px]" />
+              <button
+                type="button"
+                onClick={handleSend}
+                disabled
+                aria-label="Send message"
+                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#A3BCF7] dark:bg-[#2F4B85] text-white/95 transition-all duration-150 disabled:cursor-default"
+              >
+                <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
+              </button>
             )}
-          </button>
-        )}
-
-        {isStreaming ? (
-          <button
-            type="button"
-            onClick={handleStop}
-            aria-label="Stop generating"
-            className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-all duration-150"
-          >
-            <Square className="w-3.5 h-3.5 fill-current" />
-          </button>
-        ) : hasDraft || !voiceChatEnabled ? (
-          <button
-            type="button"
-            onClick={handleSend}
-            disabled={!hasDraft}
-            aria-label="Send message"
-            className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] active:scale-95 transition-all duration-150 disabled:opacity-35"
-          >
-            <ArrowUp className="w-4 h-4 stroke-[2.25]" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={handleOpenVoiceChat}
-            aria-label="Voice"
-            title="Start Voice Chat"
-            className="h-9 px-3.5 rounded-full shrink-0 inline-flex items-center justify-center gap-1.5 bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] text-[13px] font-medium active:scale-95 transition-all duration-150"
-          >
-            <AudioLines className="w-4 h-4" />
-            <span>Voice</span>
-          </button>
+          </>
         )}
       </div>
 
-      <p className="mt-2.5 text-center text-xs text-[#737373] dark:text-[#9A9A9A]">
+      <p className="mt-2 text-center text-[11.5px] sm:text-xs text-[#737373] dark:text-[#9A9A9A]">
         {isGuest ? (
           !guestChatEnabled ? (
             <span>
@@ -1166,7 +1324,7 @@ export function ChatInterface({
             </span>
           )
         ) : (
-          <span className="tabular-nums">
+          <span className="tabular-nums hidden sm:inline">
             {user.planName} · {user.creditsBalance.toLocaleString()} credits available
           </span>
         )}
@@ -1175,18 +1333,36 @@ export function ChatInterface({
   );
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-white dark:bg-[#212121]">
-      {/* ChatGPT-style Clean Minimal Top Bar */}
-      <header className="shrink-0 h-14 px-3 sm:px-4 flex items-center justify-between gap-3 bg-white dark:bg-[#212121]">
-        <div className="flex items-center gap-1.5 min-w-0">
-          {/* Mobile menu button */}
+    <div className="flex flex-col h-full min-h-0 w-full max-w-full overflow-hidden bg-white dark:bg-[#212121]">
+      {/* Clean Minimal Top Bar permanently pinned at the top of the locked app shell */}
+      <header
+        data-testid="chat-header"
+        className={`shrink-0 z-20 min-h-[56px] sm:min-h-[60px] px-3 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2 bg-white/95 dark:bg-[#212121]/95 backdrop-blur-md transition-colors ${
+          !isEmpty
+            ? 'border-b border-[#EFEFEF] dark:border-[#2E2E2E]'
+            : 'border-b border-transparent'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+          {/* Mobile circular two-line menu button matching Screenshots 1 & 2 */}
           <button
             type="button"
             onClick={onOpenMobileMenu}
             aria-label="Open navigation menu"
-            className="lg:hidden p-2 rounded-lg text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] transition-colors"
+            className="lg:hidden w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
           >
-            <PanelLeft className="w-5 h-5" />
+            <svg
+              className="w-[18px] h-[18px]"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <line x1="3.5" y1="7" x2="16.5" y2="7" />
+              <line x1="3.5" y1="13" x2="11.5" y2="13" />
+            </svg>
           </button>
 
           {/* Desktop re-open sidebar button when collapsed */}
@@ -1195,49 +1371,53 @@ export function ChatInterface({
               type="button"
               onClick={onOpenSidebar}
               aria-label="Expand sidebar"
-              className="hidden lg:inline-flex p-2 rounded-lg text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] transition-colors"
+              className="hidden lg:inline-flex w-10 h-10 rounded-full text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] items-center justify-center transition-colors shrink-0"
             >
               <PanelLeft className="w-5 h-5" />
             </button>
           )}
 
-          {/* Clean Borderless Model Selector */}
-          <div className="relative inline-flex items-center">
-            <label htmlFor="model-selector" className="sr-only">
-              Select AI Model
-            </label>
-            <select
-              id="model-selector"
-              value={activeModel?.id || ''}
-              onChange={(e) => handleModelChange(e.target.value)}
-              className="appearance-none bg-transparent hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] rounded-xl pl-3 pr-8 py-1.5 text-[15px] font-semibold text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none cursor-pointer transition-colors max-w-[240px] sm:max-w-[300px] truncate"
-            >
-              {chatModels.map((m) => (
-                <option key={m.id} value={m.id} className="bg-white dark:bg-[#212121] text-sm">
-                  {m.displayName}
-                  {!isGuest && m.accessibleOnCurrentPlan === false ? ' (Upgrade)' : ''}
-                </option>
-              ))}
-            </select>
-            <ChevronDown className="w-4 h-4 text-[#737373] dark:text-[#A1A1AA] absolute right-2.5 pointer-events-none" />
+          {/* Custom Animated Model Selector Dropdown (NO native select popup on mobile!) */}
+          <div className="min-w-0 flex-1 max-w-[162px] sm:max-w-[260px] md:max-w-[300px]">
+            <ModelSelectorDropdown
+              models={chatModels}
+              selectedModelId={activeModel?.id || ''}
+              onSelectModel={handleModelChange}
+              isGuest={isGuest}
+              variant="header"
+              label="Select AI Model"
+              emptyText={siteName}
+            />
           </div>
+
+          {/* Post-login Get Plus soft-blue pill (hidden for premium package users) */}
+          {!isGuest && !isPremiumUser && (
+            <button
+              type="button"
+              onClick={onOpenUpgrade}
+              className="inline-flex items-center gap-1 h-9 px-2.5 sm:px-3.5 rounded-full bg-[#EBF3FF] hover:bg-[#DCEBFF] dark:bg-[#1E314F] dark:hover:bg-[#253C60] text-[#2563EB] dark:text-[#7AB3FF] text-[12.5px] sm:text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 active:scale-[0.98]"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Get Plus</span>
+            </button>
+          )}
         </div>
 
-        {/* Right Top Actions: Guest Log in + Sign up pills OR Logged-in actions */}
+        {/* Right Top Actions: Guest Log in / Logged-in New Chat & Save */}
         <div className="flex items-center gap-2 shrink-0">
           {isGuest ? (
             <>
               <button
                 type="button"
                 onClick={() => onOpenAuth('login')}
-                className="px-4 py-1.5 rounded-full text-sm font-medium bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] transition-colors whitespace-nowrap"
+                className="h-10 px-5 rounded-full text-[14px] font-medium bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] active:scale-[0.98] transition-all whitespace-nowrap"
               >
                 Log in
               </button>
               <button
                 type="button"
                 onClick={() => onOpenAuth('register')}
-                className="hidden sm:inline-flex px-4 py-1.5 rounded-full text-sm font-medium border border-[#D9D9D9] dark:border-[#424242] bg-white dark:bg-transparent text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors whitespace-nowrap"
+                className="hidden sm:inline-flex h-10 px-4 items-center rounded-full text-[14px] font-medium border border-[#D9D9D9] dark:border-[#424242] bg-white dark:bg-transparent text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors whitespace-nowrap"
               >
                 Sign up for free
               </button>
@@ -1254,14 +1434,25 @@ export function ChatInterface({
                   aria-label={
                     conversation.isSaved ? 'Remove from saved conversations' : 'Save conversation'
                   }
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     conversation.isSaved
                       ? 'border-[#0D0D0D] dark:border-white text-[#0D0D0D] dark:text-white bg-[#F4F4F4] dark:bg-[#2F2F2F]'
                       : 'border-[#E5E5E5] dark:border-[#3A3A3A] text-[#5C5C5C] dark:text-[#D4D4D8] hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
                   }`}
                 >
                   <Bookmark className="w-3.5 h-3.5" />
-                  <span>{conversation.isSaved ? 'Saved' : 'Save'}</span>
+                  <span className="hidden sm:inline">{conversation.isSaved ? 'Saved' : 'Save'}</span>
+                </button>
+              )}
+              {onNewChat && (
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  aria-label="New chat"
+                  title="New chat"
+                  className="w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
+                >
+                  <SquarePen className="w-[18px] h-[18px] stroke-[1.9]" />
                 </button>
               )}
             </>
@@ -1269,45 +1460,52 @@ export function ChatInterface({
         </div>
       </header>
 
-      {/* Subtle Mode-Specific Controls for Writing / Coding */}
+      {/* Compact Mode-Specific Controls for Writing / Coding (single-row swipeable on mobile) */}
       {(mode === 'writing' || mode === 'coding') && (
-        <div className="shrink-0 px-5 py-2 border-y border-[#EFEFEF] dark:border-[#2E2E2E] bg-[#FAFAFA] dark:bg-[#1B1B1B] flex flex-wrap items-center justify-center gap-4 text-xs">
+        <div
+          data-testid="mode-controls-bar"
+          className="shrink-0 w-full max-w-full overflow-x-auto px-3 sm:px-5 py-2 border-y border-[#EFEFEF] dark:border-[#2E2E2E] bg-[#FAFAFA] dark:bg-[#1B1B1B] flex items-center justify-start sm:justify-center gap-2.5 sm:gap-4 text-xs"
+        >
           {mode === 'writing' ? (
             <>
-              <div className="flex items-center gap-2">
-                <label htmlFor="writing-tone" className="text-[#6B6B6B] dark:text-[#A1A1AA]">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="writing-tone" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
                   Tone
                 </label>
-                <select
+                <CustomSelectDropdown
                   id="writing-tone"
+                  variant="compact"
+                  ariaLabel="Writing tone"
                   value={writingTone}
-                  onChange={(e) => setWritingTone(e.target.value)}
-                  className="rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[#0D0D0D] dark:text-[#ECECEC]"
-                >
-                  <option>Executive &amp; Clear</option>
-                  <option>Technical &amp; Analytical</option>
-                  <option>Persuasive &amp; Concise</option>
-                  <option>Academic &amp; Formal</option>
-                </select>
+                  onChange={setWritingTone}
+                  options={[
+                    { value: 'Executive & Clear', label: 'Executive & Clear' },
+                    { value: 'Technical & Analytical', label: 'Technical & Analytical' },
+                    { value: 'Persuasive & Concise', label: 'Persuasive & Concise' },
+                    { value: 'Academic & Formal', label: 'Academic & Formal' },
+                  ]}
+                />
               </div>
-              <div className="flex items-center gap-2">
-                <label htmlFor="writing-format" className="text-[#6B6B6B] dark:text-[#A1A1AA]">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="writing-format" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
                   Format
                 </label>
-                <select
+                <CustomSelectDropdown
                   id="writing-format"
+                  variant="compact"
+                  ariaLabel="Writing format"
                   value={writingFormat}
-                  onChange={(e) => setWritingFormat(e.target.value)}
-                  className="rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[#0D0D0D] dark:text-[#ECECEC]"
-                >
-                  <option>Article / Memo</option>
-                  <option>Product Specification</option>
-                  <option>Email Sequence</option>
-                  <option>Release Notes</option>
-                </select>
+                  onChange={setWritingFormat}
+                  options={[
+                    { value: 'Article / Memo', label: 'Article / Memo' },
+                    { value: 'Product Specification', label: 'Product Specification' },
+                    { value: 'Email Sequence', label: 'Email Sequence' },
+                    { value: 'Release Notes', label: 'Release Notes' },
+                  ]}
+                />
               </div>
-              <div className="flex items-center gap-2">
-                <label htmlFor="writing-audience" className="text-[#6B6B6B] dark:text-[#A1A1AA]">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="writing-audience" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
                   Audience
                 </label>
                 <input
@@ -1315,66 +1513,75 @@ export function ChatInterface({
                   type="text"
                   value={writingAudience}
                   onChange={(e) => setWritingAudience(e.target.value)}
-                  className="w-36 rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[#0D0D0D] dark:text-[#ECECEC]"
+                  className="w-32 sm:w-36 min-h-[32px] rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[13px] sm:text-xs text-[#0D0D0D] dark:text-[#ECECEC]"
                 />
               </div>
             </>
           ) : (
             <>
-              <div className="flex items-center gap-2">
-                <label htmlFor="coding-lang" className="text-[#6B6B6B] dark:text-[#A1A1AA]">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="coding-lang" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
                   Language
                 </label>
-                <select
+                <CustomSelectDropdown
                   id="coding-lang"
+                  variant="compact"
+                  ariaLabel="Coding language"
                   value={codingLanguage}
-                  onChange={(e) => setCodingLanguage(e.target.value)}
-                  className="rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[#0D0D0D] dark:text-[#ECECEC]"
-                >
-                  <option>TypeScript</option>
-                  <option>Python</option>
-                  <option>Go</option>
-                  <option>Rust</option>
-                  <option>SQL / PostgreSQL</option>
-                </select>
+                  onChange={setCodingLanguage}
+                  options={[
+                    { value: 'TypeScript', label: 'TypeScript' },
+                    { value: 'Python', label: 'Python' },
+                    { value: 'Go', label: 'Go' },
+                    { value: 'Rust', label: 'Rust' },
+                    { value: 'SQL / PostgreSQL', label: 'SQL / PostgreSQL' },
+                  ]}
+                />
               </div>
-              <div className="flex items-center gap-2">
-                <label htmlFor="coding-task" className="text-[#6B6B6B] dark:text-[#A1A1AA]">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="coding-task" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
                   Task
                 </label>
-                <select
+                <CustomSelectDropdown
                   id="coding-task"
+                  variant="compact"
+                  ariaLabel="Coding task"
                   value={codingTask}
-                  onChange={(e) => setCodingTask(e.target.value)}
-                  className="rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[#0D0D0D] dark:text-[#ECECEC]"
-                >
-                  <option>Build &amp; Architect</option>
-                  <option>Root-Cause Debug</option>
-                  <option>Refactor &amp; Optimize</option>
-                  <option>Security Review</option>
-                </select>
+                  onChange={setCodingTask}
+                  options={[
+                    { value: 'Build & Architect', label: 'Build & Architect' },
+                    { value: 'Root-Cause Debug', label: 'Root-Cause Debug' },
+                    { value: 'Refactor & Optimize', label: 'Refactor & Optimize' },
+                    { value: 'Security Review', label: 'Security Review' },
+                  ]}
+                />
               </div>
             </>
           )}
         </div>
       )}
 
-      {/* Main Chat Canvas */}
+      {/* Main Chat Canvas: Mobile thumb-zone bottom composer + Desktop balanced center canvas */}
       {isEmpty ? (
         <motion.div
-          key={`empty-${mode}`}
+          key={`empty-${mode}-${isGuest ? 'guest' : 'auth'}`}
           variants={pageRouteVariants}
           initial="initial"
           animate="animate"
-          className="flex-1 flex flex-col items-center justify-center px-4 pb-16"
+          className="flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden flex flex-col lg:items-center lg:justify-center px-3.5 sm:px-6 lg:pb-16"
         >
-          <div className="w-full max-w-3xl mx-auto flex flex-col items-center">
+          {/* Upper Canvas: centered heading on mobile pre-login & all desktop modes */}
+          <div className="flex-1 lg:flex-none flex flex-col items-center justify-center w-full max-w-3xl mx-auto">
             {activeProjectName && (
               <p className="mb-2 text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
                 Project · {activeProjectName}
               </p>
             )}
-            <h1 className="font-display text-2xl sm:text-[32px] font-semibold tracking-tight text-[#0D0D0D] dark:text-white text-center text-balance mb-7">
+            <h1
+              className={`font-display text-[25px] sm:text-[32px] font-medium sm:font-semibold tracking-tight text-[#0D0D0D] dark:text-white text-center text-balance ${
+                !isGuest && mode === 'chat' ? 'hidden lg:block lg:mb-7' : 'mb-4 lg:mb-7'
+              }`}
+            >
               {modeMeta.heading}
             </h1>
 
@@ -1397,10 +1604,49 @@ export function ChatInterface({
                 </button>
               </div>
             )}
+          </div>
 
+          {/* Mobile Post-Login Clean Unboxed Quick Actions docked above composer (Screenshot 2) */}
+          {!isGuest && mode === 'chat' && (
+            <div
+              data-testid="mobile-quick-shortcuts"
+              className="lg:hidden w-full max-w-3xl mx-auto mb-3.5 px-1.5 flex flex-col items-start gap-2.5"
+            >
+              {imageStudioEnabled && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateSection?.('images')}
+                  className="w-fit max-w-full inline-flex items-center gap-3.5 px-2 py-1.5 rounded-xl text-[15px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+                >
+                  <ImageIcon className="w-[20px] h-[20px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                  <span>Create an image</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigateSection?.('writing')}
+                className="w-fit max-w-full inline-flex items-center gap-3.5 px-2 py-1.5 rounded-xl text-[15px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+              >
+                <Pencil className="w-[19px] h-[19px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <span>Write or edit</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateSection?.('coding')}
+                className="w-fit max-w-full inline-flex items-center gap-3.5 px-2 py-1.5 rounded-xl text-[15px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+              >
+                <Code2 className="w-[19px] h-[19px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <span>Help with code</span>
+              </button>
+            </div>
+          )}
+
+          {/* Bottom-pinned composer on mobile, centered composer on desktop */}
+          <div className="zelora-safe-bottom shrink-0 w-full max-w-3xl mx-auto pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-0">
             {composerElement}
 
-            <div className="mt-5 flex flex-wrap items-center justify-center gap-2 max-w-2xl">
+            {/* Subtle Desktop Quick Starters */}
+            <div className="hidden lg:flex mt-5 flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto">
               {QUICK_STARTERS[mode].map((starter) => (
                 <button
                   key={starter.label}
@@ -1417,21 +1663,27 @@ export function ChatInterface({
             </div>
 
             {mode === 'file' && (
-              <button
-                type="button"
-                onClick={() => triggerFilePicker('all')}
-                className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#E5E5E5] dark:border-[#3A3A3A] text-xs font-medium text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>Choose PDF, DOCX, text, or image files</span>
-              </button>
+              <div className="mt-3 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => triggerFilePicker('all')}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#E5E5E5] dark:border-[#3A3A3A] text-xs font-medium text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Choose PDF, DOCX, text, or image files</span>
+                </button>
+              </div>
             )}
           </div>
         </motion.div>
       ) : (
         <>
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 pt-4 pb-6">
-            <div className="max-w-3xl mx-auto space-y-6">
+          <div
+            ref={scrollContainerRef}
+            data-testid="chat-message-scroller"
+            className="flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] px-3.5 sm:px-6 pt-3.5 pb-5"
+          >
+            <div className="w-full max-w-3xl min-w-0 mx-auto space-y-5 sm:space-y-6">
               {messages.map((msg, idx) => {
                 const isUser = msg.role === 'user';
                 const isLastAssistant = !isUser && idx === messages.length - 1;
@@ -1441,7 +1693,11 @@ export function ChatInterface({
                     variants={messageItemVariants}
                     initial="initial"
                     animate="animate"
-                    className={isUser ? 'flex flex-col items-end group' : 'w-full group'}
+                    className={
+                      isUser
+                        ? 'flex flex-col items-end min-w-0 max-w-full group'
+                        : 'w-full min-w-0 max-w-full group'
+                    }
                   >
                     {isUser ? (
                       <>
@@ -1470,7 +1726,7 @@ export function ChatInterface({
                               onChange={(e) => setEditDraft(e.target.value)}
                               rows={3}
                               aria-label="Edit message content"
-                              className="w-full bg-transparent text-[15px] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none resize-none"
+                              className="w-full bg-transparent text-[16px] sm:text-[15px] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none resize-none"
                             />
                             <div className="flex items-center justify-end gap-2">
                               <button
@@ -1491,15 +1747,15 @@ export function ChatInterface({
                           </div>
                         ) : (
                           <>
-                            <div className="max-w-[80%] rounded-3xl bg-[#EFF4FF] dark:bg-[#2F2F2F] px-5 py-3 text-[15px] leading-relaxed text-[#0D0D0D] dark:text-[#ECECEC] whitespace-pre-wrap break-words">
+                            <div className="max-w-[88%] sm:max-w-[80%] min-w-0 rounded-3xl bg-[#EFF4FF] dark:bg-[#2F2F2F] px-4 sm:px-5 py-3 text-[15px] leading-relaxed text-[#0D0D0D] dark:text-[#ECECEC] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                               {msg.content}
                             </div>
-                            <div className="mt-1.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                            <div className="mt-1 flex items-center gap-1 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                               <button
                                 type="button"
                                 onClick={() => handleCopyMessage(msg)}
                                 aria-label="Copy message"
-                                className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
+                                className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
                               >
                                 {copiedId === msg.id ? (
                                   <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -1515,7 +1771,7 @@ export function ChatInterface({
                                     setEditDraft(msg.content);
                                   }}
                                   aria-label="Edit message"
-                                  className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
+                                  className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
                                 >
                                   <Pencil className="w-3.5 h-3.5" />
                                 </button>
@@ -1526,7 +1782,7 @@ export function ChatInterface({
                       </>
                     ) : (
                       <>
-                        <div className="text-[15px] leading-7 text-[#0D0D0D] dark:text-[#ECECEC]">
+                        <div className="w-full min-w-0 max-w-full text-[15px] leading-7 text-[#0D0D0D] dark:text-[#ECECEC]">
                           <MarkdownRenderer content={msg.content} />
                         </div>
 
@@ -1562,9 +1818,9 @@ export function ChatInterface({
               })}
 
               {isStreaming && (
-                <article className="w-full">
+                <article className="w-full min-w-0 max-w-full">
                   {streamingText ? (
-                    <div className="text-[15px] leading-7 text-[#0D0D0D] dark:text-[#ECECEC]">
+                    <div className="w-full min-w-0 max-w-full text-[15px] leading-7 text-[#0D0D0D] dark:text-[#ECECEC]">
                       <MarkdownRenderer content={streamingText} />
                     </div>
                   ) : (
@@ -1617,8 +1873,33 @@ export function ChatInterface({
             </div>
           )}
 
-          {/* Bottom Floating Pill Composer */}
-          <div className="shrink-0 px-4 sm:px-6 pb-4 pt-1 bg-white dark:bg-[#212121]">
+          {/* Bottom Floating Pill Composer permanently anchored above keyboard/safe-area */}
+          <div
+            data-testid="chat-composer-dock"
+            className="zelora-safe-bottom relative shrink-0 w-full max-w-full px-3 sm:px-6 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 bg-white dark:bg-[#212121]"
+          >
+            <AnimatePresence>
+              {showScrollToBottom && (
+                <motion.button
+                  key="scroll-to-bottom-btn"
+                  type="button"
+                  data-testid="scroll-to-bottom-btn"
+                  aria-label="Scroll to latest message"
+                  initial={{ opacity: 0, y: 10, scale: 0.9 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 8, scale: 0.9 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  onClick={() => {
+                    const el = scrollContainerRef.current;
+                    if (!el) return;
+                    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+                  }}
+                  className="absolute -top-11 left-1/2 -translate-x-1/2 z-20 w-9 h-9 rounded-full bg-white dark:bg-[#2E2E2E] border border-[#E5E5E5] dark:border-[#424242] shadow-[0_4px_14px_rgba(0,0,0,0.12)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F5F5F5] dark:hover:bg-[#383838] active:scale-95 transition-colors"
+                >
+                  <ArrowDown className="w-4 h-4 stroke-[2.2]" />
+                </motion.button>
+              )}
+            </AnimatePresence>
             {composerElement}
           </div>
         </>
@@ -1634,6 +1915,7 @@ export function ChatInterface({
         latestReply={latestVoiceReply}
         onSendVoicePrompt={submitVoicePrompt}
         onStopStreaming={handleStop}
+        onNewChat={onNewChat}
         onClose={handleCloseVoiceChat}
       />
     </div>

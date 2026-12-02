@@ -2,7 +2,41 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="msapplication-navbutton-color" content="#ffffff" />
+    <meta name="color-scheme" content="light" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Zelora AI" />
+    <script>
+      (function () {
+        try {
+          var t = window.localStorage.getItem('zelora_theme');
+          if (t === 'dark') {
+            var r = document.documentElement;
+            r.classList.add('dark');
+            r.style.colorScheme = 'dark';
+            r.style.backgroundColor = '#212121';
+            var m1 = document.querySelector('meta[name="theme-color"]');
+            if (m1) m1.setAttribute('content', '#212121');
+            var m2 = document.querySelector('meta[name="msapplication-navbutton-color"]');
+            if (m2) m2.setAttribute('content', '#212121');
+            var m3 = document.querySelector('meta[name="color-scheme"]');
+            if (m3) m3.setAttribute('content', 'dark');
+            var m4 = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+            if (m4) m4.setAttribute('content', 'black-translucent');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <title>Zelora AI — One Workspace. Multiple AI Models.</title>
     <meta
       name="description"

@@ -10,29 +10,49 @@ import {
   estimateTokenCount,
   evaluateGuestChatQuota,
   validateAttachmentLimits,
+  verifySslCommerzValidationPayload,
 } from '../../shared/billingLogic';
 import type {
   AIModelRecord,
   AttachmentPayload,
   ChatMessage,
   Conversation,
+  MediaGalleryItem,
   SubscriptionPlanRecord,
 } from '../../shared/types';
 import { db, getRuntimeConfig, getSystemSettings } from '../db';
 import {
   buildModeSystemInstruction,
+  enhanceVideoPromptWithGemini,
   isProviderEnvConfigured,
   routeImageGeneration,
   routeStreamingCompletion,
   routeVideoGeneration,
+  synthesizeSpeechWithGemini,
+  transcribeAudioWithGemini,
 } from '../aiRouter';
-import { deductCreditsAtomic, refreshUserBillingCycleIfDue } from '../creditService';
+import {
+  detectLanguageMetadata,
+  normalizeAudioMimeType,
+  stripMarkdownForSpeech,
+} from '../../src/lib/voiceUtils';
+import {
+  adjustCreditsAtomic,
+  deductCreditsAtomic,
+  refreshUserBillingCycleIfDue,
+} from '../creditService';
 import {
   activateVerifiedSubscriptionPayment,
   getPaymentGatewayStatuses,
   initiateGatewayCheckout,
 } from '../paymentService';
-import { createRateLimiter, requireAuth, verifyStripeWebhookSignature } from '../security';
+import {
+  createRateLimiter,
+  optionalAuth,
+  requireAuth,
+  verifyStripeWebhookSignature,
+} from '../security';
+import { parseBase64DataUrl, parseByteRangeHeader } from '../mediaUtils';
 import { extractDocumentTextFromBuffer } from '../fileExtractor';
 import { loadUserProfile } from './authRoutes';
 
@@ -42,6 +62,12 @@ const aiRateLimit = createRateLimiter({
   windowMs: 60_000,
   maxRequests: 40,
   keyPrefix: 'ai',
+});
+
+const voiceRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  keyPrefix: 'voice',
 });
 
 function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
@@ -153,9 +179,10 @@ function getDailyUserRequestCount(userId: string): number {
 
 function composeSystemInstruction(
   mode: 'chat' | 'writing' | 'coding' | 'file',
-  modeOptions?: Record<string, string>
+  modeOptions?: Record<string, string>,
+  isVoiceMode = false
 ): string {
-  const base = buildModeSystemInstruction(mode, modeOptions);
+  const base = buildModeSystemInstruction(mode, modeOptions, isVoiceMode);
   const globalPrompt = getRuntimeConfig().globalSystemPrompt;
   return globalPrompt ? `${base}\n\nGlobal platform instructions:\n${globalPrompt}` : base;
 }
@@ -220,6 +247,7 @@ const guestStreamSchema = z.object({
   modelId: z.string().min(1).max(120).optional(),
   mode: z.enum(['chat', 'writing', 'coding']).default('chat'),
   modeOptions: z.record(z.string(), z.string()).optional(),
+  isVoiceMode: z.boolean().optional(),
   history: z
     .array(
       z.object({
@@ -316,7 +344,11 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   });
 
   const startedAt = Date.now();
-  const systemInstruction = composeSystemInstruction(parsed.data.mode, parsed.data.modeOptions);
+  const systemInstruction = composeSystemInstruction(
+    parsed.data.mode,
+    parsed.data.modeOptions,
+    Boolean(parsed.data.isVoiceMode)
+  );
   const historyMessages = (parsed.data.history ?? []).slice(-10).map((m) => ({
     role: m.role,
     content: m.content,
@@ -696,6 +728,7 @@ const streamChatSchema = z.object({
   idempotencyKey: z.string().min(8).max(128).optional(),
   replaceFromMessageId: z.string().optional(),
   regenerate: z.boolean().optional(),
+  isVoiceMode: z.boolean().optional(),
 });
 
 workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) => {
@@ -775,7 +808,15 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   }
 
   const minRequiredCredits = Math.max(1, Math.ceil(model.creditCostBase));
-  if (userRow.credits_balance < minRequiredCredits) {
+  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
+  const reservationKey = `reserve:${idempotencyKey}`;
+  const reservation = deductCreditsAtomic({
+    userId,
+    amount: minRequiredCredits,
+    description: `${model.displayName} (${parsed.data.mode}) — base request reservation`,
+    idempotencyKey: reservationKey,
+  });
+  if (!reservation.ok) {
     res.status(402).json({
       error: `Insufficient credits (${userRow.credits_balance} left). This model requires at least ${minRequiredCredits} credit(s). Upgrade your plan or contact support.`,
     });
@@ -897,8 +938,11 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   });
 
   const startedAt = Date.now();
-  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
-  const systemInstruction = composeSystemInstruction(parsed.data.mode, parsed.data.modeOptions);
+  const systemInstruction = composeSystemInstruction(
+    parsed.data.mode,
+    parsed.data.modeOptions,
+    Boolean(parsed.data.isVoiceMode)
+  );
 
   sendEvent('meta', { conversationId, userMessageId, modelId: model.id, modelName: model.displayName });
 
@@ -932,12 +976,22 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       outputTokens: result.outputTokens,
     });
 
-    const deduction = deductCreditsAtomic({
-      userId,
-      amount: creditsUsed,
-      description: `${model.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
-      idempotencyKey,
-    });
+    const extraCredits = Math.max(0, creditsUsed - minRequiredCredits);
+    let finalBalance = reservation.balanceAfter;
+    let totalCharged = minRequiredCredits;
+
+    if (extraCredits > 0) {
+      const extraDeduction = deductCreditsAtomic({
+        userId,
+        amount: extraCredits,
+        description: `${model.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
+        idempotencyKey,
+      });
+      if (extraDeduction.ok) {
+        finalBalance = extraDeduction.balanceAfter;
+        totalCharged = minRequiredCredits + extraCredits;
+      }
+    }
 
     const assistantMsgId = 'msg-' + crypto.randomUUID();
     const completedIso = new Date().toISOString();
@@ -954,7 +1008,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       model.id,
       result.inputTokens,
       result.outputTokens,
-      deduction.ok ? creditsUsed : 0,
+      totalCharged,
       completedIso
     );
 
@@ -975,7 +1029,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       parsed.data.mode,
       result.inputTokens,
       result.outputTokens,
-      deduction.ok ? creditsUsed : 0,
+      totalCharged,
       estimatedCostUsd,
       latencyMs,
       abortController.signal.aborted ? 'aborted' : 'success',
@@ -988,14 +1042,22 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       assistantMessageId: assistantMsgId,
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
-      creditsUsed: deduction.ok ? creditsUsed : 0,
-      creditsBalance: deduction.ok ? deduction.balanceAfter : userRow.credits_balance,
+      creditsUsed: totalCharged,
+      creditsBalance: finalBalance,
       latencyMs,
     });
     res.end();
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : 'AI generation failed.';
+    // Auto-refund the reserved base credits when generation fails
+    adjustCreditsAtomic({
+      userId,
+      delta: minRequiredCredits,
+      type: 'refund',
+      description: `Refund: ${model.displayName} (${parsed.data.mode}) failed`,
+      idempotencyKey: `refund:${reservationKey}`,
+    });
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -1017,6 +1079,118 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
 
     sendEvent('error', { error: message });
     res.end();
+  }
+});
+
+// Multilingual Voice Audio Transcription (Gemini 3.5 Transcribe — Auto Language Detection)
+const voiceTranscribeSchema = z.object({
+  audioBase64: z.string().min(16).max(10_500_000),
+  mimeType: z.string().min(3).max(120).optional(),
+});
+
+function enforceVoiceAuthOrGuestQuota(
+  req: import('express').Request,
+  res: import('express').Response
+): boolean {
+  if (req.authUser) return false;
+  const runtime = getRuntimeConfig();
+  if (!runtime.guestChatEnabled || runtime.guestChatLimit <= 0) {
+    res.status(401).json({
+      code: 'GUEST_LIMIT_REACHED',
+      error: 'Please sign in or create a free account to use Voice features.',
+    });
+    return true;
+  }
+  const activeGuestLimit = runtime.guestChatLimit ?? GUEST_FREE_CHAT_LIMIT;
+  const used = getGuestChatCount(getGuestTrackingKeys(req));
+  const quota = evaluateGuestChatQuota(used, activeGuestLimit);
+  if (!quota.allowed) {
+    res.status(401).json({
+      code: 'GUEST_LIMIT_REACHED',
+      error: `Free guest limit reached (${activeGuestLimit} chats). Log in or sign up for free to continue using Voice.`,
+      ...quota,
+    });
+    return true;
+  }
+  return false;
+}
+
+workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const runtime = getRuntimeConfig();
+  if (!runtime.voiceChatEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Voice input is currently disabled by the administrator.' });
+    return;
+  }
+  if (enforceVoiceAuthOrGuestQuota(req, res)) return;
+
+  const parsed = voiceTranscribeSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid or empty audio payload.' });
+    return;
+  }
+
+  const normalizedMime = normalizeAudioMimeType(parsed.data.mimeType);
+
+  try {
+    const result = await transcribeAudioWithGemini({
+      audioBase64: parsed.data.audioBase64,
+      mimeType: normalizedMime,
+    });
+    const langInfo = detectLanguageMetadata(result.transcript);
+    res.json({
+      transcript: result.transcript,
+      detectedLanguage: langInfo.code,
+      languageLabel: langInfo.label,
+      locale: langInfo.locale,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to transcribe audio right now.',
+    });
+  }
+});
+
+// Natural Multilingual Voice Text-to-Speech (Gemini 3.8 Flash-Lite TTS)
+const voiceSpeakSchema = z.object({
+  text: z.string().min(1).max(3000),
+  voiceName: z.enum(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']).optional(),
+});
+
+workspaceRouter.post('/voice/speak', optionalAuth, voiceRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const runtime = getRuntimeConfig();
+  if (!runtime.voiceChatEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Voice output is currently disabled by the administrator.' });
+    return;
+  }
+  if (enforceVoiceAuthOrGuestQuota(req, res)) return;
+
+  const parsed = voiceSpeakSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Text is required for speech synthesis.' });
+    return;
+  }
+
+  const cleanText = stripMarkdownForSpeech(parsed.data.text).slice(0, 1800);
+  if (!cleanText) {
+    res.status(400).json({ error: 'No speakable text provided.' });
+    return;
+  }
+
+  try {
+    const result = await synthesizeSpeechWithGemini({
+      text: cleanText,
+      voiceName: parsed.data.voiceName ?? 'Kore',
+    });
+    res.json({
+      audioBase64: result.audioBase64,
+      mimeType: result.mimeType,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to generate speech right now.',
+    });
   }
 });
 
@@ -1155,15 +1329,22 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
   }
 
   const costCredits = Math.max(1, Math.ceil(model.creditCostBase));
-  if (userRow.credits_balance < costCredits) {
+  const startedAt = Date.now();
+  const idempotencyKey = parsed.data.idempotencyKey || `img:${crypto.randomUUID()}`;
+
+  // Reserve credits atomically BEFORE invoking the AI provider to prevent parallel-request bypass
+  const deduction = deductCreditsAtomic({
+    userId,
+    amount: costCredits,
+    description: `Image Generation (${model.displayName}, ${parsed.data.aspectRatio}${parsed.data.imageSize ? `, ${parsed.data.imageSize}` : ''})`,
+    idempotencyKey,
+  });
+  if (!deduction.ok) {
     res.status(402).json({
       error: `Insufficient credits. Image generation requires ${costCredits} credits (${userRow.credits_balance} available).`,
     });
     return;
   }
-
-  const startedAt = Date.now();
-  const idempotencyKey = parsed.data.idempotencyKey || `img:${crypto.randomUUID()}`;
 
   try {
     const generated = await routeImageGeneration({
@@ -1177,14 +1358,40 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       useGoogleSearch: parsed.data.useGoogleSearch,
     });
 
-    const deduction = deductCreditsAtomic({
-      userId,
-      amount: costCredits,
-      description: `Image Generation (${model.displayName}, ${parsed.data.aspectRatio}${parsed.data.imageSize ? `, ${parsed.data.imageSize}` : ''})`,
-      idempotencyKey,
-    });
-
     const latencyMs = Date.now() - startedAt;
+    const nowIso = new Date().toISOString();
+    const galleryId = 'img-' + crypto.randomUUID();
+    const mimeMatch = /^data:([^;]+);base64,/i.exec(generated.imageDataUrl);
+    const mimeType = mimeMatch?.[1] || 'image/png';
+
+    db.prepare(`
+      INSERT INTO media_gallery (
+        id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+        aspect_ratio, resolution, duration, interaction_id, mime_type,
+        media_data_url, credits_used, created_at
+      ) VALUES (?, ?, 'image', ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
+    `).run(
+      galleryId,
+      userId,
+      parsed.data.prompt,
+      generated.revisedPrompt ?? null,
+      model.id,
+      model.displayName,
+      parsed.data.aspectRatio,
+      parsed.data.imageSize ?? null,
+      mimeType,
+      generated.imageDataUrl,
+      costCredits,
+      nowIso
+    );
+    // Keep latest 40 images per user
+    db.prepare(`
+      DELETE FROM media_gallery
+      WHERE user_id = ? AND kind = 'image' AND id NOT IN (
+        SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'image' ORDER BY created_at DESC LIMIT 40
+      )
+    `).run(userId, userId);
+
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -1197,23 +1404,33 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       model.id,
       model.providerSlug,
       estimateTokenCount(parsed.data.prompt),
-      deduction.ok ? costCredits : 0,
+      costCredits,
       model.providerOutputCostPer1m,
       latencyMs,
       idempotencyKey,
-      new Date().toISOString()
+      nowIso
     );
 
     res.json({
+      id: galleryId,
+      createdAt: nowIso,
+      modelName: model.displayName,
       imageDataUrl: generated.imageDataUrl,
       revisedPrompt: generated.revisedPrompt,
-      creditsUsed: deduction.ok ? costCredits : 0,
-      creditsBalance: deduction.ok ? deduction.balanceAfter : userRow.credits_balance,
+      creditsUsed: costCredits,
+      creditsBalance: deduction.balanceAfter,
       latencyMs,
     });
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : 'Image generation failed.';
+    adjustCreditsAtomic({
+      userId,
+      delta: costCredits,
+      type: 'refund',
+      description: `Refund: Image Generation (${model.displayName}) failed`,
+      idempotencyKey: `refund:${idempotencyKey}`,
+    });
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -1235,7 +1452,38 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
   }
 });
 
-// Video Generation, Image-to-Video, and Extension Endpoint (Gemini Omni Flash)
+// AI Magic Video Prompt Enhancer (Gemini 4 Hydrogen)
+const videoEnhanceSchema = z.object({
+  prompt: z.string().min(2).max(1500),
+  style: z.string().max(80).optional(),
+  camera: z.string().max(80).optional(),
+  motionIntensity: z.enum(['subtle', 'normal', 'dynamic']).optional(),
+  aspectRatio: z.enum(['16:9', '9:16']).optional(),
+});
+
+workspaceRouter.post('/videos/enhance-prompt', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  if (!getRuntimeConfig().videoStudioEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Video Studio is currently disabled by the administrator.' });
+    return;
+  }
+  const parsed = videoEnhanceSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Write a short idea first before enhancing.' });
+    return;
+  }
+
+  try {
+    const result = await enhanceVideoPromptWithGemini(parsed.data);
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to enhance video prompt right now.',
+    });
+  }
+});
+
+// Video Generation, Image-to-Video, Keyframe Interpolation, and Extension Endpoint (Gemini Omni Flash)
 const videoGenSchema = z.object({
   prompt: z.string().min(3).max(4000),
   modelId: z.string().min(1),
@@ -1243,6 +1491,12 @@ const videoGenSchema = z.object({
   duration: z.enum(['5s', '8s', '10s', '15s']).default('5s'),
   resolution: z.enum(['360p', '720p', '1080p']).default('720p'),
   referenceImage: z
+    .object({
+      dataBase64: z.string().min(10),
+      mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    })
+    .optional(),
+  endFrameImage: z
     .object({
       dataBase64: z.string().min(10),
       mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
@@ -1306,15 +1560,29 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
   }
 
   const costCredits = Math.max(1, Math.ceil(model.creditCostBase));
-  if (userRow.credits_balance < costCredits) {
+  const startedAt = Date.now();
+  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
+
+  // Reserve credits atomically BEFORE invoking video generation to prevent parallel-request bypass
+  const deduction = deductCreditsAtomic({
+    userId,
+    amount: costCredits,
+    description: `Video Generation (${model.displayName}, ${parsed.data.aspectRatio}, ${parsed.data.duration})`,
+    idempotencyKey,
+  });
+  if (!deduction.ok) {
     res.status(402).json({
       error: `Insufficient credits. Video generation requires ${costCredits} credits (${userRow.credits_balance} available).`,
     });
     return;
   }
 
-  const startedAt = Date.now();
-  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
 
   try {
     const generated = await routeVideoGeneration({
@@ -1325,17 +1593,55 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       duration: parsed.data.duration,
       resolution: parsed.data.resolution,
       referenceImage: parsed.data.referenceImage,
+      endFrameImage: parsed.data.endFrameImage,
       previousInteractionId: parsed.data.previousInteractionId,
+      signal: abortController.signal,
     });
 
-    const deduction = deductCreditsAtomic({
-      userId,
-      amount: costCredits,
-      description: `Video Generation (${model.displayName}, ${parsed.data.aspectRatio}, ${parsed.data.duration})`,
-      idempotencyKey,
-    });
+    if (abortController.signal.aborted || res.writableEnded) {
+      adjustCreditsAtomic({
+        userId,
+        delta: costCredits,
+        type: 'refund',
+        description: `Refund: Video Generation (${model.displayName}) canceled`,
+        idempotencyKey: `refund:${idempotencyKey}`,
+      });
+      return;
+    }
 
     const latencyMs = Date.now() - startedAt;
+    const nowIso = new Date().toISOString();
+    const galleryId = 'vid-' + crypto.randomUUID();
+
+    db.prepare(`
+      INSERT INTO media_gallery (
+        id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+        aspect_ratio, resolution, duration, interaction_id, mime_type,
+        media_data_url, credits_used, created_at
+      ) VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      galleryId,
+      userId,
+      parsed.data.prompt,
+      model.id,
+      model.displayName,
+      parsed.data.aspectRatio,
+      parsed.data.resolution,
+      generated.duration,
+      generated.interactionId || null,
+      generated.mimeType,
+      generated.videoDataUrl,
+      costCredits,
+      nowIso
+    );
+    // Keep latest 20 videos per user to preserve storage budget
+    db.prepare(`
+      DELETE FROM media_gallery
+      WHERE user_id = ? AND kind = 'video' AND id NOT IN (
+        SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'video' ORDER BY created_at DESC LIMIT 20
+      )
+    `).run(userId, userId);
+
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -1348,25 +1654,186 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       model.id,
       model.providerSlug,
       estimateTokenCount(parsed.data.prompt),
-      deduction.ok ? costCredits : 0,
+      costCredits,
       model.providerOutputCostPer1m,
       latencyMs,
       idempotencyKey,
-      new Date().toISOString()
+      nowIso
     );
 
     res.json({
+      id: galleryId,
+      createdAt: nowIso,
+      modelName: model.displayName,
+      duration: generated.duration,
       videoDataUrl: generated.videoDataUrl,
       mimeType: generated.mimeType,
       interactionId: generated.interactionId,
-      creditsUsed: deduction.ok ? costCredits : 0,
-      creditsBalance: deduction.ok ? deduction.balanceAfter : userRow.credits_balance,
+      creditsUsed: costCredits,
+      creditsBalance: deduction.balanceAfter,
       latencyMs,
     });
   } catch (err) {
+    const latencyMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : 'Video generation failed.';
+    adjustCreditsAtomic({
+      userId,
+      delta: costCredits,
+      type: 'refund',
+      description: `Refund: Video Generation (${model.displayName}) ${abortController.signal.aborted ? 'canceled' : 'failed'}`,
+      idempotencyKey: `refund:${idempotencyKey}`,
+    });
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, 0, 0, ?, ?, ?, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      model.id,
+      model.providerSlug,
+      estimateTokenCount(parsed.data.prompt),
+      latencyMs,
+      abortController.signal.aborted ? 'aborted' : 'error',
+      message.slice(0, 400),
+      idempotencyKey,
+      new Date().toISOString()
+    );
+    if (abortController.signal.aborted || res.writableEnded) {
+      return;
+    }
     res.status(502).json({ error: message });
   }
+});
+
+// Persistent User Media Gallery (Metadata-first for videos so mobile/PWA never downloads 100MB+ JSON)
+workspaceRouter.get('/media/gallery', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const kindParam = req.query.kind === 'video' ? 'video' : req.query.kind === 'image' ? 'image' : null;
+
+  const rows = (
+    kindParam === 'video'
+      ? db
+          .prepare(
+            `SELECT id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+                    aspect_ratio, resolution, duration, interaction_id, mime_type,
+                    credits_used, created_at
+             FROM media_gallery
+             WHERE user_id = ? AND kind = 'video'
+             ORDER BY created_at DESC LIMIT 20`
+          )
+          .all(userId)
+      : kindParam === 'image'
+        ? db
+            .prepare(
+              `SELECT * FROM media_gallery WHERE user_id = ? AND kind = 'image' ORDER BY created_at DESC LIMIT 40`
+            )
+            .all(userId)
+        : db
+            .prepare(
+              `SELECT id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+                      aspect_ratio, resolution, duration, interaction_id, mime_type,
+                      CASE WHEN kind = 'video' THEN '' ELSE media_data_url END AS media_data_url,
+                      credits_used, created_at
+               FROM media_gallery
+               WHERE user_id = ?
+               ORDER BY created_at DESC LIMIT 40`
+            )
+            .all(userId)
+  ) as Array<Record<string, unknown>>;
+
+  const items: MediaGalleryItem[] = rows.map((r) => {
+    const id = String(r.id);
+    const kind = r.kind === 'video' ? 'video' : 'image';
+    return {
+      id,
+      kind,
+      prompt: String(r.prompt),
+      revisedPrompt: r.revised_prompt ? String(r.revised_prompt) : null,
+      modelId: String(r.model_id),
+      modelName: String(r.model_name),
+      aspectRatio: String(r.aspect_ratio),
+      resolution: r.resolution ? String(r.resolution) : null,
+      duration: r.duration ? String(r.duration) : null,
+      interactionId: r.interaction_id ? String(r.interaction_id) : null,
+      mimeType: String(r.mime_type || (kind === 'video' ? 'video/mp4' : 'image/png')),
+      mediaDataUrl: kind === 'video' ? `/api/media/gallery/${encodeURIComponent(id)}/file` : String(r.media_data_url || ''),
+      creditsUsed: Number(r.credits_used || 0),
+      createdAt: String(r.created_at),
+    };
+  });
+
+  res.json({ items });
+});
+
+// Stream individual media binary with HTTP Range support for mobile HTML5 <video> scrubbing
+workspaceRouter.get('/media/gallery/:id/file', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const id = String(req.params.id || '').trim();
+  if (!id || id.length > 128) {
+    res.status(400).json({ error: 'Invalid media item ID.' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT kind, mime_type, media_data_url FROM media_gallery WHERE id = ? AND user_id = ?')
+    .get(id, userId) as { kind: string; mime_type: string | null; media_data_url: string } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Media item not found.' });
+    return;
+  }
+
+  const parsed = parseBase64DataUrl(row.media_data_url);
+  if (!parsed) {
+    res.status(422).json({ error: 'Stored media payload is invalid.' });
+    return;
+  }
+
+  const mimeType = row.mime_type || parsed.mimeType || (row.kind === 'video' ? 'video/mp4' : 'image/png');
+  const totalSize = parsed.buffer.byteLength;
+  const range = parseByteRangeHeader(req.headers.range, totalSize);
+
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+
+  if (range.kind === 'invalid') {
+    res.setHeader('Content-Range', `bytes */${totalSize}`);
+    res.status(416).end();
+    return;
+  }
+
+  if (range.kind === 'partial') {
+    const chunk = parsed.buffer.subarray(range.start, range.end + 1);
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalSize}`);
+    res.setHeader('Content-Length', String(chunk.byteLength));
+    res.end(chunk);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(totalSize));
+  res.end(parsed.buffer);
+});
+
+workspaceRouter.delete('/media/gallery/:id', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const id = String(req.params.id || '').trim();
+  if (!id || id.length > 128) {
+    res.status(400).json({ error: 'Invalid media item ID.' });
+    return;
+  }
+  const result = db
+    .prepare('DELETE FROM media_gallery WHERE id = ? AND user_id = ?')
+    .run(id, userId);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Media item not found.' });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 // Usage & Credit Ledger
@@ -1606,12 +2073,38 @@ workspaceRouter.post('/payments/webhook/stripe', (req, res) => {
 
 // Real SSLCommerz IPN Validation Endpoint
 workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
-  const valId = typeof req.body?.val_id === 'string' ? req.body.val_id : '';
-  const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id : '';
+  const valId = typeof req.body?.val_id === 'string' ? req.body.val_id.trim() : '';
+  const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id.trim() : '';
   if (!valId || !tranId || !process.env.SSLCOMMERZ_STORE_ID || !process.env.SSLCOMMERZ_STORE_PASSWD) {
     res.status(400).json({ error: 'Missing SSLCommerz validation parameters or credentials.' });
     return;
   }
+
+  const paymentRow = db
+    .prepare(
+      `SELECT id, amount_usd, currency, metadata_json, status
+       FROM payments
+       WHERE id = ? AND gateway = 'sslcommerz'`
+    )
+    .get(tranId) as
+    | { id: string; amount_usd: number; currency: string; metadata_json: string | null; status: string }
+    | undefined;
+
+  if (!paymentRow) {
+    res.status(404).json({ verified: false, error: 'Payment record not found.' });
+    return;
+  }
+
+  let expectedAmountBdt = Math.round(Number(paymentRow.amount_usd) * 120);
+  try {
+    const meta = JSON.parse(paymentRow.metadata_json || '{}') as { bdtAmount?: number };
+    if (typeof meta.bdtAmount === 'number' && meta.bdtAmount > 0) {
+      expectedAmountBdt = meta.bdtAmount;
+    }
+  } catch {
+    // Fallback to USD * 120 conversion
+  }
+
   const isSandbox = process.env.SSLCOMMERZ_IS_SANDBOX !== 'false';
   const baseUrl = isSandbox
     ? 'https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php'
@@ -1620,12 +2113,34 @@ workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
     process.env.SSLCOMMERZ_STORE_ID
   )}&store_passwd=${encodeURIComponent(process.env.SSLCOMMERZ_STORE_PASSWD)}&format=json`;
 
-  const verifyResp = await fetch(url);
-  const data = (await verifyResp.json()) as { status?: string; tran_id?: string };
-  if (data.status === 'VALID' || data.status === 'VALIDATED') {
+  try {
+    const verifyResp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!verifyResp.ok) {
+      res.status(502).json({ verified: false, error: 'SSLCommerz validator returned an error.' });
+      return;
+    }
+    const data = (await verifyResp.json()) as {
+      status?: string;
+      tran_id?: string;
+      amount?: string | number;
+      currency?: string;
+    };
+
+    const check = verifySslCommerzValidationPayload({
+      payload: data,
+      expectedTranId: tranId,
+      expectedAmountBdt,
+      expectedAmountUsd: Number(paymentRow.amount_usd),
+    });
+
+    if (!check.valid) {
+      res.status(400).json({ verified: false, error: check.reason || 'SSLCommerz verification failed.' });
+      return;
+    }
+
     activateVerifiedSubscriptionPayment(tranId);
     res.json({ verified: true });
-    return;
+  } catch {
+    res.status(502).json({ verified: false, error: 'Unable to reach SSLCommerz validator right now.' });
   }
-  res.status(400).json({ verified: false, error: 'SSLCommerz verification failed.' });
 });

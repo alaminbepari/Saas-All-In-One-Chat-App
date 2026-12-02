@@ -183,6 +183,29 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidVideoHistory(data, userId, itemId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'prompt', 'modelId', 'aspectRatio', 'duration', 'resolution', 'interactionId', 'creditsUsed', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'prompt', 'modelId', 'aspectRatio', 'duration', 'resolution', 'interactionId', 'creditsUsed', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == itemId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 4000
+        && data.modelId is string && data.modelId.size() >= 1 && data.modelId.size() <= 100
+        && data.modelId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.aspectRatio is string && data.aspectRatio in ['16:9', '9:16']
+        && data.duration is string && data.duration in ['5s', '8s', '10s', '15s']
+        && data.resolution is string && data.resolution in ['360p', '720p', '1080p']
+        && data.interactionId is string && data.interactionId.size() <= 200
+        && data.creditsUsed is number && data.creditsUsed >= 0 && data.creditsUsed <= 100000
+        && data.createdAt is timestamp;
+    }
+
     function isValidUsageLog(data, userId, logId) {
       return data.keys().hasAll([
           'id', 'userId', 'modelId', 'mode', 'inputTokens', 'outputTokens', 'creditsCharged', 'createdAt'
@@ -247,7 +270,15 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            !('creditsBalance' in incoming())
+            && !('planId' in incoming())
+            && !('planName' in incoming())
+            && !('billingCycle' in incoming())
+          )
+        );
 
       allow update: if isVerifiedUser()
         && isValidId(userId)
@@ -260,8 +291,7 @@ service cloud.firestore {
             && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'displayName', 'photoURL', 'defaultModelId', 'theme', 'email',
-              'creditsBalance', 'planId', 'planName', 'billingCycle', 'updatedAt'
+              'displayName', 'photoURL', 'defaultModelId', 'theme', 'email', 'updatedAt'
             ])
           )
         );
@@ -395,6 +425,31 @@ service cloud.firestore {
           && isValidId(userId)
           && isValidId(itemId)
           && isValidImageHistory(incoming(), userId, itemId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId)
+          && isValidId(itemId)
+          && (isVerifiedOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Video Generation Prompt History Subcollection (lightweight metadata only)
+      match /videoHistory/{itemId} {
+        allow get: if isValidId(userId)
+          && isValidId(itemId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidVideoHistory(incoming(), userId, itemId)
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/users/$(userId));
 

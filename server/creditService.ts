@@ -121,8 +121,17 @@ export function adjustCreditsAtomic(params: {
   type: 'admin_adjustment' | 'plan_upgrade' | 'refund';
   description: string;
   idempotencyKey?: string;
-}): { ok: true; balanceAfter: number } | { ok: false; error: string } {
+}): { ok: true; balanceAfter: number; alreadyApplied?: boolean } | { ok: false; error: string } {
   const tx = db.transaction(() => {
+    if (params.idempotencyKey) {
+      const existing = db
+        .prepare('SELECT balance_after FROM credit_transactions WHERE idempotency_key = ?')
+        .get(params.idempotencyKey) as { balance_after: number } | undefined;
+      if (existing) {
+        return { ok: true as const, balanceAfter: existing.balance_after, alreadyApplied: true };
+      }
+    }
+
     const userRow = db
       .prepare('SELECT credits_balance FROM users WHERE id = ?')
       .get(params.userId) as { credits_balance: number } | undefined;

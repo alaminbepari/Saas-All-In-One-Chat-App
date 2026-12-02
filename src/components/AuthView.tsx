@@ -8,6 +8,7 @@ import { auth, googleAuthProvider } from '../lib/firebase';
 import { ensureFirestoreUserProfile } from '../lib/firestoreSync';
 import {
   authStepVariants,
+  bottomSheetVariants,
   modalBackdropVariants,
   modalDialogVariants,
 } from '../lib/motionConfig';
@@ -107,6 +108,7 @@ export function AuthView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showEmailFormMobile, setShowEmailFormMobile] = useState(false);
 
   const emailInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -115,6 +117,7 @@ export function AuthView({
     setError(null);
     setNotice(null);
     setShowPassword(false);
+    setShowEmailFormMobile(false);
   }, [initialMode]);
 
   useEffect(() => {
@@ -145,15 +148,6 @@ export function AuthView({
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (!asModal || !onClose) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [asModal, onClose]);
 
   // Direct Google / Gmail Sign-In — instant Firebase Auth, no OTP required
   const handleGoogleClick = async () => {
@@ -418,7 +412,7 @@ export function AuthView({
   };
 
   const pillInputClass =
-    'w-full h-[50px] px-5 rounded-full text-[15px] bg-white dark:bg-[#1A1A1A] border border-[#D4D4D4] dark:border-[#3D3D3D] text-[#0D0D0D] dark:text-white placeholder:text-[#737373] dark:placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-all duration-150';
+    'w-full h-[50px] px-5 rounded-full text-[16px] sm:text-[15px] bg-white dark:bg-[#1A1A1A] border border-[#D4D4D4] dark:border-[#3D3D3D] text-[#0D0D0D] dark:text-white placeholder:text-[#737373] dark:placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-all duration-150';
 
   const socialPillBtnClass =
     'w-full h-[50px] px-5 rounded-full border border-[#D4D4D4] dark:border-[#3D3D3D] bg-white dark:bg-[#242424] hover:bg-[#F7F7F7] dark:hover:bg-[#2E2E2E] active:scale-[0.985] text-[15px] font-medium text-[#0D0D0D] dark:text-white inline-flex items-center justify-center gap-2.5 transition-all duration-150 cursor-pointer';
@@ -431,15 +425,27 @@ export function AuthView({
       role={asModal ? 'dialog' : undefined}
       aria-modal={asModal ? 'true' : undefined}
       aria-labelledby="auth-dialog-title"
-      className="w-full max-w-[408px] rounded-[28px] bg-white dark:bg-[#212121] px-8 pt-10 pb-8 shadow-[0_24px_64px_rgba(0,0,0,0.22)] relative border border-[#EBEBEB] dark:border-[#323232]"
+      className={`w-full sm:max-w-[408px] bg-white dark:bg-[#212121] relative border border-[#EBEBEB] dark:border-[#323232] shadow-[0_24px_64px_rgba(0,0,0,0.22)] ${
+        asModal
+          ? 'rounded-t-[28px] sm:rounded-[28px] px-6 sm:px-8 pt-4 sm:pt-10 pb-[max(1.75rem,env(safe-area-inset-bottom))] sm:pb-8 max-h-[92dvh] overflow-y-auto'
+          : 'rounded-[28px] px-6 sm:px-8 pt-9 pb-8'
+      }`}
     >
+      {/* Mobile Bottom-Sheet Grab Handle */}
+      {asModal && (
+        <div
+          aria-hidden="true"
+          className="w-10 h-1 rounded-full bg-[#DCDCDC] dark:bg-[#444444] mx-auto mb-5 sm:hidden"
+        />
+      )}
+
       {/* Top-Left Back Button on secondary steps */}
       {step !== 'landing' && (
         <button
           type="button"
           onClick={resetToLanding}
           aria-label="Back to login options"
-          className="absolute top-5 left-5 p-2 rounded-full text-[#404040] dark:text-[#A1A1AA] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+          className="absolute top-4 sm:top-5 left-4 sm:left-5 min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-full text-[#404040] dark:text-[#A1A1AA] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
         </button>
@@ -451,7 +457,7 @@ export function AuthView({
           type="button"
           onClick={onClose}
           aria-label="Close authentication modal"
-          className="absolute top-5 right-5 p-2 rounded-full text-[#0D0D0D] dark:text-[#A1A1AA] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] transition-colors"
+          className="absolute top-4 sm:top-5 right-4 sm:right-5 min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-full text-[#0D0D0D] dark:text-[#A1A1AA] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] transition-colors"
         >
           <X className="w-[18px] h-[18px] stroke-[1.8]" />
         </button>
@@ -465,19 +471,19 @@ export function AuthView({
           animate="animate"
           exit="exit"
         >
-      {/* STEP 1: Clean Unified Modal Matching Reference */}
+      {/* STEP 1: Clean Unified Bottom Sheet (Mobile) & Modal (Desktop) */}
       {step === 'landing' && (
         <div>
-          <div className="text-center mb-7">
+          <div className="text-center mb-6 sm:mb-7 pt-1 sm:pt-0">
             <h1
               id="auth-dialog-title"
-              className="font-display text-[28px] font-medium tracking-[-0.02em] text-[#0D0D0D] dark:text-white leading-tight"
+              className="font-display text-[26px] sm:text-[28px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white leading-tight"
             >
-              Log in or sign up
+              {initialMode === 'register' ? 'Create your account' : 'Welcome back'}
             </h1>
-            <p className="mt-3 text-[15px] leading-[1.45] text-[#1F1F1F] dark:text-[#B4B4B8] max-w-[300px] mx-auto">
+            <p className="mt-2.5 text-[14.5px] sm:text-[15px] leading-[1.45] text-[#5C5C5C] dark:text-[#B4B4B8] max-w-[300px] mx-auto">
               {reasonMessage ||
-                'You’ll get smarter responses and can upload files, images, and more.'}
+                'Log in to work with smarter models, create visuals, and save your chats.'}
             </p>
           </div>
 
@@ -499,7 +505,7 @@ export function AuthView({
             </div>
           )}
 
-          {/* Stacked Google + Phone Pill Buttons (No Apple) */}
+          {/* Stacked Pill Buttons (No Apple): Clean 3-pill mobile sheet + instant email on desktop */}
           <div className="space-y-3">
             <button
               type="button"
@@ -524,41 +530,56 @@ export function AuthView({
               <Phone className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
               <span>Continue with phone</span>
             </button>
+
+            {!showEmailFormMobile && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  setShowEmailFormMobile(true);
+                  setTimeout(() => emailInputRef.current?.focus(), 60);
+                }}
+                className={`sm:hidden ${socialPillBtnClass}`}
+              >
+                <span>Log in another way</span>
+              </button>
+            )}
           </div>
 
-          {/* OR Divider */}
-          <div className="my-5 flex items-center gap-3.5">
-            <div className="h-px flex-1 bg-[#E5E5E5] dark:bg-[#343434]" />
-            <span className="text-[12px] font-medium tracking-wider uppercase text-[#6B6B6B] dark:text-[#8E8E93]">
-              OR
-            </span>
-            <div className="h-px flex-1 bg-[#E5E5E5] dark:bg-[#343434]" />
-          </div>
-
-          {/* Email Pill Input + Solid Black Continue Pill */}
-          <form onSubmit={handleEmailContinue} className="space-y-3.5">
-            <div>
-              <label htmlFor="auth-email" className="sr-only">
-                Email address
-              </label>
-              <input
-                ref={emailInputRef}
-                id="auth-email"
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Email address"
-                className={pillInputClass}
-              />
+          {/* Email Form: always visible on desktop sm+, smoothly revealed on mobile via "Log in another way" */}
+          <div className={showEmailFormMobile ? 'block' : 'hidden sm:block'}>
+            <div className="my-5 flex items-center gap-3.5">
+              <div className="h-px flex-1 bg-[#E5E5E5] dark:bg-[#343434]" />
+              <span className="text-[12px] font-medium tracking-wider uppercase text-[#6B6B6B] dark:text-[#8E8E93]">
+                OR
+              </span>
+              <div className="h-px flex-1 bg-[#E5E5E5] dark:bg-[#343434]" />
             </div>
 
-            <button type="submit" disabled={loading} className={primaryContinueBtnClass}>
-              {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>Continue</span>
-            </button>
-          </form>
+            <form onSubmit={handleEmailContinue} className="space-y-3.5">
+              <div>
+                <label htmlFor="auth-email" className="sr-only">
+                  Email address
+                </label>
+                <input
+                  ref={emailInputRef}
+                  id="auth-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Email address"
+                  className={pillInputClass}
+                />
+              </div>
+
+              <button type="submit" disabled={loading} className={primaryContinueBtnClass}>
+                {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Continue</span>
+              </button>
+            </form>
+          </div>
 
           {onOpenLegal && (
             <p className="mt-5 text-center text-[11.5px] text-[#737373] dark:text-[#8E8E93]">
@@ -1083,7 +1104,7 @@ export function AuthView({
 
   if (asModal) {
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
         <motion.div
           aria-hidden="true"
           variants={modalBackdropVariants}
@@ -1094,11 +1115,15 @@ export function AuthView({
           className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
         />
         <motion.div
-          variants={modalDialogVariants}
+          variants={
+            typeof window !== 'undefined' && window.innerWidth < 640
+              ? bottomSheetVariants
+              : modalDialogVariants
+          }
           initial="initial"
           animate="animate"
           exit="exit"
-          className="relative z-10 w-full max-w-[408px]"
+          className="relative z-10 w-full sm:max-w-[408px]"
         >
           {cardContent}
         </motion.div>

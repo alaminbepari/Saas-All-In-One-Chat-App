@@ -5,6 +5,7 @@ import {
   modalBackdropVariants,
   pageRouteVariants,
 } from '../lib/motionConfig';
+import { CustomSelectDropdown } from './CustomSelectDropdown';
 import {
   Activity,
   ArrowLeft,
@@ -1256,19 +1257,20 @@ export function AdminDashboard({
                         >
                           Account Role
                         </label>
-                        <select
+                        <CustomSelectDropdown
                           id="edit-user-role"
+                          ariaLabel="Account Role"
                           value={editUserRole}
                           disabled={
                             editingUser.id === user.id ||
                             editingUser.email.toLowerCase() === OWNER_ADMIN_EMAIL
                           }
-                          onChange={(e) => setEditUserRole(e.target.value as 'user' | 'admin')}
-                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs disabled:opacity-50"
-                        >
-                          <option value="user">Standard User</option>
-                          <option value="admin">Administrator</option>
-                        </select>
+                          onChange={(val) => setEditUserRole(val as 'user' | 'admin')}
+                          options={[
+                            { value: 'user', label: 'Standard User' },
+                            { value: 'admin', label: 'Administrator' },
+                          ]}
+                        />
                       </div>
                       <div>
                         <label
@@ -1277,18 +1279,16 @@ export function AdminDashboard({
                         >
                           Subscription Plan
                         </label>
-                        <select
+                        <CustomSelectDropdown
                           id="edit-user-plan"
+                          ariaLabel="Subscription Plan"
                           value={selectedUserPlan}
-                          onChange={(e) => setSelectedUserPlan(e.target.value)}
-                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
-                        >
-                          {plans.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} ({p.monthlyCredits} cr/mo)
-                            </option>
-                          ))}
-                        </select>
+                          onChange={setSelectedUserPlan}
+                          options={plans.map((p) => ({
+                            value: p.id,
+                            label: `${p.name} (${p.monthlyCredits} cr/mo)`,
+                          }))}
+                        />
                       </div>
                       <div>
                         <label
@@ -1712,18 +1712,16 @@ export function AdminDashboard({
                         <label htmlFor="nm-prov" className="block text-xs mb-1 text-slate-500">
                           Provider
                         </label>
-                        <select
+                        <CustomSelectDropdown
                           id="nm-prov"
+                          ariaLabel="Model Provider"
                           value={newModel.providerId}
-                          onChange={(e) => setNewModel({ ...newModel, providerId: e.target.value })}
-                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
-                        >
-                          {providers.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setNewModel({ ...newModel, providerId: val })}
+                          options={providers.map((p) => ({
+                            value: p.id,
+                            label: p.name,
+                          }))}
+                        />
                       </div>
                       <div>
                         <label htmlFor="nm-key" className="block text-xs mb-1 text-slate-500">
@@ -1932,20 +1930,16 @@ export function AdminDashboard({
                         <label htmlFor="em-prov" className="block text-xs mb-1 text-slate-500">
                           Provider
                         </label>
-                        <select
+                        <CustomSelectDropdown
                           id="em-prov"
+                          ariaLabel="Edit Model Provider"
                           value={editingModel.providerId}
-                          onChange={(e) =>
-                            setEditingModel({ ...editingModel, providerId: e.target.value })
-                          }
-                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
-                        >
-                          {providers.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setEditingModel({ ...editingModel, providerId: val })}
+                          options={providers.map((p) => ({
+                            value: p.id,
+                            label: p.name,
+                          }))}
+                        />
                       </div>
                       <div>
                         <label htmlFor="em-key" className="block text-xs mb-1 text-slate-500">
@@ -3106,22 +3100,20 @@ export function AdminDashboard({
                       <label htmlFor="sys-default-model" className="block text-xs mb-1 text-slate-500">
                         Default Model for New Users
                       </label>
-                      <select
+                      <CustomSelectDropdown
                         id="sys-default-model"
+                        ariaLabel="Default Model for New Users"
                         value={settings.defaultNewUserModelId}
-                        onChange={(e) =>
-                          setSettings({ ...settings, defaultNewUserModelId: e.target.value })
+                        onChange={(val) =>
+                          setSettings({ ...settings, defaultNewUserModelId: val })
                         }
-                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
-                      >
-                        {models
+                        options={models
                           .filter((m) => m.isActive && isChatCapableModel(m))
-                          .map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.displayName}
-                            </option>
-                          ))}
-                      </select>
+                          .map((m) => ({
+                            value: m.id,
+                            label: m.displayName,
+                          }))}
+                      />
                     </div>
                   </div>
 

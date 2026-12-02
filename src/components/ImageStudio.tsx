@@ -1,10 +1,18 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
+  Check,
+  Copy,
   Download,
   Globe,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
+  RotateCcw,
+  Share2,
+  Square,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -12,6 +20,7 @@ import type {
   AIModelRecord,
   ImageAspectRatio,
   ImageResolution,
+  MediaGalleryItem,
   UserProfile,
 } from '../../shared/types';
 import {
@@ -20,7 +29,10 @@ import {
 } from '../../shared/billingLogic';
 import { api } from '../lib/api';
 import { auth } from '../lib/firebase';
-import { saveFirestoreImageRecord } from '../lib/firestoreSync';
+import { deleteFirestoreImageRecord, saveFirestoreImageRecord } from '../lib/firestoreSync';
+import { modalBackdropVariants, modalDialogVariants } from '../lib/motionConfig';
+import { formatElapsedTimer, getImageRenderStage } from '../lib/videoStudioUtils';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 
 interface ImageStudioProps {
   user: UserProfile | null;
@@ -35,6 +47,7 @@ interface GeneratedImageItem {
   prompt: string;
   aspectRatio: string;
   imageSize?: string;
+  modelId: string;
   modelName: string;
   imageDataUrl: string;
   revisedPrompt?: string;
@@ -47,6 +60,21 @@ interface ReferenceImageState {
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
   dataBase64: string;
   previewUrl: string;
+}
+
+function mapGalleryItemToImage(item: MediaGalleryItem): GeneratedImageItem {
+  return {
+    id: item.id,
+    prompt: item.prompt,
+    aspectRatio: item.aspectRatio,
+    imageSize: item.resolution || undefined,
+    modelId: item.modelId,
+    modelName: item.modelName,
+    imageDataUrl: item.mediaDataUrl,
+    revisedPrompt: item.revisedPrompt || undefined,
+    creditsUsed: item.creditsUsed,
+    createdAt: item.createdAt,
+  };
 }
 
 export function ImageStudio({
@@ -64,9 +92,20 @@ export function ImageStudio({
   const [useGoogleSearch, setUseGoogleSearch] = useState(false);
   const [referenceImage, setReferenceImage] = useState<ReferenceImageState | null>(null);
   const [loading, setLoading] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
   const [gallery, setGallery] = useState<GeneratedImageItem[]>([]);
+  const [loadingGallery, setLoadingGallery] = useState(false);
+  const [fullscreenItem, setFullscreenItem] = useState<GeneratedImageItem | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [sharedId, setSharedId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const activeModel = imageModels.find((m) => m.id === selectedModelId) || imageModels[0] || null;
   const capabilities = getImageModelCapabilities(activeModel?.modelKey || 'gemini-3.1-flash-lite-image');
@@ -87,6 +126,60 @@ export function ImageStudio({
       setUseGoogleSearch(false);
     }
   }, [activeModel, aspectRatio, imageSize, capabilities.supportsGoogleSearch, useGoogleSearch]);
+
+  // Load persistent image gallery when authenticated
+  useEffect(() => {
+    if (!user?.id) {
+      setGallery([]);
+      return;
+    }
+    let active = true;
+    setLoadingGallery(true);
+    api
+      .getMediaGallery('image')
+      .then((res) => {
+        if (active) {
+          setGallery(res.items.map(mapGalleryItemToImage));
+        }
+      })
+      .catch(() => {
+        // Keep silent if offline
+      })
+      .finally(() => {
+        if (active) setLoadingGallery(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  // Elapsed timer during active generation
+  useEffect(() => {
+    if (!loading) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [loading]);
+
+  // Close fullscreen lightbox on Escape
+  useEffect(() => {
+    if (!fullscreenItem) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setFullscreenItem(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreenItem]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const handleReferenceFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -121,6 +214,13 @@ export function ImageStudio({
     reader.readAsDataURL(file);
   };
 
+  const handleCancelGeneration = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoading(false);
+    setStatusNotice('Image generation canceled.');
+  };
+
   const handleGenerate = async (e: FormEvent) => {
     e.preventDefault();
     if (!prompt.trim() || loading) return;
@@ -130,35 +230,43 @@ export function ImageStudio({
     }
     if (!activeModel) return;
     setError(null);
+    setStatusNotice(null);
     setLoading(true);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       const normalized = normalizeImageGenerationParams(activeModel.modelKey, aspectRatio, imageSize);
-      const res = await api.generateImage({
-        prompt: prompt.trim(),
-        modelId: activeModel.id,
-        aspectRatio: normalized.aspectRatio,
-        imageSize: capabilities.supportsImageSize ? normalized.imageSize : undefined,
-        referenceImage: referenceImage
-          ? {
-              dataBase64: referenceImage.dataBase64,
-              mimeType: referenceImage.mimeType,
-            }
-          : undefined,
-        useGoogleSearch: capabilities.supportsGoogleSearch ? useGoogleSearch : undefined,
-        idempotencyKey: 'img-' + crypto.randomUUID(),
-      });
-      const itemId = 'img-' + crypto.randomUUID();
+      const res = await api.generateImage(
+        {
+          prompt: prompt.trim(),
+          modelId: activeModel.id,
+          aspectRatio: normalized.aspectRatio,
+          imageSize: capabilities.supportsImageSize ? normalized.imageSize : undefined,
+          referenceImage: referenceImage
+            ? {
+                dataBase64: referenceImage.dataBase64,
+                mimeType: referenceImage.mimeType,
+              }
+            : undefined,
+          useGoogleSearch: capabilities.supportsGoogleSearch ? useGoogleSearch : undefined,
+          idempotencyKey: 'img-' + crypto.randomUUID(),
+        },
+        { signal: controller.signal }
+      );
+      const itemId = res.id || 'img-' + crypto.randomUUID();
       setGallery((prev) => [
         {
           id: itemId,
           prompt: prompt.trim(),
           aspectRatio: normalized.aspectRatio,
           imageSize: capabilities.supportsImageSize ? normalized.imageSize : undefined,
-          modelName: activeModel.displayName,
+          modelId: activeModel.id,
+          modelName: res.modelName || activeModel.displayName,
           imageDataUrl: res.imageDataUrl,
           revisedPrompt: res.revisedPrompt,
           creditsUsed: res.creditsUsed,
-          createdAt: new Date().toLocaleTimeString(),
+          createdAt: res.createdAt || new Date().toISOString(),
         },
         ...prev,
       ]);
@@ -175,59 +283,118 @@ export function ImageStudio({
       }
       onCreditsUpdated(res.creditsBalance);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Image generation failed.');
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        setStatusNotice('Image generation canceled.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Image generation failed.');
+      }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setLoading(false);
     }
   };
 
+  const handleCopyPrompt = async (item: GeneratedImageItem) => {
+    try {
+      await navigator.clipboard.writeText(item.prompt);
+      setCopiedId(item.id);
+      window.setTimeout(() => setCopiedId((curr) => (curr === item.id ? null : curr)), 1800);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  const handleRemix = (item: GeneratedImageItem) => {
+    setPrompt(item.prompt);
+    if (imageModels.some((m) => m.id === item.modelId)) {
+      setSelectedModelId(item.modelId);
+    }
+    setAspectRatio(item.aspectRatio as ImageAspectRatio);
+    if (item.imageSize === '1K' || item.imageSize === '2K' || item.imageSize === '4K') {
+      setImageSize(item.imageSize);
+    }
+    setStatusNotice('Loaded image prompt and settings into composer.');
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleShare = async (item: GeneratedImageItem) => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        await navigator.share({
+          title: 'Zelora AI Image',
+          text: item.prompt,
+        });
+      } else {
+        await navigator.clipboard.writeText(item.prompt);
+      }
+      setSharedId(item.id);
+      window.setTimeout(() => setSharedId((curr) => (curr === item.id ? null : curr)), 1800);
+    } catch {
+      // User dismissed share
+    }
+  };
+
+  const handleDelete = async (item: GeneratedImageItem) => {
+    setDeletingId(item.id);
+    try {
+      await api.deleteMediaGalleryItem(item.id);
+      setGallery((prev) => prev.filter((g) => g.id !== item.id));
+      if (fullscreenItem?.id === item.id) {
+        setFullscreenItem(null);
+      }
+      if (auth.currentUser?.uid && auth.currentUser.emailVerified) {
+        void deleteFirestoreImageRecord(auth.currentUser.uid, item.id).catch(() => {});
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete image.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const renderStage = getImageRenderStage(elapsedSeconds, Boolean(referenceImage));
+
   return (
-    <div className="h-full overflow-y-auto px-6 py-8 bg-white dark:bg-[#212121]">
-      <div className="max-w-4xl mx-auto">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-[#EBEBEB] dark:border-[#2E2E2E]">
+    <div
+      ref={scrollContainerRef}
+      className="h-full min-h-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] px-4 sm:px-6 pt-5 pb-[max(2rem,env(safe-area-inset-bottom))] sm:py-8 bg-white dark:bg-[#212121]"
+    >
+      <div className="max-w-4xl mx-auto min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 sm:pb-6 border-b border-[#EBEBEB] dark:border-[#2E2E2E]">
           <div>
-            <h1 className="font-display text-2xl font-bold tracking-tight text-[#0D0D0D] dark:text-white">
+            <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-[#0D0D0D] dark:text-white">
               Image Generation Studio
             </h1>
             <p className="mt-1 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
               Generate and edit studio visuals across Google Gemini and OpenRouter image models—from fast drafts to 4K resolution.
             </p>
           </div>
-          <div className="text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#A1A1AA]">
+          <div className="text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#A1A1AA] whitespace-nowrap shrink-0">
             {user ? `Balance: ${user.creditsBalance.toLocaleString()} credits` : 'Sign in to generate'}
           </div>
         </div>
 
         <form
           onSubmit={handleGenerate}
-          className="mt-6 rounded-3xl border border-[#E5E5E5] dark:border-[#343434] bg-[#FAFAFA] dark:bg-[#1B1B1B] p-6 space-y-5"
+          className="mt-5 sm:mt-6 rounded-3xl border border-[#E5E5E5] dark:border-[#343434] bg-[#FAFAFA] dark:bg-[#1B1B1B] p-4 sm:p-6 space-y-5"
         >
           {/* Model & Resolution Row */}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
             <div className={capabilities.supportsImageSize ? 'md:col-span-8' : 'md:col-span-12'}>
-              <label
-                htmlFor="img-model"
-                className="block text-xs font-medium text-[#3D3D3D] dark:text-[#D4D4D8] mb-1.5"
-              >
+              <span className="block text-xs font-medium text-[#3D3D3D] dark:text-[#D4D4D8] mb-1.5">
                 Image Model ({imageModels.length} available)
-              </label>
-              <select
-                id="img-model"
-                value={activeModel?.id || ''}
-                onChange={(e) => setSelectedModelId(e.target.value)}
-                className="w-full rounded-xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-3 py-2.5 text-sm text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D] dark:focus:ring-white"
-              >
-                {imageModels.length === 0 ? (
-                  <option value="">No image models active</option>
-                ) : (
-                  imageModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.displayName} ({m.modelKey}) — {m.creditCostBase} cr
-                      {user && m.accessibleOnCurrentPlan === false ? ' [Upgrade Required]' : ''}
-                    </option>
-                  ))
-                )}
-              </select>
+              </span>
+              <ModelSelectorDropdown
+                models={imageModels}
+                selectedModelId={activeModel?.id || ''}
+                onSelectModel={setSelectedModelId}
+                isGuest={!user}
+                variant="field"
+                label="Select Image Model"
+                emptyText="No image models active"
+              />
               {activeModel && (
                 <p className="mt-1.5 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
                   {activeModel.description}
@@ -361,9 +528,65 @@ export function ImageStudio({
                   ? 'Describe what to add, change, restyle, or remove in the uploaded image...'
                   : 'Describe subject, material textures, camera angle, lighting, and mood...'
               }
-              className="w-full rounded-2xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-4 py-3 text-sm text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D] dark:focus:ring-white"
+              className="w-full rounded-2xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-4 py-3 text-[16px] sm:text-sm text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D] dark:focus:ring-white"
             />
           </div>
+
+          {/* Live Image Generation Progress & Cancel */}
+          <AnimatePresence>
+            {loading && (
+              <motion.div
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                className="rounded-2xl border border-[#DCDCDC] dark:border-[#383838] bg-white dark:bg-[#242424] p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#4F6BFF] shrink-0" />
+                    <span className="text-xs font-medium text-[#0D0D0D] dark:text-white truncate">
+                      {renderStage.label}
+                    </span>
+                  </div>
+                  <span className="text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA] shrink-0">
+                    {formatElapsedTimer(elapsedSeconds)} · {renderStage.progressPct}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#ECECEC] dark:bg-[#333333] overflow-hidden">
+                  <motion.div
+                    className="h-full rounded-full bg-[#4F6BFF]"
+                    initial={{ width: '15%' }}
+                    animate={{ width: `${renderStage.progressPct}%` }}
+                    transition={{ duration: 0.45, ease: 'easeOut' }}
+                  />
+                </div>
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={handleCancelGeneration}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DCDCDC] dark:border-[#3E3E3E] text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F3F3F3] dark:hover:bg-[#303030] transition-colors"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>Cancel</span>
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {statusNotice && !error && (
+            <div className="rounded-2xl border border-[#D4DCFF] dark:border-[#2E3861] bg-[#F5F7FF] dark:bg-[#1A2038] px-4 py-2.5 text-xs text-[#2B46C8] dark:text-[#A5B8FF] flex items-center justify-between gap-3">
+              <span>{statusNotice}</span>
+              <button
+                type="button"
+                onClick={() => setStatusNotice(null)}
+                aria-label="Dismiss notice"
+                className="p-0.5 opacity-70 hover:opacity-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {error && (
             <div
@@ -395,7 +618,7 @@ export function ImageStudio({
             <button
               type="submit"
               disabled={loading || !prompt.trim() || (!activeModel && Boolean(user))}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold text-white bg-[#0D0D0D] hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold text-white bg-[#0D0D0D] hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImageIcon className="w-4 h-4" />}
               <span>
@@ -409,20 +632,28 @@ export function ImageStudio({
           </div>
         </form>
 
-        {/* Gallery */}
+        {/* Persistent Image Gallery */}
         <div className="mt-8">
-          <h2 className="font-display text-base font-semibold text-[#0D0D0D] dark:text-white mb-4">
-            Session Output Gallery
-          </h2>
+          <div className="flex items-center justify-between gap-2 mb-4">
+            <h2 className="font-display text-base font-semibold text-[#0D0D0D] dark:text-white">
+              Your Image Library {gallery.length > 0 ? `(${gallery.length})` : ''}
+            </h2>
+            {loadingGallery && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Syncing saved images...</span>
+              </span>
+            )}
+          </div>
 
           {gallery.length === 0 ? (
-            <div className="rounded-3xl border border-[#EBEBEB] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] p-12 text-center">
+            <div className="rounded-3xl border border-[#EBEBEB] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] p-10 sm:p-12 text-center">
               <ImageIcon className="w-8 h-8 mx-auto text-[#8E8E93]" />
               <p className="mt-3 text-sm font-medium text-[#262626] dark:text-[#E5E5E5]">
-                No images generated in this session yet
+                No saved images yet
               </p>
               <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
-                Choose any of the 3 Gemini image models above to generate or edit visuals here.
+                Generate or edit visuals above. Every creation is saved here automatically across sessions.
               </p>
             </div>
           ) : (
@@ -430,30 +661,94 @@ export function ImageStudio({
               {gallery.map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-2xl overflow-hidden border border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#1B1B1B]"
+                  className="rounded-2xl overflow-hidden border border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#1B1B1B] flex flex-col"
                 >
-                  <img
-                    src={item.imageDataUrl}
-                    alt={item.prompt}
-                    className="w-full aspect-video object-cover bg-[#171717]"
-                  />
-                  <div className="p-4">
-                    <p className="text-sm text-[#0D0D0D] dark:text-[#ECECEC] line-clamp-2">
-                      {item.prompt}
-                    </p>
-                    <div className="mt-3 flex items-center justify-between text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
-                      <span className="font-mono tabular-nums">
+                  <div className="relative bg-[#171717] group">
+                    <img
+                      src={item.imageDataUrl}
+                      alt={item.prompt}
+                      onClick={() => setFullscreenItem(item)}
+                      className="w-full aspect-video object-cover bg-[#171717] cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setFullscreenItem(item)}
+                      aria-label="Open fullscreen image preview"
+                      title="Fullscreen preview"
+                      className="absolute top-2.5 right-2.5 w-9 h-9 rounded-xl bg-black/65 hover:bg-black/85 text-white inline-flex items-center justify-center backdrop-blur-sm transition-colors"
+                    >
+                      <Maximize2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                    <div>
+                      <p className="text-sm text-[#0D0D0D] dark:text-[#ECECEC] line-clamp-2">
+                        {item.prompt}
+                      </p>
+                      <p className="mt-1.5 text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA]">
                         {item.modelName} · {item.aspectRatio}
                         {item.imageSize ? ` · ${item.imageSize}` : ''} · {item.creditsUsed} cr
-                      </span>
-                      <a
-                        href={item.imageDataUrl}
-                        download={`zelora-${item.id.slice(0, 8)}.png`}
-                        className="inline-flex items-center gap-1 text-[#0D0D0D] dark:text-white hover:underline font-medium"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Download</span>
-                      </a>
+                      </p>
+                    </div>
+
+                    <div className="pt-2.5 border-t border-[#EFEFEF] dark:border-[#2C2C2C] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyPrompt(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] transition-colors"
+                        >
+                          {copiedId === item.id ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedId === item.id ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemix(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] transition-colors"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Remix</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleShare(item)}
+                          aria-label="Share image prompt"
+                          title="Share"
+                          className="p-2 rounded-lg text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] transition-colors"
+                        >
+                          {sharedId === item.id ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <Share2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <a
+                          href={item.imageDataUrl}
+                          download={`zelora-${item.id.slice(0, 8)}.png`}
+                          aria-label="Download image"
+                          title="Download"
+                          className="p-2 rounded-lg text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(item)}
+                          disabled={deletingId === item.id}
+                          aria-label="Delete saved image"
+                          title="Delete"
+                          className="p-2 rounded-lg text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-45 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -462,6 +757,67 @@ export function ImageStudio({
           )}
         </div>
       </div>
+
+      {/* Fullscreen Image Lightbox Modal */}
+      <AnimatePresence>
+        {fullscreenItem && (
+          <motion.div
+            key="image-fullscreen-backdrop"
+            variants={modalBackdropVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            onClick={() => setFullscreenItem(null)}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm p-4 sm:p-6 flex items-center justify-center"
+          >
+            <motion.div
+              key="image-fullscreen-dialog"
+              variants={modalDialogVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Fullscreen image preview"
+              className="w-full max-w-4xl rounded-2xl overflow-hidden bg-[#141416] border border-white/10 shadow-2xl"
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-white/10">
+                <p className="text-xs font-mono text-white/75 truncate">
+                  {fullscreenItem.modelName} · {fullscreenItem.aspectRatio}
+                  {fullscreenItem.imageSize ? ` · ${fullscreenItem.imageSize}` : ''}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setFullscreenItem(null)}
+                  aria-label="Close fullscreen preview"
+                  className="p-1.5 rounded-lg text-white/70 hover:text-white hover:bg-white/10 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <img
+                src={fullscreenItem.imageDataUrl}
+                alt={fullscreenItem.prompt}
+                className="w-full max-h-[72vh] bg-black object-contain"
+              />
+              <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-white/85 leading-relaxed line-clamp-3">
+                  {fullscreenItem.prompt}
+                </p>
+                <a
+                  href={fullscreenItem.imageDataUrl}
+                  download={`zelora-${fullscreenItem.id.slice(0, 8)}.png`}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full bg-white text-[#0D0D0D] text-xs font-semibold hover:bg-white/90 shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download PNG</span>
+                </a>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

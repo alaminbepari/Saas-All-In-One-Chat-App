@@ -4,6 +4,7 @@ import {
   Check,
   CreditCard,
   Download,
+  ExternalLink,
   Loader2,
   Moon,
   Sun,
@@ -18,7 +19,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { isChatCapableModel } from '../../shared/billingLogic';
+import { isChatCapableModel, isSafeExternalCheckoutUrl } from '../../shared/billingLogic';
 import type {
   AIModelRecord,
   BillingCycle,
@@ -32,6 +33,8 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import type { LegalDocType } from './LegalPageView';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
+import { PWAInstallButton } from './PWAInstallButton';
 
 /* ===================== USAGE & CREDITS VIEW ===================== */
 export function UsageCreditsView({ user }: { user: UserProfile }) {
@@ -82,7 +85,7 @@ export function UsageCreditsView({ user }: { user: UserProfile }) {
   );
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-8">
+    <div className="h-full overflow-y-auto px-4 sm:px-6 py-5 sm:py-8">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="pb-5 border-b border-slate-200 dark:border-[#1B2030]">
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
@@ -330,7 +333,12 @@ export function SubscriptionBillingView({
   const [selectedGateway, setSelectedGateway] = useState<'stripe' | 'sslcommerz' | 'bkash'>('stripe');
   const [loading, setLoading] = useState(true);
   const [checkoutBusyId, setCheckoutBusyId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{
+    type: 'info' | 'error';
+    text: string;
+    checkoutUrl?: string;
+    gatewayLabel?: string;
+  } | null>(null);
 
   const loadBilling = () => {
     setLoading(true);
@@ -368,10 +376,12 @@ export function SubscriptionBillingView({
       if (res.user) {
         onUserUpdated(res.user);
       }
-      if (res.checkoutUrl) {
+      if (res.checkoutUrl && isSafeExternalCheckoutUrl(res.checkoutUrl)) {
         setNotice({
           type: 'info',
-          text: `Checkout session created via ${selectedGateway.toUpperCase()}. Open this verified URL to complete payment: ${res.checkoutUrl}`,
+          text: `Checkout session created via ${selectedGateway.toUpperCase()}. Click below to complete payment securely.`,
+          checkoutUrl: res.checkoutUrl,
+          gatewayLabel: selectedGateway.toUpperCase(),
         });
       } else {
         setNotice({ type: 'info', text: res.message });
@@ -408,7 +418,7 @@ export function SubscriptionBillingView({
   }
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-8">
+    <div className="h-full overflow-y-auto px-4 sm:px-6 py-5 sm:py-8">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="pb-5 border-b border-slate-200 dark:border-[#1B2030] flex flex-wrap items-end justify-between gap-4">
           <div>
@@ -452,14 +462,27 @@ export function SubscriptionBillingView({
         {notice && (
           <div
             role="status"
-            className={`rounded-xl border px-4 py-3 text-xs flex items-start gap-2.5 ${
+            className={`rounded-xl border px-4 py-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
               notice.type === 'error'
                 ? 'border-amber-300 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-amber-900 dark:text-amber-200'
                 : 'border-indigo-300 dark:border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-900 dark:text-indigo-200'
             }`}
           >
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span className="break-all">{notice.text}</span>
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span className="break-words">{notice.text}</span>
+            </div>
+            {notice.checkoutUrl && isSafeExternalCheckoutUrl(notice.checkoutUrl) && (
+              <a
+                href={notice.checkoutUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#4F6BFF] hover:bg-[#3E58E8] text-white font-semibold whitespace-nowrap shrink-0 transition-colors"
+              >
+                <span>Continue to {notice.gatewayLabel || 'Payment'}</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
           </div>
         )}
 
@@ -684,6 +707,11 @@ export function SettingsProfileView({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setName(user.name);
+    setDefaultModelId(user.defaultModelId);
+  }, [user.name, user.defaultModelId]);
+
   const initials = user.name
     .trim()
     .split(/\s+/)
@@ -768,7 +796,7 @@ export function SettingsProfileView({
   };
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-8">
+    <div className="h-full overflow-y-auto px-4 sm:px-6 py-5 sm:py-8">
       <div className="max-w-3xl mx-auto space-y-6">
         <div className="pb-5 border-b border-slate-200 dark:border-[#1B2030]">
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
@@ -818,26 +846,17 @@ export function SettingsProfileView({
               className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-4"
             >
               <div>
-                <label
-                  htmlFor="default-model"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                >
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   Default Model for New Chats
-                </label>
-                <select
-                  id="default-model"
-                  value={defaultModelId}
-                  onChange={(e) => setDefaultModelId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
-                >
-                  {models
-                    .filter((m) => isChatCapableModel(m))
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName}
-                      </option>
-                    ))}
-                </select>
+                </span>
+                <ModelSelectorDropdown
+                  models={models.filter((m) => isChatCapableModel(m))}
+                  selectedModelId={defaultModelId}
+                  onSelectModel={setDefaultModelId}
+                  variant="field"
+                  label="Default Model for New Chats"
+                  emptyText="No active chat models"
+                />
               </div>
 
               <button
@@ -848,6 +867,20 @@ export function SettingsProfileView({
                 Save Preferences
               </button>
             </form>
+
+            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                  Mobile &amp; Desktop App (PWA)
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Install directly to your phone home screen or desktop for full-screen standalone launch and quick shortcuts.
+                </p>
+              </div>
+              <div className="sm:w-44 shrink-0">
+                <PWAInstallButton />
+              </div>
+            </div>
 
             <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6">
               <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white mb-3">

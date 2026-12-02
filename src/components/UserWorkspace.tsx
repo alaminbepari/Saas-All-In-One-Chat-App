@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BarChart3,
@@ -16,6 +16,7 @@ import {
   Lock,
   LogOut,
   Megaphone,
+  MessageCircle,
   Moon,
   PanelLeft,
   PenTool,
@@ -47,8 +48,6 @@ import type {
 import { GUEST_FREE_CHAT_LIMIT, isPremiumSubscription } from '../../shared/billingLogic';
 import { api } from '../lib/api';
 import {
-  drawerSlideVariants,
-  modalBackdropVariants,
   pageRouteVariants,
   popoverVariants,
 } from '../lib/motionConfig';
@@ -72,6 +71,8 @@ import {
   UsageCreditsView,
 } from './AccountViews';
 import type { LegalDocType } from './LegalPageView';
+import { MobileSwipeDrawer } from './MobileSwipeDrawer';
+import { PWAInstallButton } from './PWAInstallButton';
 
 type WorkspaceSection =
   | 'chat'
@@ -132,7 +133,20 @@ export function UserWorkspace({
   const canUseGuestChat = runtimeConfig?.guestChatEnabled ?? true;
   const [dismissedAnnouncement, setDismissedAnnouncement] = useState<string | null>(null);
 
-  const [section, setSection] = useState<WorkspaceSection>('chat');
+  const [section, setSection] = useState<WorkspaceSection>(() => {
+    if (typeof window === 'undefined') return 'chat';
+    const viewParam = new URLSearchParams(window.location.search).get('view');
+    if (
+      viewParam === 'images' ||
+      viewParam === 'videos' ||
+      viewParam === 'writing' ||
+      viewParam === 'coding' ||
+      viewParam === 'settings'
+    ) {
+      return viewParam;
+    }
+    return 'chat';
+  });
   const [models, setModels] = useState<AIModelRecord[]>([]);
   const [publicPlans, setPublicPlans] = useState<SubscriptionPlanRecord[]>([]);
   const [selectedModelId, setSelectedModelId] = useState(
@@ -154,6 +168,7 @@ export function UserWorkspace({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'saved'>('all');
+  const workspaceRootRef = useRef<HTMLDivElement | null>(null);
 
   const [guestQuota, setGuestQuota] = useState<GuestQuotaState>({
     used: 0,
@@ -222,6 +237,15 @@ export function UserWorkspace({
     void loadProjects();
   }, [loadModelsAndCatalog, loadConversations, loadProjects]);
 
+  const searchQueryRef = useRef(searchQuery);
+  const activeProjectIdRef = useRef(activeProjectId);
+  useEffect(() => {
+    searchQueryRef.current = searchQuery;
+  }, [searchQuery]);
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+
   // Real-time Firebase Firestore cloud sync for verified Google-authenticated users
   useEffect(() => {
     if (!firebaseUid || !userId) return;
@@ -239,10 +263,19 @@ export function UserWorkspace({
 
     const unsubConversations = subscribeFirestoreConversations(firebaseUid, (cloudConvs) => {
       if (cloudConvs.length === 0) return;
+      const activeQ = searchQueryRef.current.trim().toLowerCase();
+      const activeProj = activeProjectIdRef.current;
+      const filteredCloud = cloudConvs.filter((cc) => {
+        if (activeProj && cc.projectId !== activeProj) return false;
+        if (activeQ && !cc.title.toLowerCase().includes(activeQ)) return false;
+        return true;
+      });
+      if (filteredCloud.length === 0) return;
+
       setConversations((prev) => {
         const merged = new Map<string, Conversation>();
         for (const c of prev) merged.set(c.id, c);
-        for (const cc of cloudConvs) {
+        for (const cc of filteredCloud) {
           const existing = merged.get(cc.id);
           if (!existing || cc.updatedAt > existing.updatedAt) {
             merged.set(cc.id, existing ? { ...existing, ...cc } : cc);
@@ -263,7 +296,16 @@ export function UserWorkspace({
 
   useEffect(() => {
     if (!userId) {
-      setSection('chat');
+      setSection((prev) =>
+        prev === 'usage' ||
+        prev === 'subscription' ||
+        prev === 'billing' ||
+        prev === 'settings' ||
+        prev === 'profile' ||
+        prev === 'library'
+          ? 'chat'
+          : prev
+      );
       setActiveConversation(null);
       setActiveProjectId(null);
       setMessages([]);
@@ -311,6 +353,21 @@ export function UserWorkspace({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isGuest]);
+
+  // Reset transient sidebar popovers/inputs whenever the mobile drawer closes
+  useEffect(() => {
+    if (!mobileMenuOpen) {
+      setAccountMenuOpen(false);
+    }
+  }, [mobileMenuOpen]);
+
+  // Synchronously dismiss soft keyboard inside user gesture before opening mobile sidebar
+  const openMobileMenu = useCallback(() => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setMobileMenuOpen(true);
+  }, []);
 
   const openConversation = async (convId: string) => {
     if (!user) return;
@@ -532,15 +589,15 @@ export function UserWorkspace({
   const savedConversations = conversations.filter((c) => c.isSaved);
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
 
-  const renderConversationRow = (conv: Conversation) => {
+  const renderConversationRow = (conv: Conversation, showBubbleIcon = false) => {
     const isSelected = activeConversation?.id === conv.id && isChatMode;
     return (
       <div
         key={conv.id}
-        className={`group flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[14px] transition-colors ${
+        className={`group flex items-center gap-1 rounded-xl px-3.5 min-h-[46px] py-2 text-[15.5px] transition-colors ${
           isSelected
             ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
-            : 'text-[#262626] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+            : 'text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
         }`}
       >
         {renamingId === conv.id ? (
@@ -555,44 +612,55 @@ export function UserWorkspace({
               if (e.key === 'Escape') setRenamingId(null);
             }}
             aria-label="Rename conversation title"
-            className="flex-1 min-w-0 bg-white dark:bg-[#171717] border border-[#0D0D0D] dark:border-white rounded px-1.5 py-0.5 text-xs"
+            className="flex-1 min-w-0 bg-white dark:bg-[#171717] border border-[#0D0D0D] dark:border-white rounded-lg px-2 py-1 text-[16px] sm:text-xs"
           />
         ) : (
           <>
             <button
               type="button"
               onClick={() => void openConversation(conv.id)}
-              className="flex-1 min-w-0 text-left truncate"
+              className="flex-1 min-w-0 flex items-center gap-3.5 text-left py-0.5"
             >
-              {conv.title}
+              {showBubbleIcon && (
+                <MessageCircle className="w-[19px] h-[19px] shrink-0 text-[#0D0D0D] dark:text-[#ECECEC] stroke-[1.85]" />
+              )}
+              <span className="truncate">{conv.title}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => void handleTogglePin(conv)}
-              aria-label={conv.isPinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white shrink-0"
+            <div
+              className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
+                isSelected
+                  ? 'opacity-100'
+                  : 'opacity-40 active:opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100'
+              }`}
             >
-              {conv.isPinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRenamingId(conv.id);
-                setRenameDraft(conv.title);
-              }}
-              aria-label={`Rename ${conv.title}`}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white shrink-0"
-            >
-              <Pencil className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDeleteConversation(conv.id)}
-              aria-label={`Delete ${conv.title}`}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-[#737373] hover:text-red-500 shrink-0"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleTogglePin(conv)}
+                aria-label={conv.isPinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
+                className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white"
+              >
+                {conv.isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingId(conv.id);
+                  setRenameDraft(conv.title);
+                }}
+                aria-label={`Rename ${conv.title}`}
+                className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteConversation(conv.id)}
+                aria-label={`Delete ${conv.title}`}
+                className="p-1.5 rounded-lg text-[#737373] hover:text-red-500"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </>
         )}
       </div>
@@ -611,20 +679,20 @@ export function UserWorkspace({
       key={id}
       type="button"
       onClick={onClick}
-      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[14px] transition-all duration-150 active:scale-[0.985] whitespace-nowrap ${
+      className={`w-full min-h-[48px] flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-[16px] transition-all duration-150 active:scale-[0.985] whitespace-nowrap ${
         active
-          ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium shadow-[0_1px_2px_rgba(0,0,0,0.03)]'
+          ? 'bg-[#F2F2F2] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
           : locked
-          ? 'text-[#6B6B6B] dark:text-[#8E8E93] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
-          : 'text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+          ? 'text-[#6B6B6B] dark:text-[#8E8E93] hover:bg-[#F2F2F2] dark:hover:bg-[#262626]'
+          : 'text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#262626]'
       }`}
     >
-      <span className="flex items-center gap-3 min-w-0">
+      <span className="flex items-center gap-4 min-w-0">
         <Icon
-          className={`w-[18px] h-[18px] shrink-0 stroke-[1.75] ${
+          className={`w-[21px] h-[21px] shrink-0 stroke-[1.85] ${
             locked
               ? 'text-[#8E8E93] dark:text-[#71717A]'
-              : 'text-[#262626] dark:text-[#D4D4D8]'
+              : 'text-[#0D0D0D] dark:text-[#ECECEC]'
           }`}
         />
         <span className="truncate">{label}</span>
@@ -635,61 +703,143 @@ export function UserWorkspace({
 
   const isFreshNewChatActive = section === 'chat' && !activeConversation && !activeProjectId;
 
-  const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#F9F9F9] dark:bg-[#171717] border-r border-[#EBEBEB] dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
-      {/* Top Sidebar Bar: Brand + Search Icon + Collapse Icon */}
-      <div className="h-14 px-3.5 flex items-center justify-between gap-2 shrink-0">
+  const sidebarContent = isGuest ? (
+    /* Pre-Login Clean Minimal Drawer / Sidebar matching Screenshot 5 */
+    <div className="flex flex-col h-full bg-white lg:bg-[#F9F9F9] dark:bg-[#171717] lg:border-r lg:border-[#EBEBEB] lg:dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
+      <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] lg:pt-3 pb-2.5 flex items-center justify-between gap-2 border-b border-[#EFEFEF] dark:border-[#262626] shrink-0">
         <button
           type="button"
           onClick={() => handleNewChat('chat')}
-          className="font-display text-[18px] font-bold tracking-tight text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
+          className="flex-1 min-h-[44px] flex items-center gap-3.5 text-[16px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
         >
-          {siteName}
+          <SquarePen className="w-[19px] h-[19px] stroke-[1.85] shrink-0" />
+          <span>New chat</span>
         </button>
 
-        <div className="flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(false)}
+          aria-label="Collapse sidebar"
+          className="hidden lg:inline-flex w-9 h-9 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors shrink-0"
+        >
+          <PanelLeft className="w-[18px] h-[18px]" />
+        </button>
+      </div>
+
+      <nav
+        aria-label="Guest navigation"
+        data-testid="sidebar-scroll-container"
+        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-3 py-3 space-y-0.5"
+      >
+        {onOpenLegal && (
           <button
             type="button"
             onClick={() => {
-              if (isGuest) {
-                onOpenAuth('login', 'Log in to search your saved conversations.');
-                return;
-              }
-              setSearchOpen((prev) => !prev);
+              setMobileMenuOpen(false);
+              onOpenLegal('terms');
             }}
-            aria-label="Search chats"
-            className={`p-2 rounded-lg transition-colors ${
-              searchOpen
-                ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white'
-                : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white'
-            }`}
+            className="w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
           >
-            <Search className="w-[18px] h-[18px]" />
+            Terms
           </button>
-
+        )}
+        {onOpenLegal && (
           <button
             type="button"
-            onClick={() => setSidebarOpen(false)}
-            aria-label="Collapse sidebar"
-            className="hidden lg:inline-flex p-2 rounded-lg text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onOpenLegal('privacy');
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
           >
-            <PanelLeft className="w-[18px] h-[18px]" />
+            Privacy
           </button>
+        )}
+        <button
+          type="button"
+          onClick={() => handleSelectNav('settings')}
+          className={`w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] transition-colors ${
+            section === 'settings'
+              ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+              : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626]'
+          }`}
+        >
+          Settings
+        </button>
+        <button
+          type="button"
+          onClick={() => handleSelectNav('subscription')}
+          className={`w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] transition-colors ${
+            section === 'subscription'
+              ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+              : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626]'
+          }`}
+        >
+          Plans &amp; pricing
+        </button>
+      </nav>
 
+      {/* Bottom Sticky Pre-Login CTA Block */}
+      <div className="px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 shrink-0">
+        <p className="text-[14.5px] leading-[1.45] text-[#5C5C5C] dark:text-[#A1A1AA]">
+          Save your chat history, share chats, and personalize your experience.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setMobileMenuOpen(false);
+            onOpenAuth('login');
+          }}
+          className="w-full h-12 px-5 rounded-full bg-[#0D0D0D] hover:bg-[#242424] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] text-[15px] font-semibold text-white active:scale-[0.985] transition-all"
+        >
+          Log in or sign up
+        </button>
+        <PWAInstallButton siteName={siteName} />
+      </div>
+    </div>
+  ) : (
+    /* Post-Login Clean Drawer / Sidebar matching Screenshot 4 */
+    <div className="relative flex flex-col h-full bg-white lg:bg-[#F9F9F9] dark:bg-[#171717] lg:border-r lg:border-[#EBEBEB] lg:dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
+      {/* Top Sidebar Bar: Brand + Floating Circular Search + Desktop Collapse */}
+      <div className="pt-[env(safe-area-inset-top)] lg:pt-0 shrink-0">
+        <div className="h-[68px] px-5 flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setMobileMenuOpen(false)}
-            aria-label="Close navigation menu"
-            className="lg:hidden p-2 rounded-lg text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]"
+            onClick={() => handleNewChat('chat')}
+            className="font-display text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
           >
-            <X className="w-[18px] h-[18px]" />
+            {siteName}
           </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSearchOpen((prev) => !prev)}
+              aria-label="Search chats"
+              className={`w-11 h-11 rounded-full inline-flex items-center justify-center transition-all active:scale-95 ${
+                searchOpen
+                  ? 'bg-[#EFEFEF] dark:bg-[#2E2E2E] text-[#0D0D0D] dark:text-white'
+                  : 'bg-white dark:bg-[#252525] border border-black/[0.04] dark:border-white/[0.08] shadow-[0_2px_10px_rgba(0,0,0,0.07)] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#303030]'
+              }`}
+            >
+              <Search className="w-[20px] h-[20px] stroke-[2]" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Collapse sidebar"
+              className="hidden lg:inline-flex w-9 h-9 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+            >
+              <PanelLeft className="w-[18px] h-[18px]" />
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Expandable Search Input */}
-      {searchOpen && !isGuest && (
-        <div className="px-3 pb-2 shrink-0">
+      {searchOpen && (
+        <div className="px-3.5 pb-2.5 shrink-0">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <label htmlFor="search-conversations" className="sr-only">
@@ -702,23 +852,18 @@ export function UserWorkspace({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search chats..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-white dark:bg-[#212121] border border-[#E0E0E0] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
+              className="w-full pl-9 pr-3 py-2 rounded-full text-[16px] sm:text-xs bg-[#F5F5F5] dark:bg-[#242424] border border-[#E5E5E5] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
             />
           </div>
         </div>
       )}
 
-      {/* Scrollable Navigation + Pinned + Projects + Recents */}
-      <div className="flex-1 overflow-y-auto px-2.5 pb-4">
-        <nav aria-label="Workspace navigation" className="space-y-0.5 pt-1">
-          {sidebarNavButton(
-            'new-chat',
-            'New chat',
-            SquarePen,
-            () => handleNewChat('chat'),
-            isFreshNewChatActive,
-            false
-          )}
+      {/* Scrollable Navigation + Projects + Pinned + Chats */}
+      <div
+        data-testid="sidebar-scroll-container"
+        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-28"
+      >
+        <nav aria-label="Workspace navigation" className="space-y-0.5 pt-0.5">
           {canUseImages &&
             sidebarNavButton(
               'images',
@@ -726,7 +871,7 @@ export function UserWorkspace({
               ImageIcon,
               () => handleSelectNav('images'),
               section === 'images',
-              isGuest
+              false
             )}
           {canUseVideos &&
             sidebarNavButton(
@@ -735,7 +880,7 @@ export function UserWorkspace({
               Clapperboard,
               () => handleSelectNav('videos'),
               section === 'videos',
-              isGuest
+              false
             )}
           {sidebarNavButton(
             'library',
@@ -743,7 +888,7 @@ export function UserWorkspace({
             Library,
             () => handleSelectNav('library'),
             section === 'library',
-            isGuest
+            false
           )}
           {sidebarNavButton(
             'writing',
@@ -751,7 +896,7 @@ export function UserWorkspace({
             PenTool,
             () => handleSelectNav('writing'),
             section === 'writing',
-            isGuest
+            false
           )}
           {sidebarNavButton(
             'coding',
@@ -759,7 +904,7 @@ export function UserWorkspace({
             Code2,
             () => handleSelectNav('coding'),
             section === 'coding',
-            isGuest
+            false
           )}
           {canUseFiles &&
             sidebarNavButton(
@@ -768,7 +913,7 @@ export function UserWorkspace({
               FileText,
               () => handleSelectNav('file'),
               section === 'file',
-              isGuest
+              false
             )}
           {sidebarNavButton(
             'explore',
@@ -776,40 +921,28 @@ export function UserWorkspace({
             LayoutGrid,
             () => handleSelectNav('explore'),
             section === 'explore',
-            isGuest
+            false
           )}
         </nav>
 
-        {/* Pinned Section */}
-        {!isGuest && pinnedConversations.length > 0 && (
-          <div className="mt-5">
-            <p className="px-2.5 pb-1.5 text-xs font-medium text-[#8E8E93]">Pinned</p>
-            <div className="space-y-0.5">{pinnedConversations.map(renderConversationRow)}</div>
-          </div>
-        )}
-
         {/* Projects Section */}
         <div className="mt-5">
-          <div className="px-2.5 pb-1.5 flex items-center justify-between">
-            <span className="text-xs font-medium text-[#8E8E93]">Projects</span>
+          <div className="px-3.5 pb-1.5 flex items-center justify-between">
+            <span className="text-[14px] font-normal text-[#4A4A4A] dark:text-[#A1A1AA]">
+              Projects
+            </span>
             <button
               type="button"
-              onClick={() => {
-                if (isGuest) {
-                  onOpenAuth('login', 'Log in to create Projects and organize your conversations.');
-                  return;
-                }
-                setCreatingProject((prev) => !prev);
-              }}
+              onClick={() => setCreatingProject((prev) => !prev)}
               aria-label="New project"
-              className="p-0.5 rounded text-[#8E8E93] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+              className="p-1 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
             >
               <FolderPlus className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {creatingProject && !isGuest && (
-            <form onSubmit={handleCreateProject} className="px-1.5 pb-2">
+          {creatingProject && (
+            <form onSubmit={handleCreateProject} className="px-2 pb-2">
               <input
                 type="text"
                 autoFocus
@@ -823,22 +956,22 @@ export function UserWorkspace({
                 }}
                 placeholder="Project name..."
                 aria-label="New project name"
-                className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
+                className="w-full px-3 py-2 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
               />
             </form>
           )}
 
-          {!isGuest && projects.length > 0 ? (
+          {projects.length > 0 ? (
             <div className="space-y-0.5">
               {projects.map((proj) => {
                 const isSelected = activeProjectId === proj.id;
                 return (
                   <div
                     key={proj.id}
-                    className={`group flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[14px] transition-colors ${
+                    className={`group flex items-center gap-1 rounded-xl px-3 min-h-[42px] py-1.5 text-[14.5px] transition-colors ${
                       isSelected
                         ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
-                        : 'text-[#262626] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+                        : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
                     }`}
                   >
                     <button
@@ -853,18 +986,18 @@ export function UserWorkspace({
                         }
                         setMobileMenuOpen(false);
                       }}
-                      className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
+                      className="flex-1 min-w-0 flex items-center gap-3 text-left"
                     >
-                      <Folder className="w-4 h-4 shrink-0 text-[#5C5C5C] dark:text-[#A1A1AA] stroke-[1.75]" />
+                      <Folder className="w-[18px] h-[18px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
                       <span className="truncate">{proj.name}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleDeleteProject(proj.id)}
                       aria-label={`Delete project ${proj.name}`}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-[#737373] hover:text-red-500 shrink-0"
+                      className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#737373] hover:text-red-500 shrink-0"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 );
@@ -873,81 +1006,57 @@ export function UserWorkspace({
           ) : (
             <button
               type="button"
-              onClick={() => {
-                if (isGuest) {
-                  onOpenAuth('login', 'Log in to create Projects and organize your chats.');
-                } else {
-                  setCreatingProject(true);
-                }
-              }}
-              className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13.5px] text-[#6B6B6B] dark:text-[#9A9A9A] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
+              onClick={() => setCreatingProject(true)}
+              className="w-full min-h-[42px] flex items-center gap-3.5 px-3 py-2 rounded-xl text-[14.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
             >
-              <Folder className="w-4 h-4 shrink-0 stroke-[1.75]" />
+              <Folder className="w-[18px] h-[18px] shrink-0 stroke-[1.75]" />
               <span>New project</span>
             </button>
           )}
         </div>
 
-        {/* Recents Section */}
-        <div className="mt-5">
-          <div className="px-2.5 pb-1.5 flex items-center justify-between">
-            <span className="text-xs font-medium text-[#8E8E93]">
-              {activeProject ? `Recents in ${activeProject.name}` : 'Recents'}
+        {/* Pinned Section with chat-bubble icons matching reference */}
+        {pinnedConversations.length > 0 && (
+          <div className="mt-6">
+            <p className="px-3.5 pb-1.5 text-[14px] font-normal text-[#4A4A4A] dark:text-[#A1A1AA]">
+              Pinned
+            </p>
+            <div className="space-y-0.5">
+              {pinnedConversations.map((conv) => renderConversationRow(conv, true))}
+            </div>
+          </div>
+        )}
+
+        {/* Chats Section matching reference */}
+        <div className="mt-6">
+          <div className="px-3.5 pb-1.5 flex items-center justify-between">
+            <span className="text-[14px] font-normal text-[#4A4A4A] dark:text-[#A1A1AA]">
+              {activeProject ? `Chats in ${activeProject.name}` : 'Chats'}
             </span>
             {activeProject && (
               <button
                 type="button"
                 onClick={() => setActiveProjectId(null)}
-                className="text-[11px] text-[#6B6B6B] hover:text-[#0D0D0D] dark:hover:text-white"
+                className="text-[11px] font-medium text-[#2563EB] dark:text-[#7AB3FF] hover:underline"
               >
                 All
               </button>
             )}
           </div>
 
-          {!isGuest ? (
-            recentConversations.length > 0 ? (
-              <div className="space-y-0.5">{recentConversations.map(renderConversationRow)}</div>
-            ) : (
-              <p className="px-2.5 py-1 text-xs text-[#8E8E93]">No recent chats yet</p>
-            )
+          {recentConversations.length > 0 ? (
+            <div className="space-y-0.5">
+              {recentConversations.map((conv) => renderConversationRow(conv, false))}
+            </div>
           ) : (
-            <p className="px-2.5 py-1 text-xs text-[#8E8E93] leading-relaxed">
-              Log in to save conversations, pin threads, and manage projects.
-            </p>
+            <p className="px-3.5 py-1 text-xs text-[#8E8E93]">No recent chats yet</p>
           )}
         </div>
       </div>
 
-      {/* Bottom Sticky Sidebar Footer */}
-      {isGuest ? (
-        <div className="p-3.5 border-t border-[#EBEBEB] dark:border-[#262626] space-y-2.5 shrink-0">
-          <div>
-            <p className="text-[14px] font-semibold leading-snug text-[#0D0D0D] dark:text-white">
-              Get responses tailored to you
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-[#6B6B6B] dark:text-[#A1A1AA]">
-              Log in to save chats, organize projects, and generate images &amp; videos.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onOpenAuth('login')}
-            className="w-full py-2 px-4 rounded-full bg-[#EFEFEF] hover:bg-[#E4E4E4] dark:bg-[#2A2A2A] dark:hover:bg-[#353535] text-sm font-medium text-[#0D0D0D] dark:text-white transition-colors"
-          >
-            Log in
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSelectNav('subscription')}
-            className="w-full py-2 px-4 rounded-full border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#212121] hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] text-xs font-medium text-[#0D0D0D] dark:text-white inline-flex items-center justify-center gap-2 transition-colors"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>See plans &amp; pricing</span>
-          </button>
-        </div>
-      ) : (
-        <div className="p-3 border-t border-[#EBEBEB] dark:border-[#262626] space-y-2.5 shrink-0 relative">
+      {/* Bottom Floating Bar matching reference: soft bottom fade + Royal-Blue Chat Pill + Circular Teal Avatar */}
+      <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-5 pt-14 pb-[max(1rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-white via-white/95 via-60% to-transparent lg:from-[#F9F9F9] lg:via-[#F9F9F9]/95 dark:from-[#171717] dark:via-[#171717]/95">
+        <div className="pointer-events-auto relative flex items-center justify-between gap-3">
           {/* Upward Account Popover Menu */}
           <AnimatePresence>
             {accountMenuOpen && (
@@ -957,20 +1066,38 @@ export function UserWorkspace({
                 initial="initial"
                 animate="animate"
                 exit="exit"
-                className="absolute bottom-full left-2.5 right-2.5 mb-2 rounded-2xl border border-[#E5E5E5] dark:border-[#343434] bg-white dark:bg-[#262626] shadow-xl p-1.5 z-30 space-y-0.5 origin-bottom"
+                className="absolute bottom-full left-0 right-0 mb-3 max-h-[min(70vh,calc(var(--app-height,100dvh)-6.5rem))] overflow-y-auto zelora-no-scrollbar scroll-smooth rounded-2xl border border-[#E5E5E5] dark:border-[#343434] bg-white dark:bg-[#262626] shadow-2xl p-1.5 z-30 space-y-0.5 origin-bottom"
               >
+                <div className="px-3 py-2 border-b border-[#EFEFEF] dark:border-[#343434] mb-1">
+                  <p className="text-[13px] font-semibold text-[#0D0D0D] dark:text-white truncate">
+                    {user.name}
+                  </p>
+                  <p className="text-[11.5px] text-[#6B6B6B] dark:text-[#A1A1AA] truncate">
+                    {user.planName} · {user.creditsBalance.toLocaleString()} credits
+                  </p>
+                </div>
+                {!isPremiumUser && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectNav('subscription')}
+                    className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-[#2563EB] dark:text-[#7AB3FF] hover:bg-[#EBF3FF]/70 dark:hover:bg-[#1E314F]/50 transition-colors"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>Upgrade to Plus</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleSelectNav('usage')}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <BarChart3 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
-                  <span>Usage &amp; Credits ({user.creditsBalance.toLocaleString()} cr)</span>
+                  <span>Usage &amp; Credits</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSelectNav('subscription')}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <CreditCard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
                   <span>My Subscription</span>
@@ -978,7 +1105,7 @@ export function UserWorkspace({
                 <button
                   type="button"
                   onClick={() => handleSelectNav('billing')}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <Receipt className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
                   <span>Billing History</span>
@@ -986,7 +1113,7 @@ export function UserWorkspace({
                 <button
                   type="button"
                   onClick={() => handleSelectNav('settings')}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <Settings className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
                   <span>Settings</span>
@@ -994,7 +1121,7 @@ export function UserWorkspace({
                 <button
                   type="button"
                   onClick={() => handleSelectNav('profile')}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <UserIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
                   <span>Profile</span>
@@ -1005,7 +1132,7 @@ export function UserWorkspace({
                     onToggleTheme();
                     setAccountMenuOpen(false);
                   }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   {theme === 'dark' ? (
                     <Sun className="w-4 h-4 text-[#A1A1AA]" />
@@ -1014,6 +1141,9 @@ export function UserWorkspace({
                   )}
                   <span>Switch to {theme === 'dark' ? 'Light' : 'Dark'} mode</span>
                 </button>
+                <div className="px-1 pt-0.5">
+                  <PWAInstallButton siteName={siteName} />
+                </div>
                 {user.role === 'admin' && onOpenAdminPortal && (
                   <>
                     <div className="my-1 border-t border-[#EBEBEB] dark:border-[#3A3A3A]" />
@@ -1024,9 +1154,9 @@ export function UserWorkspace({
                         setMobileMenuOpen(false);
                         onOpenAdminPortal();
                       }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                      className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                     >
-                      <ShieldCheck className="w-4 h-4 text-[#4F6BFF]" />
+                      <ShieldCheck className="w-4 h-4 text-[#2563EB]" />
                       <span>Admin Console</span>
                     </button>
                   </>
@@ -1038,7 +1168,7 @@ export function UserWorkspace({
                     setAccountMenuOpen(false);
                     onLogout();
                   }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
                 >
                   <LogOut className="w-4 h-4" />
                   <span>Log out</span>
@@ -1047,126 +1177,130 @@ export function UserWorkspace({
             )}
           </AnimatePresence>
 
-          {/* Profile Row with Circular Teal Initials Avatar */}
+          {/* Left: Electric Royal Blue Floating "Chat" Pill */}
           <button
             type="button"
-            onClick={() => setAccountMenuOpen((prev) => !prev)}
-            className="w-full flex items-center gap-2.5 px-1.5 py-1.5 rounded-xl hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors text-left"
+            onClick={() => handleNewChat('chat')}
+            aria-label="New chat"
+            className={`h-[50px] px-6 rounded-full inline-flex items-center gap-2.5 text-[15.5px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] shadow-[0_6px_20px_rgba(37,99,235,0.34)] active:scale-[0.97] transition-all ${
+              isFreshNewChatActive ? 'ring-2 ring-[#2563EB]/25' : ''
+            }`}
           >
-            <div className="w-8 h-8 rounded-full bg-[#16A394] text-white text-xs font-semibold flex items-center justify-center shrink-0">
-              {getInitials(user.name)}
-            </div>
-            <div className="min-w-0 flex-1">
-              <p className="text-[13.5px] font-semibold text-[#0D0D0D] dark:text-white truncate leading-tight">
-                {user.name}
-              </p>
-              <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA] truncate leading-tight mt-0.5">
-                {user.planName}
-              </p>
-            </div>
+            <SquarePen className="w-[19px] h-[19px] stroke-[2]" />
+            <span>Chat</span>
           </button>
 
-          {/* Outlined Rounded-Full Bottom Action Pill (hidden for premium package users) */}
-          {!isPremiumUser && (
-            <button
-              type="button"
-              onClick={() => handleSelectNav('subscription')}
-              className="w-full py-2 px-4 rounded-full border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#212121] hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] text-[13px] font-medium text-[#0D0D0D] dark:text-white inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>Upgrade plan</span>
-            </button>
-          )}
+          {/* Right: Floating Circular User Initials Avatar */}
+          <button
+            type="button"
+            onClick={() => {
+              if (!accountMenuOpen && document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
+              setAccountMenuOpen((prev) => !prev);
+            }}
+            aria-label={`Account menu for ${user.name}`}
+            aria-expanded={accountMenuOpen}
+            className="w-[50px] h-[50px] rounded-full bg-white dark:bg-[#262626] border border-black/[0.04] dark:border-white/[0.08] shadow-[0_3px_14px_rgba(0,0,0,0.10)] inline-flex items-center justify-center active:scale-95 transition-transform shrink-0"
+          >
+            <span className="w-[38px] h-[38px] rounded-full bg-[#10A37F] text-white text-[13px] font-semibold flex items-center justify-center">
+              {getInitials(user.name)}
+            </span>
+          </button>
         </div>
-      )}
+      </div>
     </div>
   );
 
-  // Clean header for secondary views (Images, Videos, Library, Explore, Plans, Settings)
+  // Clean unified header for secondary views (Images, Videos, Library, Explore, Plans, Settings)
   const secondaryHeader = (title: string) => (
-    <div className="shrink-0 h-14 px-4 border-b border-[#EBEBEB] dark:border-[#2E2E2E] bg-white dark:bg-[#212121] flex items-center justify-between gap-3">
-      <div className="flex items-center gap-2">
+    <div className="shrink-0 h-[60px] px-3 sm:px-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] bg-white dark:bg-[#212121] flex items-center justify-between gap-3">
+      <div className="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
-          onClick={() => setMobileMenuOpen(true)}
+          onClick={openMobileMenu}
           aria-label="Open navigation menu"
-          className="lg:hidden p-2 rounded-lg text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F]"
+          className="lg:hidden w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
         >
-          <PanelLeft className="w-5 h-5" />
+          <svg
+            className="w-[18px] h-[18px]"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <line x1="3.5" y1="7" x2="16.5" y2="7" />
+            <line x1="3.5" y1="13" x2="11.5" y2="13" />
+          </svg>
         </button>
         {!sidebarOpen && (
           <button
             type="button"
             onClick={() => setSidebarOpen(true)}
             aria-label="Expand sidebar"
-            className="hidden lg:inline-flex p-2 rounded-lg text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F]"
+            className="hidden lg:inline-flex w-10 h-10 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] shrink-0"
           >
             <PanelLeft className="w-5 h-5" />
           </button>
         )}
-        <span className="font-display text-[15px] font-semibold text-[#0D0D0D] dark:text-white">
+        <span className="font-display text-[15px] sm:text-[16px] font-semibold text-[#0D0D0D] dark:text-white truncate">
           {title}
         </span>
       </div>
-      {isGuest && (
-        <div className="flex items-center gap-2">
+      {isGuest ? (
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => onOpenAuth('login')}
-            className="px-4 py-1.5 rounded-full text-sm font-medium bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]"
+            className="h-9 px-4 rounded-full text-sm font-medium bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] whitespace-nowrap"
           >
             Log in
           </button>
           <button
             type="button"
             onClick={() => onOpenAuth('register')}
-            className="hidden sm:inline-flex px-4 py-1.5 rounded-full text-sm font-medium border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white"
+            className="hidden sm:inline-flex h-9 px-4 items-center rounded-full text-sm font-medium border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white whitespace-nowrap"
           >
             Sign up for free
           </button>
         </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => handleNewChat('chat')}
+          aria-label="New chat"
+          title="New chat"
+          className="w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
+        >
+          <SquarePen className="w-[18px] h-[18px] stroke-[1.9]" />
+        </button>
       )}
     </div>
   );
 
   return (
-    <div className="h-screen flex overflow-hidden bg-white dark:bg-[#212121] text-[#0D0D0D] dark:text-[#ECECEC]">
+    <div
+      ref={workspaceRootRef}
+      className="h-full w-full max-w-full pt-[env(safe-area-inset-top)] flex overflow-hidden bg-white dark:bg-[#212121] text-[#0D0D0D] dark:text-[#ECECEC]"
+    >
       {/* Collapsible Desktop Sidebar */}
       {sidebarOpen && (
         <aside className="hidden lg:block w-[260px] shrink-0 h-full">{sidebarContent}</aside>
       )}
 
-      {/* Mobile Drawer with smooth 0.3s open & close */}
-      <AnimatePresence>
-        {mobileMenuOpen && (
-          <div className="fixed inset-0 z-50 lg:hidden flex">
-            <motion.button
-              key="mobile-drawer-backdrop"
-              type="button"
-              aria-label="Close menu backdrop"
-              variants={modalBackdropVariants}
-              initial="initial"
-              animate="animate"
-              exit="exit"
-              onClick={() => setMobileMenuOpen(false)}
-              className="absolute inset-0 bg-black/45 backdrop-blur-[1px]"
-            />
-            <motion.div
-              key="mobile-drawer-panel"
-              variants={drawerSlideVariants}
-              initial="initial"
-              animate="animate"
-              exit="exit"
-              className="relative z-10 w-[272px] max-w-[82vw] h-full shadow-2xl"
-            >
-              {sidebarContent}
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {/* Mobile Swipeable Drawer: slide right anywhere on canvas to open, slide left to close */}
+      <MobileSwipeDrawer
+        open={mobileMenuOpen}
+        onOpenChange={setMobileMenuOpen}
+        containerRef={workspaceRootRef}
+      >
+        {sidebarContent}
+      </MobileSwipeDrawer>
 
       {/* Main Content Area with smooth 0.3s open & close page transitions */}
-      <div className="flex-1 flex flex-col min-w-0 h-full">
+      <div className="flex-1 flex flex-col min-w-0 max-w-full h-full overflow-hidden">
         {isAdmin && runtimeConfig?.maintenanceMode && (
           <div className="shrink-0 px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
@@ -1209,7 +1343,7 @@ export function UserWorkspace({
             </div>
           )}
 
-        <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <main className="flex-1 min-h-0 min-w-0 w-full max-w-full flex flex-col overflow-hidden">
           <AnimatePresence mode="wait">
             <motion.div
               key={section}
@@ -1217,7 +1351,7 @@ export function UserWorkspace({
               initial="initial"
               animate="animate"
               exit="exit"
-              className="flex-1 min-h-0 flex flex-col"
+              className="flex-1 min-h-0 min-w-0 w-full max-w-full flex flex-col overflow-hidden"
             >
               {isChatMode && (
                 <ChatInterface
@@ -1233,12 +1367,14 @@ export function UserWorkspace({
                   onConversationSynced={handleConversationSynced}
                   onToggleSaveConversation={handleToggleSave}
                   onOpenUpgrade={() => setSection('subscription')}
+                  onNewChat={() => handleNewChat(section)}
+                  isPremiumUser={isPremiumUser}
                   guestQuota={guestQuota}
                   onGuestQuotaChange={setGuestQuota}
                   onOpenAuth={onOpenAuth}
                   sidebarOpen={sidebarOpen}
                   onOpenSidebar={() => setSidebarOpen(true)}
-                  onOpenMobileMenu={() => setMobileMenuOpen(true)}
+                  onOpenMobileMenu={openMobileMenu}
                   activeProjectId={activeProjectId}
                   activeProjectName={activeProject?.name ?? null}
                   onNavigateSection={(target) => handleSelectNav(target)}
@@ -1287,7 +1423,7 @@ export function UserWorkspace({
           {section === 'library' && user && (
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Library')}
-              <div className="flex-1 overflow-y-auto px-6 py-8">
+              <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-8">
                 <div className="max-w-4xl mx-auto">
                   <div className="pb-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] flex flex-wrap items-center justify-between gap-4">
                     <div>
@@ -1406,7 +1542,7 @@ export function UserWorkspace({
           {section === 'explore' && (
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Explore Models & Studios')}
-              <div className="flex-1 overflow-y-auto px-6 py-8">
+              <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-8">
                 <div className="max-w-5xl mx-auto space-y-8">
                   <div className="flex flex-wrap items-end justify-between gap-4">
                     <div>
@@ -1545,7 +1681,7 @@ export function UserWorkspace({
             ) : (
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader('Plans & Pricing')}
-                <div className="flex-1 overflow-y-auto px-6 py-10">
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
                   <div className="max-w-5xl mx-auto">
                     <div className="text-center max-w-xl mx-auto mb-10">
                       <h1 className="font-display text-3xl font-bold tracking-tight text-[#0D0D0D] dark:text-white">
@@ -1636,7 +1772,7 @@ export function UserWorkspace({
             ) : (
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader('Settings')}
-                <div className="flex-1 overflow-y-auto px-6 py-10">
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
                   <div className="max-w-xl mx-auto space-y-6">
                     <div>
                       <h1 className="font-display text-2xl font-bold text-[#0D0D0D] dark:text-white">

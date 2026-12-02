@@ -241,3 +241,21 @@ export interface GatewayStatusInfo {
   configured: boolean;
   requiredEnvVars: string[];
 }
+
+export interface MediaGalleryItem {
+  id: string;
+  kind: 'image' | 'video';
+  prompt: string;
+  revisedPrompt?: string | null;
+  modelId: string;
+  modelName: string;
+  aspectRatio: string;
+  resolution?: string | null;
+  duration?: string | null;
+  interactionId?: string | null;
+  mimeType: string;
+  mediaDataUrl: string;
+  creditsUsed: number;
+  createdAt: string;
+}
+
