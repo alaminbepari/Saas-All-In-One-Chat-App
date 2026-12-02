@@ -163,10 +163,6 @@ export function AuthView({
         void ensureFirestoreUserProfile(cred.user, {
           defaultModelId: res.user.defaultModelId,
           theme,
-          creditsBalance: res.user.creditsBalance,
-          planId: res.user.planId,
-          planName: res.user.planName,
-          billingCycle: res.user.billingCycle,
         }).catch(() => {});
         onAuthenticated(res.user);
       }

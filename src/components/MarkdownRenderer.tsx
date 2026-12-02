@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { memo, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 import { isSafeHttpUrl } from '../../shared/billingLogic';
@@ -8,7 +8,9 @@ interface MarkdownRendererProps {
   content: string;
 }
 
-function CodeBlock({ language, code }: { language: string; code: string }) {
+const REMARK_PLUGINS = [remarkGfm];
+
+const CodeBlock = memo(function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -40,76 +42,75 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       </pre>
     </div>
   );
-}
+});
 
-export function MarkdownRenderer({ content }: MarkdownRendererProps) {
-  return (
-    <div className="zelora-prose w-full max-w-full min-w-0 overflow-x-hidden text-[15px] text-slate-800 dark:text-slate-200 break-words [overflow-wrap:anywhere]">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          table({ children }) {
-            return (
-              <div
-                data-testid="markdown-table-scroll"
-                className="zelora-table-wrap my-3.5 w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] rounded-xl border border-[#E5E5E5] dark:border-[#343434] bg-white dark:bg-[#1B1B1B]"
-              >
-                <table className="w-full min-w-max border-collapse text-[13.5px]">
-                  {children}
-                </table>
-              </div>
-            );
-          },
-          thead({ children }) {
-            return <thead className="bg-[#F7F7F8] dark:bg-[#262626]">{children}</thead>;
-          },
-          code({ className, children, ...props }) {
-            const match = /language-([\w-]+)/.exec(className || '');
-            const text = String(children).replace(/\n$/, '');
-            const isBlock = Boolean(match) || text.includes('\n');
-            if (isBlock) {
-              return <CodeBlock language={match?.[1] || 'code'} code={text} />;
-            }
-            return (
-              <code
-                className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1A2033] font-mono text-[13px] text-indigo-700 dark:text-indigo-300 break-words [overflow-wrap:anywhere]"
-                {...props}
-              >
-                {children}
-              </code>
-            );
-          },
-          a({ href, children }) {
-            const safe = href && isSafeHttpUrl(href) ? href : undefined;
-            if (!safe) {
-              return (
-                <span className="underline decoration-slate-400 break-words [overflow-wrap:anywhere]">
-                  {children}
-                </span>
-              );
-            }
-            return (
-              <a
-                href={safe}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#3B5BFF] dark:text-[#7B93FF] underline underline-offset-2 hover:opacity-80 break-words [overflow-wrap:anywhere]"
-              >
-                {children}
-              </a>
-            );
-          },
-          blockquote({ children }) {
-            return (
-              <blockquote className="my-3 max-w-full rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50/70 dark:bg-[#121624] px-4 py-3 text-slate-600 dark:text-slate-300 italic">
-                {children}
-              </blockquote>
-            );
-          },
-        }}
+const MARKDOWN_COMPONENTS: Components = {
+  table({ children }) {
+    return (
+      <div
+        data-testid="markdown-table-scroll"
+        className="zelora-table-wrap my-3.5 w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] rounded-xl border border-[#E5E5E5] dark:border-[#343434] bg-white dark:bg-[#1B1B1B]"
       >
+        <table className="w-full min-w-max border-collapse text-[13.5px]">
+          {children}
+        </table>
+      </div>
+    );
+  },
+  thead({ children }) {
+    return <thead className="bg-[#F7F7F8] dark:bg-[#262626]">{children}</thead>;
+  },
+  code({ className, children, ...props }) {
+    const match = /language-([\w-]+)/.exec(className || '');
+    const text = String(children).replace(/\n$/, '');
+    const isBlock = Boolean(match) || text.includes('\n');
+    if (isBlock) {
+      return <CodeBlock language={match?.[1] || 'code'} code={text} />;
+    }
+    return (
+      <code
+        className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1A2033] font-mono text-[13px] text-indigo-700 dark:text-indigo-300 break-words [overflow-wrap:anywhere]"
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  },
+  a({ href, children }) {
+    const safe = href && isSafeHttpUrl(href) ? href : undefined;
+    if (!safe) {
+      return (
+        <span className="underline decoration-slate-400 break-words [overflow-wrap:anywhere]">
+          {children}
+        </span>
+      );
+    }
+    return (
+      <a
+        href={safe}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-[#3B5BFF] dark:text-[#7B93FF] underline underline-offset-2 hover:opacity-80 break-words [overflow-wrap:anywhere]"
+      >
+        {children}
+      </a>
+    );
+  },
+  blockquote({ children }) {
+    return (
+      <blockquote className="my-3 max-w-full rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50/70 dark:bg-[#121624] px-4 py-3 text-slate-600 dark:text-slate-300 italic">
+        {children}
+      </blockquote>
+    );
+  },
+};
+
+export const MarkdownRenderer = memo(function MarkdownRenderer({ content }: MarkdownRendererProps) {
+  return (
+    <div className="zelora-prose w-full max-w-full min-w-0 overflow-x-hidden text-[14.5px] sm:text-[15px] text-slate-800 dark:text-slate-200 break-words [overflow-wrap:anywhere]">
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});

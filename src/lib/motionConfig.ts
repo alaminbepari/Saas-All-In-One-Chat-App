@@ -113,3 +113,38 @@ export const bottomSheetVariants: Variants = {
   },
 };
 
+export const staggerContainerVariants: Variants = {
+  initial: { opacity: 0 },
+  animate: {
+    opacity: 1,
+    transition: {
+      staggerChildren: 0.04,
+      delayChildren: 0.03,
+    },
+  },
+};
+
+export const staggerItemVariants: Variants = {
+  initial: { opacity: 0, y: 8 },
+  animate: {
+    opacity: 1,
+    y: 0,
+    transition: { duration: 0.24, ease: SMOOTH_EASE },
+  },
+};
+
+export const composerActionVariants: Variants = {
+  initial: { opacity: 0, scale: 0.82 },
+  animate: {
+    opacity: 1,
+    scale: 1,
+    transition: { duration: 0.16, ease: SMOOTH_EASE },
+  },
+  exit: {
+    opacity: 0,
+    scale: 0.82,
+    transition: { duration: 0.12, ease: SMOOTH_EASE },
+  },
+};
+
+

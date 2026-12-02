@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -97,7 +97,10 @@ export function VideoStudio({
   onOpenUpgrade,
   onOpenAuth,
 }: VideoStudioProps) {
-  const videoModels = models.filter((m) => m.capabilities.includes('video'));
+  const videoModels = useMemo(
+    () => models.filter((m) => m.capabilities.includes('video')),
+    [models]
+  );
   const [selectedModelId, setSelectedModelId] = useState(videoModels[0]?.id || '');
   const [prompt, setPrompt] = useState('');
   const [negativePrompt, setNegativePrompt] = useState('');
@@ -132,8 +135,13 @@ export function VideoStudio({
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const activeModel = videoModels.find((m) => m.id === selectedModelId) || videoModels[0] || null;
-  const hasBothFrames = Boolean(referenceImage && endFrameImage);
+  const activeModel = useMemo(
+    () => videoModels.find((m) => m.id === selectedModelId) || videoModels[0] || null,
+    [videoModels, selectedModelId]
+  );
+  const hasStartFrame = Boolean(referenceImage);
+  const hasEndFrame = Boolean(endFrameImage);
+  const hasBothFrames = hasStartFrame && hasEndFrame;
 
   useEffect(() => {
     if (videoModels.length > 0 && !videoModels.some((m) => m.id === selectedModelId)) {
@@ -143,15 +151,11 @@ export function VideoStudio({
 
   // Clamp 15s -> 10s when both start & end frames are selected
   useEffect(() => {
-    const normalized = normalizeVideoDurationForFrames(
-      duration,
-      Boolean(referenceImage),
-      Boolean(endFrameImage)
-    );
+    const normalized = normalizeVideoDurationForFrames(duration, hasStartFrame, hasEndFrame);
     if (normalized.clamped) {
       setDuration(normalized.duration);
     }
-  }, [duration, referenceImage, endFrameImage]);
+  }, [duration, hasStartFrame, hasEndFrame]);
 
   // Load persistent video gallery when user logs in
   useEffect(() => {

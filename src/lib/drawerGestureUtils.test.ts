@@ -11,10 +11,11 @@ import {
   shouldDrawerEndOpen,
 } from './drawerGestureUtils';
 
-test('getDrawerWidthPx respects 330px cap and 80vw mobile constraint', () => {
-  assert.equal(getDrawerWidthPx(390), Math.round(390 * 0.8));
-  assert.equal(getDrawerWidthPx(320), Math.round(320 * 0.8));
-  assert.equal(getDrawerWidthPx(430), 330);
+test('getDrawerWidthPx respects 274px cap and 70vw mobile constraint', () => {
+  assert.equal(getDrawerWidthPx(390), Math.round(390 * 0.7));
+  assert.equal(getDrawerWidthPx(360), Math.round(360 * 0.7));
+  assert.equal(getDrawerWidthPx(320), Math.round(320 * 0.7));
+  assert.equal(getDrawerWidthPx(430), 274);
 });
 
 test('resolveGestureAxis distinguishes horizontal drawer swipes from vertical scroll and opposite-direction swipes', () => {

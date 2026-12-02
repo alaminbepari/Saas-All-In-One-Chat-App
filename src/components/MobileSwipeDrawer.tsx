@@ -479,7 +479,7 @@ export function MobileSwipeDrawer({
         ref={panelRef}
         data-testid="mobile-drawer-panel"
         style={{ transform: 'translate3d(-100%, 0, 0)', willChange: 'transform' }}
-        className="relative z-10 w-[80vw] max-w-[330px] h-full min-h-full bg-white dark:bg-[#171717] shadow-[4px_0_24px_rgba(0,0,0,0.08)] flex flex-col"
+        className="relative z-10 w-[70vw] max-w-[274px] h-full min-h-full bg-white dark:bg-[#171717] shadow-[4px_0_24px_rgba(0,0,0,0.08)] flex flex-col"
       >
         {children}
       </div>

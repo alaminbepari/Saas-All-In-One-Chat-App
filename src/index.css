@@ -7,6 +7,8 @@
     --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     --app-height: 100dvh;
+    --sat: env(safe-area-inset-top, 0px);
+    --sab: env(safe-area-inset-bottom, 0px);
   }
 
   html {
@@ -22,6 +24,7 @@
     text-rendering: optimizeLegibility;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
     overflow-x: hidden;
     touch-action: manipulation;
@@ -43,6 +46,7 @@
 
   body {
     overscroll-behavior: none;
+    -webkit-touch-callout: none;
     transition: background-color 0.3s cubic-bezier(0.22, 1, 0.36, 1),
       color 0.3s cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -147,7 +151,7 @@
 }
 
 .zelora-prose p {
-  margin-bottom: 0.75rem;
+  margin-bottom: 0.7rem;
   line-height: 1.65;
 }
 
@@ -157,7 +161,7 @@
 
 .zelora-prose ul,
 .zelora-prose ol {
-  margin: 0.5rem 0 0.85rem 1.25rem;
+  margin: 0.45rem 0 0.8rem 1.2rem;
   max-width: 100%;
 }
 
@@ -179,21 +183,21 @@
 .zelora-prose h3 {
   font-family: var(--font-display);
   font-weight: 600;
-  margin-top: 1.15rem;
-  margin-bottom: 0.5rem;
+  margin-top: 1.05rem;
+  margin-bottom: 0.45rem;
   letter-spacing: -0.015em;
 }
 
 .zelora-prose h1 {
-  font-size: 1.25rem;
+  font-size: 1.1875rem;
 }
 
 .zelora-prose h2 {
-  font-size: 1.1rem;
+  font-size: 1.0625rem;
 }
 
 .zelora-prose h3 {
-  font-size: 1rem;
+  font-size: 0.96875rem;
 }
 
 .zelora-prose img {
@@ -209,7 +213,7 @@
 }
 
 .zelora-prose hr {
-  margin: 1.25rem 0;
+  margin: 1.15rem 0;
   border: 0;
   border-top: 1px solid rgba(148, 163, 184, 0.25);
 }
@@ -218,7 +222,7 @@
   width: 100%;
   border-collapse: collapse;
   margin: 0;
-  font-size: 0.875rem;
+  font-size: 0.84375rem;
 }
 
 .zelora-prose th,
@@ -248,10 +252,83 @@ html.zelora-keyboard-open .zelora-safe-bottom {
   padding-bottom: 0.5rem !important;
 }
 
+/* Smooth GPU-compositor shimmer for live AI thinking / working status text */
+@keyframes zelora-shimmer {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -200% 50%;
+  }
+}
+
+@keyframes zelora-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.zelora-text-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #6b6b6b 0%,
+    #6b6b6b 36%,
+    #0d0d0d 50%,
+    #6b6b6b 64%,
+    #6b6b6b 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: zelora-shimmer 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.dark .zelora-text-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #8e8e93 0%,
+    #8e8e93 36%,
+    #ffffff 50%,
+    #8e8e93 64%,
+    #8e8e93 100%
+  );
+}
+
+.zelora-spinner-ring {
+  border-radius: 9999px;
+  border: 1.5px solid transparent;
+  border-top-color: #2563eb;
+  border-right-color: rgba(37, 99, 235, 0.35);
+  animation: zelora-spin 0.9s linear infinite;
+  will-change: transform;
+}
+
+.dark .zelora-spinner-ring {
+  border-top-color: #7ab3ff;
+  border-right-color: rgba(122, 179, 255, 0.3);
+}
+
+/* Offscreen layout skipping for long chat threads to guarantee 60fps scrolling */
+.zelora-chat-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .zelora-text-shimmer {
+    animation: none;
+    background-image: none;
+    color: #5c5c5c;
+  }
+
+  .dark .zelora-text-shimmer {
+    color: #b4b4b8;
   }
 }

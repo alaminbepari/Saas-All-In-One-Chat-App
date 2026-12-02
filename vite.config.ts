@@ -26,6 +26,8 @@ export default defineConfig(() => {
           short_name: 'Zelora AI',
           description:
             'One Workspace. Multiple AI Models. Multi-model AI workspace with streaming chat, AI writing, coding, image & video studios.',
+          lang: 'en',
+          dir: 'ltr',
           theme_color: '#ffffff',
           background_color: '#ffffff',
           display: 'standalone',
@@ -33,7 +35,20 @@ export default defineConfig(() => {
           orientation: 'portrait-primary',
           start_url: '/',
           scope: '/',
+          prefer_related_applications: false,
           categories: ['productivity', 'utilities'],
+          launch_handler: {
+            client_mode: ['navigate-existing', 'auto'],
+          },
+          share_target: {
+            action: '/?share=1',
+            method: 'GET',
+            params: {
+              title: 'title',
+              text: 'text',
+              url: 'url',
+            },
+          },
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -77,11 +92,11 @@ export default defineConfig(() => {
               icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
             },
           ],
-        },
+        } as Record<string, unknown>,
         workbox: {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/\.well-known\//, /^\/downloads\//],
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,

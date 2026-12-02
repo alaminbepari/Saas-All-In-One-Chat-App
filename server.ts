@@ -8,6 +8,7 @@ import { authRouter } from './server/routes/authRoutes';
 import { workspaceRouter } from './server/routes/workspaceRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
+import { buildAssetLinksPayload } from './shared/twaUtils';
 
 initDatabase();
 
@@ -36,9 +37,36 @@ async function startServer() {
     next();
   });
 
+  // Android Trusted Web Activity (TWA) Digital Asset Links verification
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const payload = buildAssetLinksPayload({
+      packageName: process.env.ANDROID_TWA_PACKAGE_NAME,
+      fingerprintsRaw: process.env.ANDROID_TWA_SHA256_FINGERPRINTS,
+    });
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(payload);
+  });
+
   // API routes
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'zelora-ai' });
+  });
+
+  app.get('/api/android-apk', (_req, res) => {
+    const candidates = [
+      path.resolve(process.cwd(), 'public/downloads/Zelora-AI-Android.apk'),
+      path.resolve(process.cwd(), 'dist/downloads/Zelora-AI-Android.apk'),
+    ];
+    const apkPath = candidates.find((candidate) => fs.existsSync(candidate));
+    if (!apkPath) {
+      res.status(404).json({ error: 'Android APK package is not available.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="Zelora-AI-Android.apk"');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.sendFile(apkPath);
   });
 
   app.use('/api/auth', verifySameOriginMutation, authRouter);

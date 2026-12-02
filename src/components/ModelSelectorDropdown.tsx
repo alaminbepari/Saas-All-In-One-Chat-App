@@ -118,19 +118,19 @@ export function ModelSelectorDropdown({
         onKeyDown={handleTriggerKeyDown}
         className={
           isHeader
-            ? `group inline-flex items-center gap-1.5 min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-full text-[14px] sm:text-[15px] font-semibold text-[#0D0D0D] dark:text-[#ECECEC] transition-all duration-200 max-w-full min-w-0 cursor-pointer select-none active:scale-[0.98] ${
+            ? `group inline-flex items-center gap-1 min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-full text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.01em] text-[#0D0D0D] dark:text-[#ECECEC] transition-all duration-200 max-w-full min-w-0 cursor-pointer select-none active:scale-[0.98] ${
                 open
                   ? 'bg-[#F2F2F2] dark:bg-[#2F2F2F]'
                   : 'hover:bg-[#F4F4F4] dark:hover:bg-[#2C2C2C]'
               }`
-            : `w-full min-h-[44px] flex items-center justify-between gap-2 rounded-xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-3.5 py-2.5 text-sm font-medium text-[#0D0D0D] dark:text-[#ECECEC] hover:border-[#BDBDBD] dark:hover:border-[#525252] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D]/15 dark:focus:ring-white/20 transition-all duration-200 cursor-pointer text-left`
+            : `w-full min-h-[42px] flex items-center justify-between gap-2 rounded-xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-3.5 py-2 text-[13.5px] font-medium text-[#0D0D0D] dark:text-[#ECECEC] hover:border-[#BDBDBD] dark:hover:border-[#525252] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D]/15 dark:focus:ring-white/20 transition-all duration-200 cursor-pointer text-left`
         }
       >
         <span className="truncate">
           {formatModelTriggerLabel(activeModel, emptyText)}
         </span>
         <ChevronDown
-          className={`w-4 h-4 shrink-0 text-[#737373] dark:text-[#A1A1AA] transition-transform duration-300 ease-out ${
+          className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-[#737373] dark:text-[#A1A1AA] transition-transform duration-300 ease-out ${
             open ? 'rotate-180 text-[#0D0D0D] dark:text-white' : ''
           }`}
         />

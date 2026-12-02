@@ -48,6 +48,10 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+export function isSessionActive(): boolean {
+  return hasActiveSession;
+}
+
 export function setOnUnauthorizedHandler(handler: ((message: string) => void) | null): void {
   onUnauthorizedHandler = handler;
 }

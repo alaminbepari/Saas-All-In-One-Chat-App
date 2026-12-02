@@ -9,7 +9,9 @@ import {
   estimateProviderCostUsd,
   estimateTokenCount,
   evaluateGuestChatQuota,
+  isGuestEligibleModel,
   validateAttachmentLimits,
+  validateStudioModelAvailability,
   verifySslCommerzValidationPayload,
 } from '../../shared/billingLogic';
 import type {
@@ -43,6 +45,7 @@ import {
 } from '../creditService';
 import {
   activateVerifiedSubscriptionPayment,
+  executeAndVerifyBkashPayment,
   getPaymentGatewayStatuses,
   initiateGatewayCheckout,
 } from '../paymentService';
@@ -295,27 +298,47 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     return;
   }
 
-  const requestedModelId = parsed.data.modelId || runtime.defaultNewUserModelId || 'mdl-gemini-hydrogen';
-  let modelRow = db
-    .prepare(
-      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
-              p.env_key_name, p.is_active as provider_active, p.max_retries
-       FROM ai_models m
-       JOIN ai_providers p ON p.id = m.provider_id
-       WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
-    )
-    .get(requestedModelId) as Record<string, unknown> | undefined;
+  const requestedModelId = parsed.data.modelId?.trim();
+  const fallbackModelId = runtime.defaultNewUserModelId || 'mdl-gemini-hydrogen';
 
-  if (!modelRow) {
-    modelRow = db
+  const loadModelForGuest = (id: string) =>
+    db
       .prepare(
         `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
                 p.env_key_name, p.is_active as provider_active, p.max_retries
          FROM ai_models m
          JOIN ai_providers p ON p.id = m.provider_id
-         WHERE m.id = 'mdl-gemini-hydrogen' AND m.is_active = 1 AND p.is_active = 1`
+         WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
       )
-      .get() as Record<string, unknown> | undefined;
+      .get(id) as Record<string, unknown> | undefined;
+
+  let modelRow = loadModelForGuest(requestedModelId || fallbackModelId);
+  if (modelRow) {
+    const candidate = mapModelRow(modelRow);
+    if (!isGuestEligibleModel(candidate)) {
+      if (requestedModelId) {
+        res.status(403).json({
+          error:
+            'Guest trial chats are limited to Free-tier chat models. Sign in or upgrade to access this model.',
+        });
+        return;
+      }
+      modelRow = undefined;
+    }
+  }
+
+  if (!modelRow && !requestedModelId) {
+    const freeChatRows = db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0
+         ORDER BY CASE WHEN m.id = 'mdl-gemini-hydrogen' THEN 0 ELSE 1 END, m.display_name ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    modelRow = freeChatRows.find((r) => isGuestEligibleModel(mapModelRow(r)));
   }
 
   if (!modelRow) {
@@ -546,6 +569,15 @@ workspaceRouter.post('/conversations', requireAuth, (req, res) => {
   const title = parsed.data.title?.trim() || 'New Conversation';
   const modelId = parsed.data.modelId || req.authUser!.default_model_id || 'mdl-gemini-hydrogen';
   const projectId = parsed.data.projectId ?? null;
+  if (projectId) {
+    const ownedProject = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND user_id = ?')
+      .get(projectId, req.authUser!.id);
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
+  }
 
   db.prepare(`
     INSERT INTO conversations (id, user_id, title, mode, model_id, is_saved, is_pinned, project_id, created_at, updated_at)
@@ -658,6 +690,25 @@ workspaceRouter.patch('/conversations/:id', requireAuth, (req, res) => {
       req.params.id
     );
   }
+  if (parsed.data.projectId !== undefined && parsed.data.projectId !== null) {
+    const ownedProject = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND user_id = ?')
+      .get(parsed.data.projectId, req.authUser!.id);
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
+  }
+  if (parsed.data.modelId !== undefined) {
+    const validModel = db
+      .prepare('SELECT id FROM ai_models WHERE id = ? AND is_active = 1')
+      .get(parsed.data.modelId);
+    if (!validModel) {
+      res.status(400).json({ error: 'Selected AI model is unavailable.' });
+      return;
+    }
+  }
+
   if (parsed.data.projectId !== undefined) {
     db.prepare('UPDATE conversations SET project_id = ?, updated_at = ? WHERE id = ?').run(
       parsed.data.projectId,
@@ -796,8 +847,9 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   }
 
   const model = mapModelRow(modelRow, plan);
-  if (!model.providerActive) {
-    res.status(503).json({ error: `${model.providerName} is currently disabled by the administrator.` });
+  const availability = validateStudioModelAvailability(model, 'chat');
+  if (!availability.valid) {
+    res.status(availability.status ?? 503).json({ error: availability.error });
     return;
   }
 
@@ -805,6 +857,26 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   if (!access.allowed) {
     res.status(403).json({ error: access.reason });
     return;
+  }
+
+  // Validate conversation and project ownership BEFORE reserving credits so invalid requests never lose credits
+  let conversationId = parsed.data.conversationId;
+  if (conversationId) {
+    const ownConv = db
+      .prepare('SELECT id FROM conversations WHERE id = ? AND user_id = ?')
+      .get(conversationId, userId);
+    if (!ownConv) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+  } else if (parsed.data.projectId) {
+    const ownedProject = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND user_id = ?')
+      .get(parsed.data.projectId, userId);
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
   }
 
   const minRequiredCredits = Math.max(1, Math.ceil(model.creditCostBase));
@@ -825,15 +897,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
 
   // Ensure or create conversation
   const nowIso = new Date().toISOString();
-  let conversationId = parsed.data.conversationId;
   if (conversationId) {
-    const ownConv = db
-      .prepare('SELECT id FROM conversations WHERE id = ? AND user_id = ?')
-      .get(conversationId, userId);
-    if (!ownConv) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
-    }
     db.prepare('UPDATE conversations SET model_id = ?, updated_at = ? WHERE id = ?').run(
       model.id,
       nowIso,
@@ -1293,10 +1357,16 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
 
   const userRow = db
     .prepare('SELECT id, credits_balance, plan_id FROM users WHERE id = ?')
-    .get(userId) as { id: string; credits_balance: number; plan_id: string };
-  const planRow = db
-    .prepare('SELECT * FROM subscription_plans WHERE id = ?')
-    .get(userRow.plan_id) as Record<string, unknown>;
+    .get(userId) as { id: string; credits_balance: number; plan_id: string } | undefined;
+  const planRow = userRow
+    ? (db
+        .prepare('SELECT * FROM subscription_plans WHERE id = ?')
+        .get(userRow.plan_id) as Record<string, unknown> | undefined)
+    : undefined;
+  if (!userRow || !planRow) {
+    res.status(404).json({ error: 'Account or subscription plan not found.' });
+    return;
+  }
   const plan = mapPlanRow(planRow);
 
   const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
@@ -1322,6 +1392,12 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
   }
 
   const model = mapModelRow(modelRow, plan);
+  const availability = validateStudioModelAvailability(model, 'image');
+  if (!availability.valid) {
+    res.status(availability.status ?? 503).json({ error: availability.error });
+    return;
+  }
+
   const access = canAccessModel(plan, model);
   if (!access.allowed) {
     res.status(403).json({ error: access.reason });
@@ -1524,10 +1600,16 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
 
   const userRow = db
     .prepare('SELECT id, credits_balance, plan_id FROM users WHERE id = ?')
-    .get(userId) as { id: string; credits_balance: number; plan_id: string };
-  const planRow = db
-    .prepare('SELECT * FROM subscription_plans WHERE id = ?')
-    .get(userRow.plan_id) as Record<string, unknown>;
+    .get(userId) as { id: string; credits_balance: number; plan_id: string } | undefined;
+  const planRow = userRow
+    ? (db
+        .prepare('SELECT * FROM subscription_plans WHERE id = ?')
+        .get(userRow.plan_id) as Record<string, unknown> | undefined)
+    : undefined;
+  if (!userRow || !planRow) {
+    res.status(404).json({ error: 'Account or subscription plan not found.' });
+    return;
+  }
   const plan = mapPlanRow(planRow);
 
   const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
@@ -1553,6 +1635,12 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
   }
 
   const model = mapModelRow(modelRow, plan);
+  const availability = validateStudioModelAvailability(model, 'video');
+  if (!availability.valid) {
+    res.status(availability.status ?? 503).json({ error: availability.error });
+    return;
+  }
+
   const access = canAccessModel(plan, model);
   if (!access.allowed) {
     res.status(403).json({ error: access.reason });
@@ -2071,12 +2159,27 @@ workspaceRouter.post('/payments/webhook/stripe', (req, res) => {
   }
 });
 
-// Real SSLCommerz IPN Validation Endpoint
+// Real SSLCommerz IPN + Browser Redirect Validation Endpoint
 workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
+  const isBrowserRedirect = req.query.redirect === '1';
   const valId = typeof req.body?.val_id === 'string' ? req.body.val_id.trim() : '';
   const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id.trim() : '';
+
+  const respondFailure = (statusCode: number, errorMsg: string) => {
+    if (isBrowserRedirect) {
+      const qs = new URLSearchParams({
+        checkout: 'failed',
+        gateway: 'sslcommerz',
+        ...(tranId ? { payment_id: tranId } : {}),
+      });
+      res.redirect(303, `/?${qs.toString()}`);
+      return;
+    }
+    res.status(statusCode).json({ verified: false, error: errorMsg });
+  };
+
   if (!valId || !tranId || !process.env.SSLCOMMERZ_STORE_ID || !process.env.SSLCOMMERZ_STORE_PASSWD) {
-    res.status(400).json({ error: 'Missing SSLCommerz validation parameters or credentials.' });
+    respondFailure(400, 'Missing SSLCommerz validation parameters or credentials.');
     return;
   }
 
@@ -2091,7 +2194,7 @@ workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
     | undefined;
 
   if (!paymentRow) {
-    res.status(404).json({ verified: false, error: 'Payment record not found.' });
+    respondFailure(404, 'Payment record not found.');
     return;
   }
 
@@ -2116,7 +2219,7 @@ workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
   try {
     const verifyResp = await fetch(url, { signal: AbortSignal.timeout(15000) });
     if (!verifyResp.ok) {
-      res.status(502).json({ verified: false, error: 'SSLCommerz validator returned an error.' });
+      respondFailure(502, 'SSLCommerz validator returned an error.');
       return;
     }
     const data = (await verifyResp.json()) as {
@@ -2134,13 +2237,67 @@ workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
     });
 
     if (!check.valid) {
-      res.status(400).json({ verified: false, error: check.reason || 'SSLCommerz verification failed.' });
+      respondFailure(400, check.reason || 'SSLCommerz verification failed.');
       return;
     }
 
     activateVerifiedSubscriptionPayment(tranId);
+    if (isBrowserRedirect) {
+      const qs = new URLSearchParams({
+        checkout: 'success',
+        gateway: 'sslcommerz',
+        payment_id: tranId,
+      });
+      res.redirect(303, `/?${qs.toString()}`);
+      return;
+    }
     res.json({ verified: true });
   } catch {
-    res.status(502).json({ verified: false, error: 'Unable to reach SSLCommerz validator right now.' });
+    respondFailure(502, 'Unable to reach SSLCommerz validator right now.');
   }
 });
+
+// Real bKash Tokenized Checkout Callback Endpoint
+const handleBkashCallback = async (
+  req: import('express').Request,
+  res: import('express').Response
+) => {
+  const gatewayPaymentId = String(req.query.paymentID || req.body?.paymentID || '').trim();
+  const rawStatus = String(req.query.status || req.body?.status || '')
+    .trim()
+    .toLowerCase();
+
+  const redirectTo = (checkout: 'success' | 'canceled' | 'failed', paymentId?: string) => {
+    const qs = new URLSearchParams({
+      checkout,
+      gateway: 'bkash',
+      ...(paymentId ? { payment_id: paymentId } : {}),
+    });
+    res.redirect(303, `/?${qs.toString()}`);
+  };
+
+  if (rawStatus === 'cancel' || rawStatus === 'canceled') {
+    redirectTo('canceled');
+    return;
+  }
+
+  if (rawStatus !== 'success' || !gatewayPaymentId) {
+    redirectTo('failed');
+    return;
+  }
+
+  try {
+    const result = await executeAndVerifyBkashPayment(gatewayPaymentId);
+    if (!result.ok) {
+      redirectTo('failed', result.paymentId);
+      return;
+    }
+    redirectTo('success', result.paymentId);
+  } catch {
+    redirectTo('failed');
+  }
+};
+
+workspaceRouter.get('/payments/webhook/bkash', handleBkashCallback);
+workspaceRouter.post('/payments/webhook/bkash', handleBkashCallback);
+

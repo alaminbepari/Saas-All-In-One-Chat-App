@@ -1,16 +1,20 @@
-import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { messageItemVariants, pageRouteVariants, popoverVariants } from '../lib/motionConfig';
+import {
+  composerActionVariants,
+  pageRouteVariants,
+  popoverVariants,
+  staggerContainerVariants,
+  staggerItemVariants,
+} from '../lib/motionConfig';
 import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
   AudioLines,
   Bookmark,
-  Check,
   Clapperboard,
   Code2,
-  Copy,
   FileText,
   Image as ImageIcon,
   Mic,
@@ -19,7 +23,6 @@ import {
   PenTool,
   Pencil,
   Plus,
-  RefreshCw,
   Sparkles,
   Square,
   SquarePen,
@@ -41,10 +44,12 @@ import {
   shouldAutoScrollOnStreamUpdate,
   shouldSmoothAnimateResize,
 } from '../lib/viewportUtils';
+import { ChatMessageRow } from './ChatMessageRow';
 import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
+import { ThinkingStatusIndicator } from './ThinkingStatusIndicator';
 import { VoiceChatOverlay } from './VoiceChatOverlay';
 
 export interface GuestQuotaState {
@@ -85,6 +90,8 @@ interface ChatInterfaceProps {
   imageStudioEnabled?: boolean;
   videoStudioEnabled?: boolean;
   guestChatEnabled?: boolean;
+  initialDraft?: string | null;
+  onInitialDraftConsumed?: () => void;
 }
 
 const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: string }> = {
@@ -159,6 +166,8 @@ export function ChatInterface({
   imageStudioEnabled = true,
   videoStudioEnabled = true,
   guestChatEnabled = true,
+  initialDraft = null,
+  onInitialDraftConsumed,
 }: ChatInterfaceProps) {
   const isGuest = !user;
   const chatModels = models.filter((m) => isChatCapableModel(m));
@@ -173,6 +182,11 @@ export function ChatInterface({
   const [extractingFiles, setExtractingFiles] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
+  const [thinkingContext, setThinkingContext] = useState<{
+    prompt: string;
+    hasAttachments: boolean;
+    isRegenerating: boolean;
+  }>({ prompt: '', hasAttachments: false, isRegenerating: false });
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
@@ -205,6 +219,39 @@ export function ChatInterface({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevMsgCountRef = useRef(messages.length);
+  const streamPendingTextRef = useRef<string | null>(null);
+  const streamRafRef = useRef<number | null>(null);
+
+  const cancelStreamTextFlush = useCallback(() => {
+    if (streamRafRef.current !== null) {
+      cancelAnimationFrame(streamRafRef.current);
+      streamRafRef.current = null;
+    }
+    streamPendingTextRef.current = null;
+  }, []);
+
+  const scheduleStreamTextFlush = useCallback((nextText: string) => {
+    streamPendingTextRef.current = nextText;
+    if (streamRafRef.current !== null) return;
+    streamRafRef.current = requestAnimationFrame(() => {
+      streamRafRef.current = null;
+      if (streamPendingTextRef.current !== null) {
+        setStreamingText(streamPendingTextRef.current);
+      }
+    });
+  }, []);
+
+  useEffect(() => () => cancelStreamTextFlush(), [cancelStreamTextFlush]);
+
+  // Apply shared text/URL received via Android TWA Web Share Target
+  useEffect(() => {
+    if (!initialDraft) return;
+    setInput((prev) => (prev.trim() ? `${prev}\n\n${initialDraft}` : initialDraft));
+    onInitialDraftConsumed?.();
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [initialDraft, onInitialDraftConsumed]);
 
   useEffect(() => {
     const prevCount = prevMsgCountRef.current;
@@ -634,6 +681,12 @@ export function ChatInterface({
 
     const controller = new AbortController();
     abortRef.current = controller;
+    cancelStreamTextFlush();
+    setThinkingContext({
+      prompt: opts.content,
+      hasAttachments: false,
+      isRegenerating: Boolean(opts.regenerate),
+    });
     setIsStreaming(true);
     setStreamingText('');
 
@@ -688,9 +741,10 @@ export function ChatInterface({
         {
           onChunk: (delta) => {
             accumulated += delta;
-            setStreamingText(accumulated);
+            scheduleStreamTextFlush(accumulated);
           },
           onDone: (summary) => {
+            cancelStreamTextFlush();
             onMessagesChange((prev) => [
               ...prev,
               {
@@ -717,6 +771,7 @@ export function ChatInterface({
             notifyVoiceReply(accumulated);
           },
           onLimitReached: (msg, quota) => {
+            cancelStreamTextFlush();
             // Roll back the unsent optimistic user message on hard limit
             if (!opts.regenerate) {
               onMessagesChange((prev) => prev.slice(0, -1));
@@ -732,6 +787,7 @@ export function ChatInterface({
             onOpenAuth('register', msg);
           },
           onError: (msg) => {
+            cancelStreamTextFlush();
             setError(msg);
             setIsStreaming(false);
             setStreamingText('');
@@ -740,6 +796,7 @@ export function ChatInterface({
         controller.signal
       );
     } catch (err) {
+      cancelStreamTextFlush();
       if ((err as Error)?.name === 'AbortError') {
         if (accumulated.trim()) {
           onMessagesChange((prev) => [
@@ -787,6 +844,12 @@ export function ChatInterface({
 
     const controller = new AbortController();
     abortRef.current = controller;
+    cancelStreamTextFlush();
+    setThinkingContext({
+      prompt: opts.content,
+      hasAttachments: Boolean(opts.attachmentsToSend && opts.attachmentsToSend.length > 0),
+      isRegenerating: Boolean(opts.regenerate),
+    });
     setIsStreaming(true);
     setStreamingText('');
 
@@ -838,7 +901,17 @@ export function ChatInterface({
     }
 
     let resolvedConvId = conversation?.id || '';
+    let serverAccepted = false;
     let accumulated = '';
+
+    const rollbackUnsentOptimistic = () => {
+      if (!serverAccepted && !opts.regenerate && !opts.replaceFromMessageId) {
+        onMessagesChange((prev) => prev.filter((m) => m.id !== optimisticUserId));
+        if (!opts.isVoiceMode) {
+          setInput((curr) => (curr.trim() ? curr : opts.content));
+        }
+      }
+    };
 
     try {
       await streamChatRequest(
@@ -857,13 +930,17 @@ export function ChatInterface({
         },
         {
           onMeta: (meta) => {
+            serverAccepted = true;
             resolvedConvId = meta.conversationId;
           },
           onChunk: (delta) => {
+            serverAccepted = true;
             accumulated += delta;
-            setStreamingText(accumulated);
+            scheduleStreamTextFlush(accumulated);
           },
           onDone: (summary) => {
+            cancelStreamTextFlush();
+            serverAccepted = true;
             resolvedConvId = summary.conversationId;
             onMessagesChange((prev) => [
               ...prev,
@@ -886,6 +963,8 @@ export function ChatInterface({
             notifyVoiceReply(accumulated);
           },
           onError: (msg) => {
+            cancelStreamTextFlush();
+            rollbackUnsentOptimistic();
             setError(msg);
             setIsStreaming(false);
             setStreamingText('');
@@ -894,6 +973,7 @@ export function ChatInterface({
         controller.signal
       );
     } catch (err) {
+      cancelStreamTextFlush();
       if ((err as Error)?.name === 'AbortError') {
         if (accumulated.trim()) {
           onMessagesChange((prev) => [
@@ -911,11 +991,14 @@ export function ChatInterface({
               createdAt: new Date().toISOString(),
             },
           ]);
+        } else {
+          rollbackUnsentOptimistic();
         }
         if (resolvedConvId) {
           onConversationSynced(resolvedConvId);
         }
       } else {
+        rollbackUnsentOptimistic();
         setError(err instanceof Error ? err.message : 'Streaming connection interrupted.');
       }
       setStreamingText('');
@@ -989,7 +1072,7 @@ export function ChatInterface({
     abortRef.current?.abort();
   };
 
-  const handleCopyMessage = async (msg: ChatMessage) => {
+  const handleCopyMessage = useCallback(async (msg: ChatMessage) => {
     try {
       await navigator.clipboard.writeText(msg.content);
       setCopiedId(msg.id);
@@ -997,7 +1080,16 @@ export function ChatInterface({
     } catch {
       // ignore
     }
-  };
+  }, []);
+
+  const handleStartEditMessage = useCallback((msg: ChatMessage) => {
+    setEditingMessageId(msg.id);
+    setEditDraft(msg.content);
+  }, []);
+
+  const handleCancelEditMessage = useCallback(() => {
+    setEditingMessageId(null);
+  }, []);
 
   const handleRegenerate = () => {
     const lastUser = [...messages].reverse().find((m) => m.role === 'user');
@@ -1018,6 +1110,19 @@ export function ChatInterface({
       void executeAuthenticatedStream({ content: trimmed, replaceFromMessageId: msg.id });
     }
   };
+
+  const regenerateRef = useRef(handleRegenerate);
+  regenerateRef.current = handleRegenerate;
+  const saveEditRef = useRef(handleSaveEdit);
+  saveEditRef.current = handleSaveEdit;
+
+  const stableRegenerate = useCallback(() => {
+    regenerateRef.current();
+  }, []);
+
+  const stableSaveEdit = useCallback((msg: ChatMessage) => {
+    saveEditRef.current(msg);
+  }, []);
 
   const modeMeta = MODE_HEADINGS[mode];
   const hasDraft = Boolean(input.trim() || attachments.length > 0);
@@ -1224,7 +1329,7 @@ export function ChatInterface({
               onKeyDown={handleKeyDown}
               disabled={isStreaming}
               placeholder={modeMeta.placeholder}
-              className={`flex-1 min-w-0 max-h-40 resize-none bg-transparent py-2 px-1 text-[16px] sm:text-[15px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
+              className={`flex-1 min-w-0 max-h-40 resize-none bg-transparent py-2 px-1 text-[16px] sm:text-[14.5px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
                 !input ? 'h-10 overflow-hidden' : ''
               }`}
             />
@@ -1243,46 +1348,68 @@ export function ChatInterface({
               </button>
             )}
 
-            {/* Rightmost Circular Primary Action: Stop / Send / Electric-Blue Live Voice */}
-            {isStreaming ? (
-              <button
-                type="button"
-                onClick={handleStop}
-                aria-label="Stop generating"
-                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-all duration-150"
-              >
-                <Square className="w-3.5 h-3.5 fill-current" />
-              </button>
-            ) : hasDraft ? (
-              <button
-                type="button"
-                onClick={handleSend}
-                aria-label="Send message"
-                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.3)] active:scale-95 transition-all duration-150"
-              >
-                <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
-              </button>
-            ) : voiceChatEnabled ? (
-              <button
-                type="button"
-                onClick={handleOpenVoiceChat}
-                aria-label="Start live voice chat"
-                title="Live Voice (Auto language)"
-                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.32)] active:scale-95 transition-all duration-150"
-              >
-                <AudioLines className="w-[20px] h-[20px] stroke-[2.1]" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSend}
-                disabled
-                aria-label="Send message"
-                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#A3BCF7] dark:bg-[#2F4B85] text-white/95 transition-all duration-150 disabled:cursor-default"
-              >
-                <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
-              </button>
-            )}
+            {/* Rightmost Circular Primary Action: Smooth animated swap between Stop / Send / Live Voice */}
+            <AnimatePresence mode="popLayout" initial={false}>
+              {isStreaming ? (
+                <motion.button
+                  key="action-stop"
+                  variants={composerActionVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  type="button"
+                  onClick={handleStop}
+                  aria-label="Stop generating"
+                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-opacity duration-150"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </motion.button>
+              ) : hasDraft ? (
+                <motion.button
+                  key="action-send"
+                  variants={composerActionVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  type="button"
+                  onClick={handleSend}
+                  aria-label="Send message"
+                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.3)] active:scale-95 transition-colors duration-150"
+                >
+                  <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
+                </motion.button>
+              ) : voiceChatEnabled ? (
+                <motion.button
+                  key="action-voice"
+                  variants={composerActionVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  type="button"
+                  onClick={handleOpenVoiceChat}
+                  aria-label="Start live voice chat"
+                  title="Live Voice (Auto language)"
+                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.32)] active:scale-95 transition-colors duration-150"
+                >
+                  <AudioLines className="w-[20px] h-[20px] stroke-[2.1]" />
+                </motion.button>
+              ) : (
+                <motion.button
+                  key="action-disabled"
+                  variants={composerActionVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  type="button"
+                  onClick={handleSend}
+                  disabled
+                  aria-label="Send message"
+                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#A3BCF7] dark:bg-[#2F4B85] text-white/95 transition-colors duration-150 disabled:cursor-default"
+                >
+                  <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
+                </motion.button>
+              )}
+            </AnimatePresence>
           </>
         )}
       </div>
@@ -1337,22 +1464,22 @@ export function ChatInterface({
       {/* Clean Minimal Top Bar permanently pinned at the top of the locked app shell */}
       <header
         data-testid="chat-header"
-        className={`shrink-0 z-20 min-h-[56px] sm:min-h-[60px] px-3 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2 bg-white/95 dark:bg-[#212121]/95 backdrop-blur-md transition-colors ${
+        className={`shrink-0 z-20 min-h-[54px] sm:min-h-[56px] px-3 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2 bg-white/95 dark:bg-[#212121]/95 backdrop-blur-md transition-colors ${
           !isEmpty
             ? 'border-b border-[#EFEFEF] dark:border-[#2E2E2E]'
             : 'border-b border-transparent'
         }`}
       >
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
-          {/* Mobile circular two-line menu button matching Screenshots 1 & 2 */}
+          {/* Mobile circular two-line menu button */}
           <button
             type="button"
             onClick={onOpenMobileMenu}
             aria-label="Open navigation menu"
-            className="lg:hidden w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
+            className="lg:hidden w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
           >
             <svg
-              className="w-[18px] h-[18px]"
+              className="w-[17px] h-[17px]"
               viewBox="0 0 20 20"
               fill="none"
               stroke="currentColor"
@@ -1371,9 +1498,9 @@ export function ChatInterface({
               type="button"
               onClick={onOpenSidebar}
               aria-label="Expand sidebar"
-              className="hidden lg:inline-flex w-10 h-10 rounded-full text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] items-center justify-center transition-colors shrink-0"
+              className="hidden lg:inline-flex w-9 h-9 rounded-full text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] items-center justify-center transition-colors shrink-0"
             >
-              <PanelLeft className="w-5 h-5" />
+              <PanelLeft className="w-[18px] h-[18px]" />
             </button>
           )}
 
@@ -1395,7 +1522,7 @@ export function ChatInterface({
             <button
               type="button"
               onClick={onOpenUpgrade}
-              className="inline-flex items-center gap-1 h-9 px-2.5 sm:px-3.5 rounded-full bg-[#EBF3FF] hover:bg-[#DCEBFF] dark:bg-[#1E314F] dark:hover:bg-[#253C60] text-[#2563EB] dark:text-[#7AB3FF] text-[12.5px] sm:text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 active:scale-[0.98]"
+              className="inline-flex items-center gap-1 h-8 px-2.5 sm:px-3 rounded-full bg-[#EBF3FF] hover:bg-[#DCEBFF] dark:bg-[#1E314F] dark:hover:bg-[#253C60] text-[#2563EB] dark:text-[#7AB3FF] text-[12px] sm:text-[12.5px] font-semibold transition-colors whitespace-nowrap shrink-0 active:scale-[0.98]"
             >
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
               <span>Get Plus</span>
@@ -1410,14 +1537,14 @@ export function ChatInterface({
               <button
                 type="button"
                 onClick={() => onOpenAuth('login')}
-                className="h-10 px-5 rounded-full text-[14px] font-medium bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] active:scale-[0.98] transition-all whitespace-nowrap"
+                className="h-9 px-4 rounded-full text-[13.5px] font-medium bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] active:scale-[0.98] transition-all whitespace-nowrap"
               >
                 Log in
               </button>
               <button
                 type="button"
                 onClick={() => onOpenAuth('register')}
-                className="hidden sm:inline-flex h-10 px-4 items-center rounded-full text-[14px] font-medium border border-[#D9D9D9] dark:border-[#424242] bg-white dark:bg-transparent text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors whitespace-nowrap"
+                className="hidden sm:inline-flex h-9 px-3.5 items-center rounded-full text-[13.5px] font-medium border border-[#D9D9D9] dark:border-[#424242] bg-white dark:bg-transparent text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors whitespace-nowrap"
               >
                 Sign up for free
               </button>
@@ -1434,7 +1561,7 @@ export function ChatInterface({
                   aria-label={
                     conversation.isSaved ? 'Remove from saved conversations' : 'Save conversation'
                   }
-                  className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     conversation.isSaved
                       ? 'border-[#0D0D0D] dark:border-white text-[#0D0D0D] dark:text-white bg-[#F4F4F4] dark:bg-[#2F2F2F]'
                       : 'border-[#E5E5E5] dark:border-[#3A3A3A] text-[#5C5C5C] dark:text-[#D4D4D8] hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
@@ -1450,9 +1577,9 @@ export function ChatInterface({
                   onClick={onNewChat}
                   aria-label="New chat"
                   title="New chat"
-                  className="w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
+                  className="w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
                 >
-                  <SquarePen className="w-[18px] h-[18px] stroke-[1.9]" />
+                  <SquarePen className="w-[17px] h-[17px] stroke-[1.9]" />
                 </button>
               )}
             </>
@@ -1578,8 +1705,8 @@ export function ChatInterface({
               </p>
             )}
             <h1
-              className={`font-display text-[25px] sm:text-[32px] font-medium sm:font-semibold tracking-tight text-[#0D0D0D] dark:text-white text-center text-balance ${
-                !isGuest && mode === 'chat' ? 'hidden lg:block lg:mb-7' : 'mb-4 lg:mb-7'
+              className={`font-display text-[23px] sm:text-[28px] lg:text-[30px] font-semibold tracking-[-0.02em] leading-tight text-[#0D0D0D] dark:text-white text-center text-balance ${
+                !isGuest && mode === 'chat' ? 'hidden lg:block lg:mb-6' : 'mb-4 lg:mb-6'
               }`}
             >
               {modeMeta.heading}
@@ -1606,36 +1733,36 @@ export function ChatInterface({
             )}
           </div>
 
-          {/* Mobile Post-Login Clean Unboxed Quick Actions docked above composer (Screenshot 2) */}
+          {/* Mobile Post-Login Clean Unboxed Quick Actions docked above composer */}
           {!isGuest && mode === 'chat' && (
             <div
               data-testid="mobile-quick-shortcuts"
-              className="lg:hidden w-full max-w-3xl mx-auto mb-3.5 px-1.5 flex flex-col items-start gap-2.5"
+              className="lg:hidden w-full max-w-3xl mx-auto mb-3 px-1.5 flex flex-col items-start gap-2"
             >
               {imageStudioEnabled && (
                 <button
                   type="button"
                   onClick={() => onNavigateSection?.('images')}
-                  className="w-fit max-w-full inline-flex items-center gap-3.5 px-2 py-1.5 rounded-xl text-[15px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+                  className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
                 >
-                  <ImageIcon className="w-[20px] h-[20px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                  <ImageIcon className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
                   <span>Create an image</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => onNavigateSection?.('writing')}
-                className="w-fit max-w-full inline-flex items-center gap-3.5 px-2 py-1.5 rounded-xl text-[15px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
               >
-                <Pencil className="w-[19px] h-[19px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <Pencil className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
                 <span>Write or edit</span>
               </button>
               <button
                 type="button"
                 onClick={() => onNavigateSection?.('coding')}
-                className="w-fit max-w-full inline-flex items-center gap-3.5 px-2 py-1.5 rounded-xl text-[15px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
               >
-                <Code2 className="w-[19px] h-[19px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <Code2 className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
                 <span>Help with code</span>
               </button>
             </div>
@@ -1645,22 +1772,28 @@ export function ChatInterface({
           <div className="zelora-safe-bottom shrink-0 w-full max-w-3xl mx-auto pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-0">
             {composerElement}
 
-            {/* Subtle Desktop Quick Starters */}
-            <div className="hidden lg:flex mt-5 flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto">
+            {/* Subtle Desktop Quick Starters with crisp staggered reveal */}
+            <motion.div
+              variants={staggerContainerVariants}
+              initial="initial"
+              animate="animate"
+              className="hidden lg:flex mt-5 flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto"
+            >
               {QUICK_STARTERS[mode].map((starter) => (
-                <button
+                <motion.button
                   key={starter.label}
+                  variants={staggerItemVariants}
                   type="button"
                   onClick={() => {
                     setInput(starter.prompt);
                     textareaRef.current?.focus();
                   }}
-                  className="px-3.5 py-1.5 rounded-full border border-[#E5E5E5] dark:border-[#383838] bg-white dark:bg-[#262626] text-xs font-medium text-[#404040] dark:text-[#D4D4D8] hover:border-[#BDBDBD] dark:hover:border-[#525252] hover:bg-[#F7F7F7] dark:hover:bg-[#303030] active:scale-[0.98] transition-all duration-150"
+                  className="px-3.5 py-1.5 rounded-full border border-[#E5E5E5] dark:border-[#383838] bg-white dark:bg-[#262626] text-xs font-medium text-[#404040] dark:text-[#D4D4D8] hover:border-[#BDBDBD] dark:hover:border-[#525252] hover:bg-[#F7F7F7] dark:hover:bg-[#303030] hover:-translate-y-[1px] active:scale-[0.98] transition-all duration-150"
                 >
                   {starter.label}
-                </button>
+                </motion.button>
               ))}
-            </div>
+            </motion.div>
 
             {mode === 'file' && (
               <div className="mt-3 flex justify-center">
@@ -1685,150 +1818,60 @@ export function ChatInterface({
           >
             <div className="w-full max-w-3xl min-w-0 mx-auto space-y-5 sm:space-y-6">
               {messages.map((msg, idx) => {
-                const isUser = msg.role === 'user';
-                const isLastAssistant = !isUser && idx === messages.length - 1;
+                const isLastAssistant = msg.role !== 'user' && idx === messages.length - 1;
+                const isEditingThis = editingMessageId === msg.id;
                 return (
-                  <motion.article
+                  <ChatMessageRow
                     key={msg.id}
-                    variants={messageItemVariants}
-                    initial="initial"
-                    animate="animate"
-                    className={
-                      isUser
-                        ? 'flex flex-col items-end min-w-0 max-w-full group'
-                        : 'w-full min-w-0 max-w-full group'
-                    }
-                  >
-                    {isUser ? (
-                      <>
-                        {msg.attachments && msg.attachments.length > 0 && (
-                          <div className="mb-2 flex flex-wrap justify-end gap-2">
-                            {msg.attachments.map((att) => (
-                              <div
-                                key={att.id}
-                                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E5E5] dark:border-[#383838] bg-[#F7F7F7] dark:bg-[#2A2A2A] px-2.5 py-1 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]"
-                              >
-                                {att.kind === 'image' ? (
-                                  <ImageIcon className="w-3.5 h-3.5 text-[#4F6BFF]" />
-                                ) : (
-                                  <FileText className="w-3.5 h-3.5 text-[#7C5CFF]" />
-                                )}
-                                <span className="max-w-[180px] truncate">{att.name}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        {editingMessageId === msg.id ? (
-                          <div className="w-full max-w-[85%] rounded-3xl border border-[#D9D9D9] dark:border-[#424242] bg-[#F9F9F9] dark:bg-[#2A2A2A] p-3.5 space-y-2.5">
-                            <textarea
-                              value={editDraft}
-                              onChange={(e) => setEditDraft(e.target.value)}
-                              rows={3}
-                              aria-label="Edit message content"
-                              className="w-full bg-transparent text-[16px] sm:text-[15px] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none resize-none"
-                            />
-                            <div className="flex items-center justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setEditingMessageId(null)}
-                                className="px-3 py-1.5 rounded-full text-xs text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#EAEAEA] dark:hover:bg-[#383838]"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleSaveEdit(msg)}
-                                className="px-3.5 py-1.5 rounded-full text-xs font-medium bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]"
-                              >
-                                Send
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="max-w-[88%] sm:max-w-[80%] min-w-0 rounded-3xl bg-[#EFF4FF] dark:bg-[#2F2F2F] px-4 sm:px-5 py-3 text-[15px] leading-relaxed text-[#0D0D0D] dark:text-[#ECECEC] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                              {msg.content}
-                            </div>
-                            <div className="mt-1 flex items-center gap-1 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-                              <button
-                                type="button"
-                                onClick={() => handleCopyMessage(msg)}
-                                aria-label="Copy message"
-                                className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
-                              >
-                                {copiedId === msg.id ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                              {!isGuest && !isStreaming && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingMessageId(msg.id);
-                                    setEditDraft(msg.content);
-                                  }}
-                                  aria-label="Edit message"
-                                  className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          </>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        <div className="w-full min-w-0 max-w-full text-[15px] leading-7 text-[#0D0D0D] dark:text-[#ECECEC]">
-                          <MarkdownRenderer content={msg.content} />
-                        </div>
-
-                        <div className="mt-2 flex items-center gap-1 text-[#737373] dark:text-[#9A9A9A]">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyMessage(msg)}
-                            aria-label="Copy response"
-                            className="p-1.5 rounded-lg hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
-                          >
-                            {copiedId === msg.id ? (
-                              <Check className="w-4 h-4 text-emerald-600" />
-                            ) : (
-                              <Copy className="w-4 h-4" />
-                            )}
-                          </button>
-
-                          {isLastAssistant && !isStreaming && (
-                            <button
-                              type="button"
-                              onClick={handleRegenerate}
-                              aria-label="Regenerate response"
-                              className="p-1.5 rounded-lg hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] transition-colors"
-                            >
-                              <RefreshCw className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </motion.article>
+                    msg={msg}
+                    isLastAssistant={isLastAssistant}
+                    isGuest={isGuest}
+                    isStreaming={isStreaming}
+                    isCopied={copiedId === msg.id}
+                    isEditing={isEditingThis}
+                    editDraft={isEditingThis ? editDraft : ''}
+                    onEditDraftChange={setEditDraft}
+                    onStartEdit={handleStartEditMessage}
+                    onCancelEdit={handleCancelEditMessage}
+                    onSaveEdit={stableSaveEdit}
+                    onCopy={handleCopyMessage}
+                    onRegenerate={stableRegenerate}
+                  />
                 );
               })}
 
               {isStreaming && (
                 <article className="w-full min-w-0 max-w-full">
-                  {streamingText ? (
-                    <div className="w-full min-w-0 max-w-full text-[15px] leading-7 text-[#0D0D0D] dark:text-[#ECECEC]">
-                      <MarkdownRenderer content={streamingText} />
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5 max-w-md py-2 animate-pulse">
-                      <div className="h-3.5 rounded-full bg-[#ECECEC] dark:bg-[#323232] w-3/4" />
-                      <div className="h-3.5 rounded-full bg-[#ECECEC] dark:bg-[#323232] w-1/2" />
-                    </div>
-                  )}
+                  <AnimatePresence mode="wait" initial={false}>
+                    {streamingText ? (
+                      <motion.div
+                        key="streaming-content"
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                        className="w-full min-w-0 max-w-full"
+                      >
+                        <div className="w-full min-w-0 max-w-full text-[14.5px] sm:text-[15px] leading-[1.65] text-[#0D0D0D] dark:text-[#ECECEC]">
+                          <MarkdownRenderer content={streamingText} />
+                        </div>
+                        <ThinkingStatusIndicator
+                          mode={mode}
+                          prompt={thinkingContext.prompt}
+                          hasAttachments={thinkingContext.hasAttachments}
+                          isRegenerating={thinkingContext.isRegenerating}
+                          isStreamingTokens
+                        />
+                      </motion.div>
+                    ) : (
+                      <ThinkingStatusIndicator
+                        key="waiting-status"
+                        mode={mode}
+                        prompt={thinkingContext.prompt}
+                        hasAttachments={thinkingContext.hasAttachments}
+                        isRegenerating={thinkingContext.isRegenerating}
+                      />
+                    )}
+                  </AnimatePresence>
                 </article>
               )}
 

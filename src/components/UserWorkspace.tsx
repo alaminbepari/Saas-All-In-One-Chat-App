@@ -46,6 +46,10 @@ import type {
   WorkspaceMode,
 } from '../../shared/types';
 import { GUEST_FREE_CHAT_LIMIT, isPremiumSubscription } from '../../shared/billingLogic';
+import {
+  parseAndroidLaunchIntent,
+  stripAndroidLaunchParams,
+} from '../../shared/twaUtils';
 import { api } from '../lib/api';
 import {
   pageRouteVariants,
@@ -135,17 +139,13 @@ export function UserWorkspace({
 
   const [section, setSection] = useState<WorkspaceSection>(() => {
     if (typeof window === 'undefined') return 'chat';
-    const viewParam = new URLSearchParams(window.location.search).get('view');
-    if (
-      viewParam === 'images' ||
-      viewParam === 'videos' ||
-      viewParam === 'writing' ||
-      viewParam === 'coding' ||
-      viewParam === 'settings'
-    ) {
-      return viewParam;
-    }
-    return 'chat';
+    const intent = parseAndroidLaunchIntent(window.location.search);
+    if (intent.sharedDraft) return 'chat';
+    return intent.view ?? 'chat';
+  });
+  const [sharedDraft, setSharedDraft] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return parseAndroidLaunchIntent(window.location.search).sharedDraft;
   });
   const [models, setModels] = useState<AIModelRecord[]>([]);
   const [publicPlans, setPublicPlans] = useState<SubscriptionPlanRecord[]>([]);
@@ -320,6 +320,14 @@ export function UserWorkspace({
     }
   }, [userId, userDefaultModelId]);
 
+  // Clean up consumed Android TWA shortcut / Share Target query params from URL
+  useEffect(() => {
+    const intent = parseAndroidLaunchIntent(window.location.search);
+    if (!intent.hasIntent) return;
+    const cleanUrl = stripAndroidLaunchParams(window.location.href);
+    window.history.replaceState({}, '', cleanUrl);
+  }, []);
+
   // Redirect away from any studio section disabled via Admin kill-switches
   useEffect(() => {
     if (section === 'images' && !canUseImages) setSection('chat');
@@ -328,12 +336,12 @@ export function UserWorkspace({
   }, [section, canUseImages, canUseVideos, canUseFiles]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
     const timer = setTimeout(() => {
       void loadConversations(searchQuery, activeProjectId);
     }, 160);
     return () => clearTimeout(timer);
-  }, [searchQuery, activeProjectId, loadConversations, user]);
+  }, [searchQuery, activeProjectId, loadConversations, userId]);
 
   // Global UX shortcuts: Escape closes menus/drawers, Cmd/Ctrl+K toggles search
   useEffect(() => {
@@ -594,7 +602,7 @@ export function UserWorkspace({
     return (
       <div
         key={conv.id}
-        className={`group flex items-center gap-1 rounded-xl px-3.5 min-h-[46px] py-2 text-[15.5px] transition-colors ${
+        className={`group flex items-center gap-1 rounded-xl px-3 min-h-[40px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] leading-snug transition-colors ${
           isSelected
             ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
             : 'text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
@@ -619,10 +627,10 @@ export function UserWorkspace({
             <button
               type="button"
               onClick={() => void openConversation(conv.id)}
-              className="flex-1 min-w-0 flex items-center gap-3.5 text-left py-0.5"
+              className="flex-1 min-w-0 flex items-center gap-3 text-left py-0.5"
             >
               {showBubbleIcon && (
-                <MessageCircle className="w-[19px] h-[19px] shrink-0 text-[#0D0D0D] dark:text-[#ECECEC] stroke-[1.85]" />
+                <MessageCircle className="w-[17px] h-[17px] shrink-0 text-[#0D0D0D] dark:text-[#ECECEC] stroke-[1.8]" />
               )}
               <span className="truncate">{conv.title}</span>
             </button>
@@ -679,7 +687,7 @@ export function UserWorkspace({
       key={id}
       type="button"
       onClick={onClick}
-      className={`w-full min-h-[48px] flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-[16px] transition-all duration-150 active:scale-[0.985] whitespace-nowrap ${
+      className={`w-full min-h-[42px] lg:min-h-[38px] flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[14.5px] lg:text-[14px] leading-snug transition-all duration-150 active:scale-[0.985] whitespace-nowrap ${
         active
           ? 'bg-[#F2F2F2] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
           : locked
@@ -687,9 +695,9 @@ export function UserWorkspace({
           : 'text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#262626]'
       }`}
     >
-      <span className="flex items-center gap-4 min-w-0">
+      <span className="flex items-center gap-3.5 min-w-0">
         <Icon
-          className={`w-[21px] h-[21px] shrink-0 stroke-[1.85] ${
+          className={`w-[18px] h-[18px] shrink-0 stroke-[1.8] ${
             locked
               ? 'text-[#8E8E93] dark:text-[#71717A]'
               : 'text-[#0D0D0D] dark:text-[#ECECEC]'
@@ -704,15 +712,15 @@ export function UserWorkspace({
   const isFreshNewChatActive = section === 'chat' && !activeConversation && !activeProjectId;
 
   const sidebarContent = isGuest ? (
-    /* Pre-Login Clean Minimal Drawer / Sidebar matching Screenshot 5 */
+    /* Pre-Login Clean Minimal Drawer / Sidebar */
     <div className="flex flex-col h-full bg-white lg:bg-[#F9F9F9] dark:bg-[#171717] lg:border-r lg:border-[#EBEBEB] lg:dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
-      <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] lg:pt-3 pb-2.5 flex items-center justify-between gap-2 border-b border-[#EFEFEF] dark:border-[#262626] shrink-0">
+      <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] lg:pt-2.5 pb-2 flex items-center justify-between gap-2 border-b border-[#EFEFEF] dark:border-[#262626] shrink-0">
         <button
           type="button"
           onClick={() => handleNewChat('chat')}
-          className="flex-1 min-h-[44px] flex items-center gap-3.5 text-[16px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
+          className="flex-1 min-h-[40px] flex items-center gap-3 text-[14.5px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
         >
-          <SquarePen className="w-[19px] h-[19px] stroke-[1.85] shrink-0" />
+          <SquarePen className="w-[18px] h-[18px] stroke-[1.8] shrink-0" />
           <span>New chat</span>
         </button>
 
@@ -720,16 +728,16 @@ export function UserWorkspace({
           type="button"
           onClick={() => setSidebarOpen(false)}
           aria-label="Collapse sidebar"
-          className="hidden lg:inline-flex w-9 h-9 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors shrink-0"
+          className="hidden lg:inline-flex w-8 h-8 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors shrink-0"
         >
-          <PanelLeft className="w-[18px] h-[18px]" />
+          <PanelLeft className="w-[17px] h-[17px]" />
         </button>
       </div>
 
       <nav
         aria-label="Guest navigation"
         data-testid="sidebar-scroll-container"
-        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-3 py-3 space-y-0.5"
+        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 py-2.5 space-y-0.5"
       >
         {onOpenLegal && (
           <button
@@ -738,7 +746,7 @@ export function UserWorkspace({
               setMobileMenuOpen(false);
               onOpenLegal('terms');
             }}
-            className="w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
+            className="w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
           >
             Terms
           </button>
@@ -750,7 +758,7 @@ export function UserWorkspace({
               setMobileMenuOpen(false);
               onOpenLegal('privacy');
             }}
-            className="w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
+            className="w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
           >
             Privacy
           </button>
@@ -758,7 +766,7 @@ export function UserWorkspace({
         <button
           type="button"
           onClick={() => handleSelectNav('settings')}
-          className={`w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] transition-colors ${
+          className={`w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] transition-colors ${
             section === 'settings'
               ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
               : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626]'
@@ -769,7 +777,7 @@ export function UserWorkspace({
         <button
           type="button"
           onClick={() => handleSelectNav('subscription')}
-          className={`w-full min-h-[46px] px-3 rounded-xl text-left text-[15.5px] transition-colors ${
+          className={`w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] transition-colors ${
             section === 'subscription'
               ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
               : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626]'
@@ -780,8 +788,8 @@ export function UserWorkspace({
       </nav>
 
       {/* Bottom Sticky Pre-Login CTA Block */}
-      <div className="px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 shrink-0">
-        <p className="text-[14.5px] leading-[1.45] text-[#5C5C5C] dark:text-[#A1A1AA]">
+      <div className="px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-3 shrink-0">
+        <p className="text-[13px] leading-[1.45] text-[#5C5C5C] dark:text-[#A1A1AA]">
           Save your chat history, share chats, and personalize your experience.
         </p>
         <button
@@ -790,7 +798,7 @@ export function UserWorkspace({
             setMobileMenuOpen(false);
             onOpenAuth('login');
           }}
-          className="w-full h-12 px-5 rounded-full bg-[#0D0D0D] hover:bg-[#242424] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] text-[15px] font-semibold text-white active:scale-[0.985] transition-all"
+          className="w-full h-11 px-4 rounded-full bg-[#0D0D0D] hover:bg-[#242424] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] text-[14px] font-semibold text-white active:scale-[0.985] transition-all"
         >
           Log in or sign up
         </button>
@@ -798,15 +806,15 @@ export function UserWorkspace({
       </div>
     </div>
   ) : (
-    /* Post-Login Clean Drawer / Sidebar matching Screenshot 4 */
+    /* Post-Login Clean Drawer / Sidebar matching ChatGPT mobile proportions */
     <div className="relative flex flex-col h-full bg-white lg:bg-[#F9F9F9] dark:bg-[#171717] lg:border-r lg:border-[#EBEBEB] lg:dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
       {/* Top Sidebar Bar: Brand + Floating Circular Search + Desktop Collapse */}
       <div className="pt-[env(safe-area-inset-top)] lg:pt-0 shrink-0">
-        <div className="h-[68px] px-5 flex items-center justify-between gap-2">
+        <div className="h-[58px] px-4 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => handleNewChat('chat')}
-            className="font-display text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
+            className="font-display text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
           >
             {siteName}
           </button>
@@ -816,22 +824,22 @@ export function UserWorkspace({
               type="button"
               onClick={() => setSearchOpen((prev) => !prev)}
               aria-label="Search chats"
-              className={`w-11 h-11 rounded-full inline-flex items-center justify-center transition-all active:scale-95 ${
+              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full inline-flex items-center justify-center transition-all active:scale-95 ${
                 searchOpen
                   ? 'bg-[#EFEFEF] dark:bg-[#2E2E2E] text-[#0D0D0D] dark:text-white'
-                  : 'bg-white dark:bg-[#252525] border border-black/[0.04] dark:border-white/[0.08] shadow-[0_2px_10px_rgba(0,0,0,0.07)] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#303030]'
+                  : 'bg-white dark:bg-[#252525] border border-black/[0.05] dark:border-white/[0.08] shadow-[0_2px_8px_rgba(0,0,0,0.06)] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#303030]'
               }`}
             >
-              <Search className="w-[20px] h-[20px] stroke-[2]" />
+              <Search className="w-[18px] h-[18px] stroke-[2]" />
             </button>
 
             <button
               type="button"
               onClick={() => setSidebarOpen(false)}
               aria-label="Collapse sidebar"
-              className="hidden lg:inline-flex w-9 h-9 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+              className="hidden lg:inline-flex w-8 h-8 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
             >
-              <PanelLeft className="w-[18px] h-[18px]" />
+              <PanelLeft className="w-[17px] h-[17px]" />
             </button>
           </div>
         </div>
@@ -861,7 +869,7 @@ export function UserWorkspace({
       {/* Scrollable Navigation + Projects + Pinned + Chats */}
       <div
         data-testid="sidebar-scroll-container"
-        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-28"
+        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-24"
       >
         <nav aria-label="Workspace navigation" className="space-y-0.5 pt-0.5">
           {canUseImages &&
@@ -926,9 +934,9 @@ export function UserWorkspace({
         </nav>
 
         {/* Projects Section */}
-        <div className="mt-5">
-          <div className="px-3.5 pb-1.5 flex items-center justify-between">
-            <span className="text-[14px] font-normal text-[#4A4A4A] dark:text-[#A1A1AA]">
+        <div className="mt-4">
+          <div className="px-3 pb-1 flex items-center justify-between">
+            <span className="text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
               Projects
             </span>
             <button
@@ -956,7 +964,7 @@ export function UserWorkspace({
                 }}
                 placeholder="Project name..."
                 aria-label="New project name"
-                className="w-full px-3 py-2 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
+                className="w-full px-3 py-1.5 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
               />
             </form>
           )}
@@ -968,7 +976,7 @@ export function UserWorkspace({
                 return (
                   <div
                     key={proj.id}
-                    className={`group flex items-center gap-1 rounded-xl px-3 min-h-[42px] py-1.5 text-[14.5px] transition-colors ${
+                    className={`group flex items-center gap-1 rounded-xl px-3 min-h-[38px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] transition-colors ${
                       isSelected
                         ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
                         : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
@@ -988,7 +996,7 @@ export function UserWorkspace({
                       }}
                       className="flex-1 min-w-0 flex items-center gap-3 text-left"
                     >
-                      <Folder className="w-[18px] h-[18px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
+                      <Folder className="w-[17px] h-[17px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
                       <span className="truncate">{proj.name}</span>
                     </button>
                     <button
@@ -1007,9 +1015,9 @@ export function UserWorkspace({
             <button
               type="button"
               onClick={() => setCreatingProject(true)}
-              className="w-full min-h-[42px] flex items-center gap-3.5 px-3 py-2 rounded-xl text-[14.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
+              className="w-full min-h-[38px] lg:min-h-[36px] flex items-center gap-3 px-3 py-1.5 rounded-xl text-[14px] lg:text-[13.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
             >
-              <Folder className="w-[18px] h-[18px] shrink-0 stroke-[1.75]" />
+              <Folder className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
               <span>New project</span>
             </button>
           )}
@@ -1017,8 +1025,8 @@ export function UserWorkspace({
 
         {/* Pinned Section with chat-bubble icons matching reference */}
         {pinnedConversations.length > 0 && (
-          <div className="mt-6">
-            <p className="px-3.5 pb-1.5 text-[14px] font-normal text-[#4A4A4A] dark:text-[#A1A1AA]">
+          <div className="mt-5">
+            <p className="px-3 pb-1 text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
               Pinned
             </p>
             <div className="space-y-0.5">
@@ -1028,9 +1036,9 @@ export function UserWorkspace({
         )}
 
         {/* Chats Section matching reference */}
-        <div className="mt-6">
-          <div className="px-3.5 pb-1.5 flex items-center justify-between">
-            <span className="text-[14px] font-normal text-[#4A4A4A] dark:text-[#A1A1AA]">
+        <div className="mt-5">
+          <div className="px-3 pb-1 flex items-center justify-between">
+            <span className="text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
               {activeProject ? `Chats in ${activeProject.name}` : 'Chats'}
             </span>
             {activeProject && (
@@ -1049,14 +1057,14 @@ export function UserWorkspace({
               {recentConversations.map((conv) => renderConversationRow(conv, false))}
             </div>
           ) : (
-            <p className="px-3.5 py-1 text-xs text-[#8E8E93]">No recent chats yet</p>
+            <p className="px-3 py-1 text-xs text-[#8E8E93]">No recent chats yet</p>
           )}
         </div>
       </div>
 
-      {/* Bottom Floating Bar matching reference: soft bottom fade + Royal-Blue Chat Pill + Circular Teal Avatar */}
-      <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-5 pt-14 pb-[max(1rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-white via-white/95 via-60% to-transparent lg:from-[#F9F9F9] lg:via-[#F9F9F9]/95 dark:from-[#171717] dark:via-[#171717]/95">
-        <div className="pointer-events-auto relative flex items-center justify-between gap-3">
+      {/* Bottom Floating Bar: soft bottom fade + matched-height compact Royal-Blue Chat Pill & Circular Avatar */}
+      <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-4 pt-10 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-white via-white/95 via-60% to-transparent lg:from-[#F9F9F9] lg:via-[#F9F9F9]/95 dark:from-[#171717] dark:via-[#171717]/95">
+        <div className="pointer-events-auto relative flex items-center justify-between gap-2.5">
           {/* Upward Account Popover Menu */}
           <AnimatePresence>
             {accountMenuOpen && (
@@ -1177,22 +1185,24 @@ export function UserWorkspace({
             )}
           </AnimatePresence>
 
-          {/* Left: Electric Royal Blue Floating "Chat" Pill */}
+          {/* Left: Compact Electric Royal Blue Floating "Chat" Pill (height matched 1:1 with Profile icon) */}
           <button
             type="button"
+            data-testid="sidebar-chat-cta"
             onClick={() => handleNewChat('chat')}
             aria-label="New chat"
-            className={`h-[50px] px-6 rounded-full inline-flex items-center gap-2.5 text-[15.5px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] shadow-[0_6px_20px_rgba(37,99,235,0.34)] active:scale-[0.97] transition-all ${
+            className={`h-[44px] lg:h-[42px] px-4 rounded-full inline-flex items-center justify-center gap-2 text-[14px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] shadow-[0_4px_14px_rgba(37,99,235,0.32)] active:scale-[0.97] transition-all shrink-0 whitespace-nowrap ${
               isFreshNewChatActive ? 'ring-2 ring-[#2563EB]/25' : ''
             }`}
           >
-            <SquarePen className="w-[19px] h-[19px] stroke-[2]" />
+            <SquarePen className="w-[16px] h-[16px] stroke-[2.1] shrink-0" />
             <span>Chat</span>
           </button>
 
-          {/* Right: Floating Circular User Initials Avatar */}
+          {/* Right: Floating Circular User Initials Avatar (height matched 1:1 with Chat button) */}
           <button
             type="button"
+            data-testid="sidebar-profile-btn"
             onClick={() => {
               if (!accountMenuOpen && document.activeElement instanceof HTMLElement) {
                 document.activeElement.blur();
@@ -1201,9 +1211,9 @@ export function UserWorkspace({
             }}
             aria-label={`Account menu for ${user.name}`}
             aria-expanded={accountMenuOpen}
-            className="w-[50px] h-[50px] rounded-full bg-white dark:bg-[#262626] border border-black/[0.04] dark:border-white/[0.08] shadow-[0_3px_14px_rgba(0,0,0,0.10)] inline-flex items-center justify-center active:scale-95 transition-transform shrink-0"
+            className="w-[44px] h-[44px] lg:w-[42px] lg:h-[42px] rounded-full bg-white dark:bg-[#262626] border border-black/[0.06] dark:border-white/[0.1] shadow-[0_3px_12px_rgba(0,0,0,0.09)] inline-flex items-center justify-center active:scale-95 transition-transform shrink-0"
           >
-            <span className="w-[38px] h-[38px] rounded-full bg-[#10A37F] text-white text-[13px] font-semibold flex items-center justify-center">
+            <span className="w-[34px] h-[34px] lg:w-[32px] lg:h-[32px] rounded-full bg-[#10A37F] text-white text-[12px] font-semibold tracking-tight flex items-center justify-center">
               {getInitials(user.name)}
             </span>
           </button>
@@ -1214,16 +1224,16 @@ export function UserWorkspace({
 
   // Clean unified header for secondary views (Images, Videos, Library, Explore, Plans, Settings)
   const secondaryHeader = (title: string) => (
-    <div className="shrink-0 h-[60px] px-3 sm:px-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] bg-white dark:bg-[#212121] flex items-center justify-between gap-3">
+    <div className="shrink-0 h-[54px] sm:h-[56px] px-3 sm:px-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] bg-white dark:bg-[#212121] flex items-center justify-between gap-3">
       <div className="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
           onClick={openMobileMenu}
           aria-label="Open navigation menu"
-          className="lg:hidden w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
+          className="lg:hidden w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
         >
           <svg
-            className="w-[18px] h-[18px]"
+            className="w-[17px] h-[17px]"
             viewBox="0 0 20 20"
             fill="none"
             stroke="currentColor"
@@ -1240,12 +1250,12 @@ export function UserWorkspace({
             type="button"
             onClick={() => setSidebarOpen(true)}
             aria-label="Expand sidebar"
-            className="hidden lg:inline-flex w-10 h-10 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] shrink-0"
+            className="hidden lg:inline-flex w-9 h-9 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] shrink-0"
           >
-            <PanelLeft className="w-5 h-5" />
+            <PanelLeft className="w-[18px] h-[18px]" />
           </button>
         )}
-        <span className="font-display text-[15px] sm:text-[16px] font-semibold text-[#0D0D0D] dark:text-white truncate">
+        <span className="font-display text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.01em] text-[#0D0D0D] dark:text-white truncate">
           {title}
         </span>
       </div>
@@ -1254,14 +1264,14 @@ export function UserWorkspace({
           <button
             type="button"
             onClick={() => onOpenAuth('login')}
-            className="h-9 px-4 rounded-full text-sm font-medium bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] whitespace-nowrap"
+            className="h-9 px-4 rounded-full text-[13.5px] font-medium bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] whitespace-nowrap"
           >
             Log in
           </button>
           <button
             type="button"
             onClick={() => onOpenAuth('register')}
-            className="hidden sm:inline-flex h-9 px-4 items-center rounded-full text-sm font-medium border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white whitespace-nowrap"
+            className="hidden sm:inline-flex h-9 px-3.5 items-center rounded-full text-[13.5px] font-medium border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white whitespace-nowrap"
           >
             Sign up for free
           </button>
@@ -1272,9 +1282,9 @@ export function UserWorkspace({
           onClick={() => handleNewChat('chat')}
           aria-label="New chat"
           title="New chat"
-          className="w-10 h-10 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
+          className="w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
         >
-          <SquarePen className="w-[18px] h-[18px] stroke-[1.9]" />
+          <SquarePen className="w-[17px] h-[17px] stroke-[1.9]" />
         </button>
       )}
     </div>
@@ -1285,10 +1295,21 @@ export function UserWorkspace({
       ref={workspaceRootRef}
       className="h-full w-full max-w-full pt-[env(safe-area-inset-top)] flex overflow-hidden bg-white dark:bg-[#212121] text-[#0D0D0D] dark:text-[#ECECEC]"
     >
-      {/* Collapsible Desktop Sidebar */}
-      {sidebarOpen && (
-        <aside className="hidden lg:block w-[260px] shrink-0 h-full">{sidebarContent}</aside>
-      )}
+      {/* Collapsible Desktop Sidebar with smooth GPU-accelerated slide transition */}
+      <AnimatePresence initial={false}>
+        {sidebarOpen && (
+          <motion.aside
+            key="desktop-sidebar"
+            initial={{ opacity: 0, x: -16 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -16 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="hidden lg:block w-[232px] shrink-0 h-full will-change-transform"
+          >
+            {sidebarContent}
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
       {/* Mobile Swipeable Drawer: slide right anywhere on canvas to open, slide left to close */}
       <MobileSwipeDrawer
@@ -1383,6 +1404,8 @@ export function UserWorkspace({
                   imageStudioEnabled={canUseImages}
                   videoStudioEnabled={canUseVideos}
                   guestChatEnabled={canUseGuestChat}
+                  initialDraft={sharedDraft}
+                  onInitialDraftConsumed={() => setSharedDraft(null)}
                 />
               )}
 
@@ -1427,10 +1450,10 @@ export function UserWorkspace({
                 <div className="max-w-4xl mx-auto">
                   <div className="pb-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <h1 className="font-display text-2xl font-bold text-[#0D0D0D] dark:text-white">
+                      <h1 className="font-display text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
                         Conversation Library
                       </h1>
-                      <p className="mt-1 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                      <p className="mt-1 text-[13.5px] text-[#6B6B6B] dark:text-[#A1A1AA]">
                         Browse, pin, bookmark, or resume past threads across all models.
                       </p>
                     </div>
@@ -1546,10 +1569,10 @@ export function UserWorkspace({
                 <div className="max-w-5xl mx-auto space-y-8">
                   <div className="flex flex-wrap items-end justify-between gap-4">
                     <div>
-                      <h1 className="font-display text-2xl font-bold tracking-tight text-[#0D0D0D] dark:text-white">
+                      <h1 className="font-display text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
                         Explore {siteName} Models &amp; Studios
                       </h1>
-                      <p className="mt-1 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                      <p className="mt-1 text-[13.5px] text-[#6B6B6B] dark:text-[#A1A1AA]">
                         Jump directly into chat, image synthesis, video rendering, or switch frontier AI models.
                       </p>
                     </div>
@@ -1661,7 +1684,7 @@ export function UserWorkspace({
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Usage & Credits')}
               <div className="flex-1 min-h-0">
-                <UsageCreditsView user={user} />
+                <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
               </div>
             </div>
           )}
@@ -1683,11 +1706,11 @@ export function UserWorkspace({
                 {secondaryHeader('Plans & Pricing')}
                 <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
                   <div className="max-w-5xl mx-auto">
-                    <div className="text-center max-w-xl mx-auto mb-10">
-                      <h1 className="font-display text-3xl font-bold tracking-tight text-[#0D0D0D] dark:text-white">
+                    <div className="text-center max-w-xl mx-auto mb-8">
+                      <h1 className="font-display text-[22px] sm:text-[26px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
                         Simple plans for every AI workflow
                       </h1>
-                      <p className="mt-2 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                      <p className="mt-2 text-[13.5px] sm:text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
                         Access Google Gemini 4 models, Image Studio, and Video Studio from one unified workspace.
                       </p>
                     </div>
@@ -1775,10 +1798,10 @@ export function UserWorkspace({
                 <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
                   <div className="max-w-xl mx-auto space-y-6">
                     <div>
-                      <h1 className="font-display text-2xl font-bold text-[#0D0D0D] dark:text-white">
+                      <h1 className="font-display text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
                         Workspace Settings
                       </h1>
-                      <p className="mt-1 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                      <p className="mt-1 text-[13.5px] text-[#6B6B6B] dark:text-[#A1A1AA]">
                         Customize your appearance or log in to manage your account and preferences.
                       </p>
                     </div>

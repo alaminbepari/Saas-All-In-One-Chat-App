@@ -1,7 +1,7 @@
 export type DrawerGestureAxis = 'undecided' | 'drawer' | 'vertical' | 'ignore';
 
-export const DRAWER_MAX_WIDTH_PX = 330;
-export const DRAWER_VIEWPORT_RATIO = 0.8;
+export const DRAWER_MAX_WIDTH_PX = 274;
+export const DRAWER_VIEWPORT_RATIO = 0.7;
 export const DRAWER_LOCK_THRESHOLD_PX = 10;
 export const DRAWER_OPEN_DISTANCE_RATIO = 0.28;
 export const DRAWER_CLOSE_DISTANCE_RATIO = 0.25;
@@ -9,7 +9,7 @@ export const DRAWER_FLICK_VELOCITY_PX_PER_MS = 0.32;
 export const DRAWER_FLICK_MIN_DISTANCE_PX = 22;
 
 /**
- * Computes the rendered mobile drawer width in CSS pixels matching `w-[80vw] max-w-[330px]`.
+ * Computes the rendered mobile drawer width in CSS pixels matching `w-[70vw] max-w-[274px]`.
  */
 export function getDrawerWidthPx(viewportWidth: number): number {
   if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) {

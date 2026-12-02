@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { BillingCycle, GatewayStatusInfo } from '../shared/types';
-import { getNextCycleDate } from '../shared/billingLogic';
+import { getNextCycleDate, verifyBkashExecutePayload } from '../shared/billingLogic';
 import { db } from './db';
 import { adjustCreditsAtomic } from './creditService';
 
@@ -96,8 +96,8 @@ export async function initiateGatewayCheckout(params: {
     const form = new URLSearchParams();
     form.set('mode', 'payment');
     form.set('customer_email', params.userEmail);
-    form.set('success_url', `${appUrl}/?checkout=success&payment_id=${paymentId}`);
-    form.set('cancel_url', `${appUrl}/?checkout=canceled&payment_id=${paymentId}`);
+    form.set('success_url', `${appUrl}/?checkout=success&gateway=stripe&payment_id=${paymentId}`);
+    form.set('cancel_url', `${appUrl}/?checkout=canceled&gateway=stripe&payment_id=${paymentId}`);
     form.set('line_items[0][price_data][currency]', 'usd');
     form.set('line_items[0][price_data][unit_amount]', String(Math.round(params.amountUsd * 100)));
     form.set(
@@ -171,9 +171,9 @@ export async function initiateGatewayCheckout(params: {
       total_amount: String(bdtAmount),
       currency: 'BDT',
       tran_id: paymentId,
-      success_url: `${appUrl}/api/payments/webhook/sslcommerz`,
-      fail_url: `${appUrl}/?checkout=failed&payment_id=${paymentId}`,
-      cancel_url: `${appUrl}/?checkout=canceled&payment_id=${paymentId}`,
+      success_url: `${appUrl}/api/payments/webhook/sslcommerz?redirect=1`,
+      fail_url: `${appUrl}/?checkout=failed&gateway=sslcommerz&payment_id=${paymentId}`,
+      cancel_url: `${appUrl}/?checkout=canceled&gateway=sslcommerz&payment_id=${paymentId}`,
       ipn_url: `${appUrl}/api/payments/webhook/sslcommerz`,
       product_name: `Zelora AI ${params.planName} (${params.billingCycle})`,
       product_category: 'SaaS',
@@ -384,3 +384,124 @@ export function activateVerifiedSubscriptionPayment(paymentId: string): boolean 
 
   return tx();
 }
+
+export async function executeAndVerifyBkashPayment(gatewayPaymentId: string): Promise<{
+  ok: boolean;
+  paymentId?: string;
+  error?: string;
+}> {
+  const cleanedGatewayId = gatewayPaymentId.trim();
+  if (!cleanedGatewayId) {
+    return { ok: false, error: 'Missing bKash paymentID.' };
+  }
+
+  const paymentRow = db
+    .prepare(
+      `SELECT id, amount_usd, metadata_json, status
+       FROM payments
+       WHERE gateway_session_id = ? AND gateway = 'bkash'`
+    )
+    .get(cleanedGatewayId) as
+    | { id: string; amount_usd: number; metadata_json: string | null; status: string }
+    | undefined;
+
+  if (!paymentRow) {
+    return { ok: false, error: 'bKash payment session not found.' };
+  }
+
+  if (paymentRow.status === 'verified') {
+    return { ok: true, paymentId: paymentRow.id };
+  }
+
+  if (
+    !process.env.BKASH_APP_KEY ||
+    !process.env.BKASH_APP_SECRET ||
+    !process.env.BKASH_USERNAME ||
+    !process.env.BKASH_PASSWORD
+  ) {
+    return { ok: false, paymentId: paymentRow.id, error: 'bKash credentials are not configured.' };
+  }
+
+  let expectedAmountBdt = Math.round(Number(paymentRow.amount_usd) * 120);
+  try {
+    const meta = JSON.parse(paymentRow.metadata_json || '{}') as { bdtAmount?: number };
+    if (typeof meta.bdtAmount === 'number' && meta.bdtAmount > 0) {
+      expectedAmountBdt = meta.bdtAmount;
+    }
+  } catch {
+    // Fallback to USD * 120 conversion
+  }
+
+  const baseUrl = (
+    process.env.BKASH_BASE_URL || 'https://tokenized.sandbox.bka.sh/v1.2.0-beta'
+  ).replace(/\/$/, '');
+
+  const tokenResp = await fetch(`${baseUrl}/tokenized/checkout/token/grant`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      username: process.env.BKASH_USERNAME,
+      password: process.env.BKASH_PASSWORD,
+    },
+    body: JSON.stringify({
+      app_key: process.env.BKASH_APP_KEY,
+      app_secret: process.env.BKASH_APP_SECRET,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const tokenData = (await tokenResp.json()) as { id_token?: string; statusMessage?: string };
+  if (!tokenResp.ok || !tokenData.id_token) {
+    return {
+      ok: false,
+      paymentId: paymentRow.id,
+      error: tokenData.statusMessage || 'bKash token grant failed during verification.',
+    };
+  }
+
+  const execResp = await fetch(`${baseUrl}/tokenized/checkout/execute`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: tokenData.id_token,
+      'X-APP-Key': process.env.BKASH_APP_KEY,
+    },
+    body: JSON.stringify({ paymentID: cleanedGatewayId }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const execData = (await execResp.json()) as {
+    statusCode?: string;
+    statusMessage?: string;
+    transactionStatus?: string;
+    paymentID?: string;
+    merchantInvoiceNumber?: string;
+    amount?: string | number;
+    currency?: string;
+  };
+
+  if (!execResp.ok) {
+    return {
+      ok: false,
+      paymentId: paymentRow.id,
+      error: execData.statusMessage || 'bKash payment execution failed.',
+    };
+  }
+
+  const check = verifyBkashExecutePayload({
+    payload: execData,
+    expectedPaymentId: cleanedGatewayId,
+    expectedInvoice: paymentRow.id,
+    expectedAmountBdt,
+  });
+
+  if (!check.valid) {
+    return {
+      ok: false,
+      paymentId: paymentRow.id,
+      error: check.reason || 'bKash verification failed.',
+    };
+  }
+
+  activateVerifiedSubscriptionPayment(paymentRow.id);
+  return { ok: true, paymentId: paymentRow.id };
+}
+

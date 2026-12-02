@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -19,7 +19,11 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { isChatCapableModel, isSafeExternalCheckoutUrl } from '../../shared/billingLogic';
+import {
+  formatPaymentAmount,
+  isChatCapableModel,
+  isSafeExternalCheckoutUrl,
+} from '../../shared/billingLogic';
 import type {
   AIModelRecord,
   BillingCycle,
@@ -37,13 +41,21 @@ import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { PWAInstallButton } from './PWAInstallButton';
 
 /* ===================== USAGE & CREDITS VIEW ===================== */
-export function UsageCreditsView({ user }: { user: UserProfile }) {
+export function UsageCreditsView({
+  user,
+  onUserUpdated,
+}: {
+  user: UserProfile;
+  onUserUpdated?: (u: UserProfile) => void;
+}) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [totals, setTotals] = useState({ totalRequests: 0, totalTokens: 0, totalCreditsUsed: 0 });
   const [logs, setLogs] = useState<UsageLogRecord[]>([]);
   const [transactions, setTransactions] = useState<CreditTransactionRecord[]>([]);
   const [tab, setTab] = useState<'usage' | 'ledger'>('usage');
+  const onUserUpdatedRef = useRef(onUserUpdated);
+  onUserUpdatedRef.current = onUserUpdated;
 
   useEffect(() => {
     let active = true;
@@ -56,6 +68,9 @@ export function UsageCreditsView({ user }: { user: UserProfile }) {
         setTotals(data.totals);
         setLogs(data.usageLogs);
         setTransactions(data.transactions);
+        if (data.user) {
+          onUserUpdatedRef.current?.(data.user);
+        }
       })
       .catch((err) => {
         if (!active) return;
@@ -648,7 +663,7 @@ export function SubscriptionBillingView({
                           {p.gateway}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-white">
-                          ${p.amountUsd.toFixed(2)} {p.currency}
+                          {formatPaymentAmount(p.amountUsd, p.currency)}
                         </td>
                         <td className="py-3 px-4 text-right text-xs font-mono">
                           <span

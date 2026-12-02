@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  evaluateAdminLoginPolicy,
+  formatPaymentAmount,
+  isGuestEligibleModel,
   isSafeExternalCheckoutUrl,
+  parseCheckoutReturnParams,
+  validateStudioModelAvailability,
+  verifyBkashExecutePayload,
   verifySslCommerzValidationPayload,
 } from '../../shared/billingLogic';
 import { parseBase64DataUrl, parseByteRangeHeader } from '../../server/mediaUtils';
@@ -131,3 +137,200 @@ test('shouldAutoScrollOnStreamUpdate respects manual scroll-up during streaming'
     true
   );
 });
+
+test('evaluateAdminLoginPolicy enforces adminGoogleOnly, 2FA, and Access PIN boundaries', () => {
+  // Regular user unaffected
+  assert.equal(
+    evaluateAdminLoginPolicy({
+      isAdmin: false,
+      method: 'password',
+      viaAdminPortal: false,
+      adminGoogleOnly: true,
+      totpEnabled: true,
+      accessPinRequired: true,
+    }).allowed,
+    true
+  );
+
+  // Admin password/OTP blocked when Google-only is enabled
+  assert.equal(
+    evaluateAdminLoginPolicy({
+      isAdmin: true,
+      method: 'password',
+      viaAdminPortal: true,
+      adminGoogleOnly: true,
+      totpEnabled: false,
+      accessPinRequired: false,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    evaluateAdminLoginPolicy({
+      isAdmin: true,
+      method: 'otp',
+      viaAdminPortal: false,
+      adminGoogleOnly: true,
+      totpEnabled: false,
+      accessPinRequired: false,
+    }).allowed,
+    false
+  );
+
+  // Admin with 2FA or PIN cannot bypass via standard login routes
+  const blocked2fa = evaluateAdminLoginPolicy({
+    isAdmin: true,
+    method: 'google',
+    viaAdminPortal: false,
+    adminGoogleOnly: true,
+    totpEnabled: true,
+    accessPinRequired: false,
+  });
+  assert.equal(blocked2fa.allowed, false);
+  assert.equal(blocked2fa.requiresPortal, true);
+
+  // Admin Portal Google sign-in allowed to proceed to PIN/TOTP verification
+  assert.equal(
+    evaluateAdminLoginPolicy({
+      isAdmin: true,
+      method: 'google',
+      viaAdminPortal: true,
+      adminGoogleOnly: true,
+      totpEnabled: true,
+      accessPinRequired: true,
+    }).allowed,
+    true
+  );
+});
+
+test('isGuestEligibleModel only allows active Free-tier chat models', () => {
+  assert.equal(
+    isGuestEligibleModel({
+      isActive: true,
+      providerActive: true,
+      minPlanTier: 0,
+      capabilities: ['chat', 'writing'],
+    }),
+    true
+  );
+  assert.equal(
+    isGuestEligibleModel({
+      isActive: true,
+      providerActive: true,
+      minPlanTier: 1,
+      capabilities: ['chat'],
+    }),
+    false
+  );
+  assert.equal(
+    isGuestEligibleModel({
+      isActive: true,
+      providerActive: true,
+      minPlanTier: 0,
+      capabilities: ['image'],
+    }),
+    false
+  );
+  assert.equal(
+    isGuestEligibleModel({
+      isActive: false,
+      providerActive: true,
+      minPlanTier: 0,
+      capabilities: ['chat'],
+    }),
+    false
+  );
+});
+
+test('validateStudioModelAvailability enforces active status and studio capabilities', () => {
+  const activeImageModel = {
+    isActive: true,
+    providerActive: true,
+    providerName: 'Google',
+    displayName: 'Nano Banana',
+    capabilities: ['image'] as const,
+  };
+  assert.equal(validateStudioModelAvailability({ ...activeImageModel, capabilities: ['image'] }, 'image').valid, true);
+  assert.equal(validateStudioModelAvailability({ ...activeImageModel, capabilities: ['image'] }, 'chat').valid, false);
+  assert.equal(validateStudioModelAvailability({ ...activeImageModel, capabilities: ['image'] }, 'video').valid, false);
+  assert.equal(
+    validateStudioModelAvailability(
+      { ...activeImageModel, isActive: false, capabilities: ['image'] },
+      'image'
+    ).status,
+    503
+  );
+  assert.equal(
+    validateStudioModelAvailability(
+      { ...activeImageModel, providerActive: false, capabilities: ['image'] },
+      'image'
+    ).status,
+    503
+  );
+});
+
+test('verifyBkashExecutePayload validates completed bKash execution and rejects tampering', () => {
+  const valid = verifyBkashExecutePayload({
+    payload: {
+      statusCode: '0000',
+      transactionStatus: 'Completed',
+      paymentID: 'TR0011-xyz',
+      merchantInvoiceNumber: 'pay-999',
+      amount: '2280',
+      currency: 'BDT',
+    },
+    expectedPaymentId: 'TR0011-xyz',
+    expectedInvoice: 'pay-999',
+    expectedAmountBdt: 2280,
+  });
+  assert.equal(valid.valid, true);
+
+  assert.equal(
+    verifyBkashExecutePayload({
+      payload: {
+        statusCode: '2029',
+        transactionStatus: 'Completed',
+        paymentID: 'TR0011-xyz',
+        merchantInvoiceNumber: 'pay-999',
+        amount: '2280',
+      },
+      expectedPaymentId: 'TR0011-xyz',
+      expectedInvoice: 'pay-999',
+      expectedAmountBdt: 2280,
+    }).valid,
+    false
+  );
+
+  assert.equal(
+    verifyBkashExecutePayload({
+      payload: {
+        statusCode: '0000',
+        transactionStatus: 'Completed',
+        paymentID: 'TR0011-xyz',
+        merchantInvoiceNumber: 'pay-999',
+        amount: '100',
+      },
+      expectedPaymentId: 'TR0011-xyz',
+      expectedInvoice: 'pay-999',
+      expectedAmountBdt: 2280,
+    }).valid,
+    false
+  );
+});
+
+test('parseCheckoutReturnParams and formatPaymentAmount handle all checkout return states and currencies', () => {
+  assert.deepEqual(
+    parseCheckoutReturnParams('?checkout=success&gateway=bkash&payment_id=pay-1'),
+    { status: 'success', gateway: 'bkash', paymentId: 'pay-1' }
+  );
+  assert.deepEqual(parseCheckoutReturnParams('?checkout=canceled'), {
+    status: 'canceled',
+    gateway: null,
+    paymentId: null,
+  });
+  assert.equal(parseCheckoutReturnParams('?checkout=unknown'), null);
+  assert.equal(parseCheckoutReturnParams(''), null);
+
+  assert.equal(formatPaymentAmount(19, 'USD'), '$19.00 USD');
+  assert.equal(formatPaymentAmount(19, 'BDT'), '৳2,280 BDT ($19.00)');
+});
+

@@ -647,3 +647,181 @@ export function isSafeExternalCheckoutUrl(rawUrl: string | undefined | null): bo
   }
 }
 
+export function evaluateAdminLoginPolicy(params: {
+  isAdmin: boolean;
+  method: 'password' | 'otp' | 'google';
+  viaAdminPortal: boolean;
+  adminGoogleOnly: boolean;
+  totpEnabled: boolean;
+  accessPinRequired: boolean;
+}): { allowed: boolean; status?: 403; error?: string; requiresPortal?: boolean } {
+  if (!params.isAdmin) {
+    return { allowed: true };
+  }
+
+  if (params.adminGoogleOnly && params.method !== 'google') {
+    return {
+      allowed: false,
+      status: 403,
+      error: 'Administrator password and OTP sign-in are disabled. Please sign in with Google.',
+    };
+  }
+
+  if (!params.viaAdminPortal && (params.totpEnabled || params.accessPinRequired)) {
+    return {
+      allowed: false,
+      status: 403,
+      requiresPortal: true,
+      error:
+        'This administrator account has extra security enabled. Please sign in through your Admin Portal.',
+    };
+  }
+
+  return { allowed: true };
+}
+
+export function isGuestEligibleModel(
+  model: Pick<AIModelRecord, 'isActive' | 'providerActive' | 'minPlanTier' | 'capabilities'>
+): boolean {
+  if (!model.isActive || model.providerActive === false) return false;
+  if (model.minPlanTier > 0) return false;
+  return isChatCapableModel(model);
+}
+
+export function validateStudioModelAvailability(
+  model: Pick<
+    AIModelRecord,
+    'isActive' | 'providerActive' | 'providerName' | 'displayName' | 'capabilities'
+  >,
+  requiredKind: 'chat' | 'image' | 'video'
+): { valid: boolean; status?: 400 | 503; error?: string } {
+  if (!model.providerActive) {
+    return {
+      valid: false,
+      status: 503,
+      error: `${model.providerName} is currently disabled by the administrator.`,
+    };
+  }
+  if (!model.isActive) {
+    return {
+      valid: false,
+      status: 503,
+      error: `${model.displayName} is currently disabled by the administrator.`,
+    };
+  }
+
+  const caps = Array.isArray(model.capabilities) ? model.capabilities : [];
+  if (requiredKind === 'chat' && !isChatCapableModel(model)) {
+    return {
+      valid: false,
+      status: 400,
+      error: `${model.displayName} does not support text chat. Please select a chat model.`,
+    };
+  }
+  if (requiredKind === 'image' && !caps.includes('image')) {
+    return {
+      valid: false,
+      status: 400,
+      error: `${model.displayName} does not support image generation. Please select an image model.`,
+    };
+  }
+  if (requiredKind === 'video' && !caps.includes('video')) {
+    return {
+      valid: false,
+      status: 400,
+      error: `${model.displayName} does not support video generation. Please select a video model.`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export function verifyBkashExecutePayload(params: {
+  payload: {
+    statusCode?: unknown;
+    transactionStatus?: unknown;
+    paymentID?: unknown;
+    merchantInvoiceNumber?: unknown;
+    amount?: unknown;
+    currency?: unknown;
+  };
+  expectedPaymentId: string;
+  expectedInvoice: string;
+  expectedAmountBdt: number;
+}): { valid: boolean; reason?: string } {
+  const txStatus =
+    typeof params.payload.transactionStatus === 'string'
+      ? params.payload.transactionStatus.trim().toLowerCase()
+      : '';
+  const statusCode =
+    typeof params.payload.statusCode === 'string' ? params.payload.statusCode.trim() : '';
+
+  if (statusCode && statusCode !== '0000') {
+    return { valid: false, reason: `bKash returned status code ${statusCode}.` };
+  }
+  if (txStatus !== 'completed') {
+    return { valid: false, reason: 'bKash transaction status is not Completed.' };
+  }
+
+  const returnedPaymentId =
+    typeof params.payload.paymentID === 'string' ? params.payload.paymentID.trim() : '';
+  if (!returnedPaymentId || returnedPaymentId !== params.expectedPaymentId) {
+    return { valid: false, reason: 'bKash payment ID does not match the stored checkout session.' };
+  }
+
+  const returnedInvoice =
+    typeof params.payload.merchantInvoiceNumber === 'string'
+      ? params.payload.merchantInvoiceNumber.trim()
+      : '';
+  if (!returnedInvoice || returnedInvoice !== params.expectedInvoice) {
+    return { valid: false, reason: 'bKash invoice number does not match the payment order.' };
+  }
+
+  const paidAmount = Number(params.payload.amount);
+  if (!Number.isFinite(paidAmount) || paidAmount <= 0) {
+    return { valid: false, reason: 'Missing or invalid paid amount from bKash.' };
+  }
+
+  const minAccepted = Math.max(
+    1,
+    params.expectedAmountBdt - Math.max(1, params.expectedAmountBdt * 0.01)
+  );
+  if (paidAmount < minAccepted) {
+    return {
+      valid: false,
+      reason: `Paid amount (${paidAmount} BDT) is lower than expected (${params.expectedAmountBdt} BDT).`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export interface CheckoutReturnState {
+  status: 'success' | 'canceled' | 'failed';
+  paymentId: string | null;
+  gateway: string | null;
+}
+
+export function parseCheckoutReturnParams(search: string): CheckoutReturnState | null {
+  if (!search) return null;
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const rawStatus = (params.get('checkout') || '').trim().toLowerCase();
+  if (rawStatus !== 'success' && rawStatus !== 'canceled' && rawStatus !== 'failed') {
+    return null;
+  }
+  const paymentId = params.get('payment_id')?.trim() || null;
+  const gateway = params.get('gateway')?.trim() || null;
+  return { status: rawStatus, paymentId, gateway };
+}
+
+export function formatPaymentAmount(amountUsd: number, currency: string): string {
+  const normCurrency = (currency || 'USD').trim().toUpperCase();
+  const safeAmount = Number.isFinite(amountUsd) ? amountUsd : 0;
+  if (normCurrency === 'BDT') {
+    const bdtApprox = Math.round(safeAmount * 120);
+    return `৳${bdtApprox.toLocaleString()} BDT ($${safeAmount.toFixed(2)})`;
+  }
+  return `$${safeAmount.toFixed(2)} ${normCurrency}`;
+}
+
+

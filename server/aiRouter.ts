@@ -187,6 +187,9 @@ async function streamGoogleGeminiOnce(
     contents,
     config: {
       systemInstruction: params.systemInstruction,
+      ...(Number.isFinite(params.maxOutputTokens) && params.maxOutputTokens > 0
+        ? { maxOutputTokens: Math.floor(params.maxOutputTokens) }
+        : {}),
     },
   });
 

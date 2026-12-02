@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -84,7 +84,10 @@ export function ImageStudio({
   onOpenUpgrade,
   onOpenAuth,
 }: ImageStudioProps) {
-  const imageModels = models.filter((m) => m.capabilities.includes('image'));
+  const imageModels = useMemo(
+    () => models.filter((m) => m.capabilities.includes('image')),
+    [models]
+  );
   const [selectedModelId, setSelectedModelId] = useState(imageModels[0]?.id || '');
   const [prompt, setPrompt] = useState('');
   const [aspectRatio, setAspectRatio] = useState<ImageAspectRatio>('16:9');
@@ -107,8 +110,15 @@ export function ImageStudio({
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const activeModel = imageModels.find((m) => m.id === selectedModelId) || imageModels[0] || null;
-  const capabilities = getImageModelCapabilities(activeModel?.modelKey || 'gemini-3.1-flash-lite-image');
+  const activeModel = useMemo(
+    () => imageModels.find((m) => m.id === selectedModelId) || imageModels[0] || null,
+    [imageModels, selectedModelId]
+  );
+  const activeModelKey = activeModel?.modelKey || 'gemini-3.1-flash-lite-image';
+  const capabilities = useMemo(
+    () => getImageModelCapabilities(activeModelKey),
+    [activeModelKey]
+  );
 
   useEffect(() => {
     if (imageModels.length > 0 && !imageModels.some((m) => m.id === selectedModelId)) {
@@ -118,14 +128,14 @@ export function ImageStudio({
 
   useEffect(() => {
     if (!activeModel) return;
-    const normalized = normalizeImageGenerationParams(activeModel.modelKey, aspectRatio, imageSize);
+    const normalized = normalizeImageGenerationParams(activeModelKey, aspectRatio, imageSize);
     if (normalized.aspectRatio !== aspectRatio) {
       setAspectRatio(normalized.aspectRatio);
     }
     if (!capabilities.supportsGoogleSearch && useGoogleSearch) {
       setUseGoogleSearch(false);
     }
-  }, [activeModel, aspectRatio, imageSize, capabilities.supportsGoogleSearch, useGoogleSearch]);
+  }, [activeModel, activeModelKey, aspectRatio, imageSize, capabilities.supportsGoogleSearch, useGoogleSearch]);
 
   // Load persistent image gallery when authenticated
   useEffect(() => {

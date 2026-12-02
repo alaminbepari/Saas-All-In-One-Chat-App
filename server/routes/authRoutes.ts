@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
+  evaluateAdminLoginPolicy,
   getNextCycleDate,
   validatePhoneInput,
   validateRegistrationInput,
@@ -130,6 +131,7 @@ authRouter.get('/bootstrap-status', (_req, res) => {
     ownerAdminExists: Boolean(ownerAdmin),
     requiresEnvPasscode: envPasscodeConfigured,
     requiresAccessPin: isAdminAccessPinRequired(),
+    adminGoogleOnly: getSystemSettings().adminGoogleOnly === 'true',
   });
 });
 
@@ -271,6 +273,36 @@ authRouter.post('/firebase', authRateLimit, async (req, res) => {
         });
         return;
       }
+    }
+  } else if (isOwnerAdmin || existingUser?.role === 'admin') {
+    // Prevent bypassing admin lockout, Access PIN, or 2FA via standard Google sign-in
+    const accountLock = checkAdminLockout(clientIp, normalizedEmail);
+    if (accountLock.locked) {
+      res.setHeader('Retry-After', String(accountLock.retryAfterSec));
+      res.status(429).json({
+        error: `Too many failed administrator attempts. Account locked for ${Math.ceil(accountLock.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+
+    const policy = evaluateAdminLoginPolicy({
+      isAdmin: true,
+      method: 'google',
+      viaAdminPortal: false,
+      adminGoogleOnly: getSystemSettings().adminGoogleOnly === 'true',
+      totpEnabled: Boolean(existingUser && existingUser.totp_enabled === 1 && existingUser.totp_secret),
+      accessPinRequired: isAdminAccessPinRequired(),
+    });
+    if (!policy.allowed) {
+      logAdminSecurityEvent({
+        eventType: 'admin_standard_login_blocked',
+        email: normalizedEmail,
+        ip: clientIp,
+        success: false,
+        details: 'Admin Google sign-in outside Admin Portal blocked due to active 2FA/PIN',
+      });
+      res.status(policy.status ?? 403).json({ error: policy.error });
+      return;
     }
   }
 
@@ -481,24 +513,74 @@ authRouter.post('/otp/verify', authRateLimit, (req, res) => {
 
   const existing = (
     parsed.data.channel === 'email'
-      ? db.prepare('SELECT id, status, role FROM users WHERE email = ?').get(normalizedTarget)
-      : db.prepare('SELECT id, status, role FROM users WHERE phone = ?').get(normalizedTarget)
-  ) as { id: string; status: string; role: 'user' | 'admin' } | undefined;
+      ? db
+          .prepare('SELECT id, email, status, role, totp_enabled, totp_secret FROM users WHERE email = ?')
+          .get(normalizedTarget)
+      : db
+          .prepare('SELECT id, email, status, role, totp_enabled, totp_secret FROM users WHERE phone = ?')
+          .get(normalizedTarget)
+  ) as
+    | {
+        id: string;
+        email: string;
+        status: string;
+        role: 'user' | 'admin';
+        totp_enabled: number;
+        totp_secret: string | null;
+      }
+    | undefined;
 
   if (existing) {
     if (existing.status === 'suspended') {
       res.status(403).json({ error: 'This account is suspended. Please contact an administrator.' });
       return;
     }
+    const isAdminAccount =
+      existing.role === 'admin' ||
+      (parsed.data.channel === 'email' && normalizedTarget === OWNER_ADMIN_EMAIL);
+
+    if (isAdminAccount) {
+      const clientIp = getClientIp(req);
+      const lock = checkAdminLockout(clientIp, existing.email);
+      if (lock.locked) {
+        res.setHeader('Retry-After', String(lock.retryAfterSec));
+        res.status(429).json({
+          error: `Too many failed administrator attempts. Account locked for ${Math.ceil(lock.retryAfterSec / 60)} minute(s).`,
+        });
+        return;
+      }
+      const policy = evaluateAdminLoginPolicy({
+        isAdmin: true,
+        method: 'otp',
+        viaAdminPortal: false,
+        adminGoogleOnly: getSystemSettings().adminGoogleOnly === 'true',
+        totpEnabled: Boolean(existing.totp_enabled === 1 && existing.totp_secret),
+        accessPinRequired: isAdminAccessPinRequired(),
+      });
+      if (!policy.allowed) {
+        logAdminSecurityEvent({
+          eventType: 'admin_otp_login_blocked',
+          email: existing.email,
+          ip: clientIp,
+          success: false,
+          details: policy.error || 'Admin OTP sign-in blocked by security policy',
+        });
+        res.status(policy.status ?? 403).json({ error: policy.error });
+        return;
+      }
+    }
+
+    let effectiveRole: 'user' | 'admin' = existing.role;
     if (parsed.data.channel === 'email' && normalizedTarget === OWNER_ADMIN_EMAIL && existing.role !== 'admin') {
       db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?").run(
         new Date().toISOString(),
         existing.id
       );
+      effectiveRole = 'admin';
     }
-    const session = createSession(existing.id);
+    const session = createSession(existing.id, { role: effectiveRole });
     const user = loadUserProfile(existing.id);
-    setSessionCookie(req, res, session.token);
+    setSessionCookie(req, res, session.token, session.maxAgeSec);
     res.json({ token: session.token, expiresAt: session.expiresAt, user });
     return;
   }
@@ -572,9 +654,9 @@ authRouter.post('/otp/verify', authRateLimit, (req, res) => {
   });
   tx();
 
-  const session = createSession(userId);
+  const session = createSession(userId, { role: isOwnerAdmin ? 'admin' : 'user' });
   const user = loadUserProfile(userId);
-  setSessionCookie(req, res, session.token);
+  setSessionCookie(req, res, session.token, session.maxAgeSec);
   res.status(201).json({ token: session.token, expiresAt: session.expiresAt, user });
 });
 
@@ -843,11 +925,43 @@ authRouter.post('/login', authRateLimit, (req, res) => {
   }
 
   const normalizedEmail = parsed.data.email.trim().toLowerCase();
+  const clientIp = getClientIp(req);
   const row = db
-    .prepare('SELECT id, password_hash, status FROM users WHERE email = ?')
-    .get(normalizedEmail) as { id: string; password_hash: string; status: string } | undefined;
+    .prepare('SELECT id, email, password_hash, status, role, totp_enabled, totp_secret FROM users WHERE email = ?')
+    .get(normalizedEmail) as
+    | {
+        id: string;
+        email: string;
+        password_hash: string;
+        status: string;
+        role: 'user' | 'admin';
+        totp_enabled: number;
+        totp_secret: string | null;
+      }
+    | undefined;
+
+  if (row?.role === 'admin') {
+    const lock = checkAdminLockout(clientIp, normalizedEmail);
+    if (lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
+      res.status(429).json({
+        error: `Too many failed administrator attempts. Account locked for ${Math.ceil(lock.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+  }
 
   if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
+    if (row?.role === 'admin') {
+      recordAdminLoginFailure(clientIp, normalizedEmail);
+      logAdminSecurityEvent({
+        eventType: 'admin_login_failed',
+        email: normalizedEmail,
+        ip: clientIp,
+        success: false,
+        details: 'Failed admin password attempt via standard login route',
+      });
+    }
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
@@ -857,9 +971,32 @@ authRouter.post('/login', authRateLimit, (req, res) => {
     return;
   }
 
-  const session = createSession(row.id);
+  if (row.role === 'admin') {
+    const policy = evaluateAdminLoginPolicy({
+      isAdmin: true,
+      method: 'password',
+      viaAdminPortal: false,
+      adminGoogleOnly: getSystemSettings().adminGoogleOnly === 'true',
+      totpEnabled: Boolean(row.totp_enabled === 1 && row.totp_secret),
+      accessPinRequired: isAdminAccessPinRequired(),
+    });
+    if (!policy.allowed) {
+      logAdminSecurityEvent({
+        eventType: 'admin_standard_login_blocked',
+        email: normalizedEmail,
+        ip: clientIp,
+        success: false,
+        details: policy.error || 'Admin password login blocked on standard route',
+      });
+      res.status(policy.status ?? 403).json({ error: policy.error });
+      return;
+    }
+    clearAdminLoginFailures(clientIp, normalizedEmail);
+  }
+
+  const session = createSession(row.id, { role: row.role });
   const user = loadUserProfile(row.id);
-  setSessionCookie(req, res, session.token);
+  setSessionCookie(req, res, session.token, session.maxAgeSec);
   res.json({ token: session.token, expiresAt: session.expiresAt, user });
 });
 
@@ -885,6 +1022,20 @@ authRouter.post('/admin-login', adminAuthRateLimit, (req, res) => {
     res.setHeader('Retry-After', String(lock.retryAfterSec));
     res.status(429).json({
       error: `Too many failed administrator attempts. Account locked for ${Math.ceil(lock.retryAfterSec / 60)} minute(s).`,
+    });
+    return;
+  }
+
+  if (getSystemSettings().adminGoogleOnly === 'true') {
+    logAdminSecurityEvent({
+      eventType: 'admin_password_blocked',
+      email: normalizedEmail,
+      ip: clientIp,
+      success: false,
+      details: 'Password login rejected because Google-Only Admin Login is enabled',
+    });
+    res.status(403).json({
+      error: 'Administrator password sign-in is disabled. Please sign in with Google.',
     });
     return;
   }
@@ -1021,7 +1172,7 @@ authRouter.post('/phone-register', authRateLimit, (req, res) => {
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
   const syntheticEmail = `phone_${phoneCheck.normalized.replace(/\D/g, '')}@phone.zelora.local`;
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId;
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-gemini-hydrogen';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -1081,11 +1232,36 @@ authRouter.post('/phone-login', authRateLimit, (req, res) => {
     return;
   }
 
+  const clientIp = getClientIp(req);
   const row = db
-    .prepare('SELECT id, password_hash, status FROM users WHERE phone = ?')
-    .get(phoneCheck.normalized) as { id: string; password_hash: string; status: string } | undefined;
+    .prepare('SELECT id, email, password_hash, status, role, totp_enabled, totp_secret FROM users WHERE phone = ?')
+    .get(phoneCheck.normalized) as
+    | {
+        id: string;
+        email: string;
+        password_hash: string;
+        status: string;
+        role: 'user' | 'admin';
+        totp_enabled: number;
+        totp_secret: string | null;
+      }
+    | undefined;
+
+  if (row?.role === 'admin') {
+    const lock = checkAdminLockout(clientIp, row.email);
+    if (lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
+      res.status(429).json({
+        error: `Too many failed administrator attempts. Account locked for ${Math.ceil(lock.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+  }
 
   if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
+    if (row?.role === 'admin') {
+      recordAdminLoginFailure(clientIp, row.email);
+    }
     res.status(401).json({ error: 'Invalid phone number or password.' });
     return;
   }
@@ -1095,9 +1271,32 @@ authRouter.post('/phone-login', authRateLimit, (req, res) => {
     return;
   }
 
-  const session = createSession(row.id);
+  if (row.role === 'admin') {
+    const policy = evaluateAdminLoginPolicy({
+      isAdmin: true,
+      method: 'password',
+      viaAdminPortal: false,
+      adminGoogleOnly: getSystemSettings().adminGoogleOnly === 'true',
+      totpEnabled: Boolean(row.totp_enabled === 1 && row.totp_secret),
+      accessPinRequired: isAdminAccessPinRequired(),
+    });
+    if (!policy.allowed) {
+      logAdminSecurityEvent({
+        eventType: 'admin_phone_login_blocked',
+        email: row.email,
+        ip: clientIp,
+        success: false,
+        details: policy.error || 'Admin phone login blocked by security policy',
+      });
+      res.status(policy.status ?? 403).json({ error: policy.error });
+      return;
+    }
+    clearAdminLoginFailures(clientIp, row.email);
+  }
+
+  const session = createSession(row.id, { role: row.role });
   const user = loadUserProfile(row.id);
-  setSessionCookie(req, res, session.token);
+  setSessionCookie(req, res, session.token, session.maxAgeSec);
   res.json({ token: session.token, expiresAt: session.expiresAt, user });
 });
 
