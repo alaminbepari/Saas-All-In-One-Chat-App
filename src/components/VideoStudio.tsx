@@ -465,7 +465,7 @@ export function VideoStudio({
     try {
       if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
         await navigator.share({
-          title: 'Zelora AI Video',
+          title: 'SostaAI Video',
           text: item.prompt,
         });
       } else {

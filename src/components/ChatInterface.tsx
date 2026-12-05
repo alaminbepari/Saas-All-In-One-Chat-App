@@ -39,16 +39,30 @@ import type {
 } from '../../shared/types';
 import { api, streamChatRequest, streamGuestChatRequest } from '../lib/api';
 import {
+  computeAutoScrollStateAfterScroll,
   computeScrollTopOnContainerResize,
   isNearBottomScroll,
   shouldAutoScrollOnStreamUpdate,
   shouldSmoothAnimateResize,
 } from '../lib/viewportUtils';
+import {
+  AI_PROVIDER_FAMILIES,
+  classifyModelProviderFamily,
+  DEFAULT_PROVIDER_FAMILY,
+  filterModelsByProviderFamily,
+  getProviderFamilyMeta,
+  getVisibleProviderFamilies,
+  resolveDefaultModelForFamily,
+  type AIProviderFamilyId,
+  type ProviderFamilyVisibilityMap,
+} from '../lib/providerFamilyUtils';
 import { ChatMessageRow } from './ChatMessageRow';
 import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
+import { ProviderBrandLogo } from './ProviderBrandLogo';
+import { ProviderSelectorDropdown } from './ProviderSelectorDropdown';
 import { ThinkingStatusIndicator } from './ThinkingStatusIndicator';
 import { VoiceChatOverlay } from './VoiceChatOverlay';
 
@@ -90,6 +104,7 @@ interface ChatInterfaceProps {
   imageStudioEnabled?: boolean;
   videoStudioEnabled?: boolean;
   guestChatEnabled?: boolean;
+  providerFamilyVisibility?: ProviderFamilyVisibilityMap;
   initialDraft?: string | null;
   onInitialDraftConsumed?: () => void;
 }
@@ -97,7 +112,7 @@ interface ChatInterfaceProps {
 const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: string }> = {
   chat: {
     heading: 'What can I help with?',
-    placeholder: 'Ask Zelora AI',
+    placeholder: 'Ask SostaAI',
   },
   writing: {
     heading: 'What would you like to write?',
@@ -166,6 +181,7 @@ export function ChatInterface({
   imageStudioEnabled = true,
   videoStudioEnabled = true,
   guestChatEnabled = true,
+  providerFamilyVisibility,
   initialDraft = null,
   onInitialDraftConsumed,
 }: ChatInterfaceProps) {
@@ -173,9 +189,53 @@ export function ChatInterface({
   const chatModels = models.filter((m) => isChatCapableModel(m));
   const activeModel =
     chatModels.find((m) => m.id === selectedModelId) ||
-    chatModels.find((m) => m.id === 'mdl-gemini-hydrogen') ||
+    chatModels.find((m) => m.id === 'mdl-or-free-router') ||
     chatModels[0] ||
     null;
+
+  const [selectedProviderFamily, setSelectedProviderFamily] = useState<AIProviderFamilyId>(
+    DEFAULT_PROVIDER_FAMILY
+  );
+  const lastSyncedModelIdRef = useRef<string | null>(null);
+
+  const visibleProviderFamilies =
+    chatModels.length === 0
+      ? AI_PROVIDER_FAMILIES
+      : getVisibleProviderFamilies(chatModels, providerFamilyVisibility);
+  const firstVisibleFamilyId = visibleProviderFamilies[0]?.id || null;
+  const isSelectedFamilyVisible = visibleProviderFamilies.some(
+    (f) => f.id === selectedProviderFamily
+  );
+
+  const activeModelId = activeModel?.id || null;
+  useEffect(() => {
+    if (!activeModel || !activeModelId) return;
+    if (lastSyncedModelIdRef.current === activeModelId) return;
+    lastSyncedModelIdRef.current = activeModelId;
+    const detectedFamily = classifyModelProviderFamily(activeModel);
+    if (detectedFamily) {
+      setSelectedProviderFamily((prev) => (prev === detectedFamily ? prev : detectedFamily));
+    }
+  }, [activeModelId]);
+
+  useEffect(() => {
+    if (chatModels.length === 0 || !firstVisibleFamilyId || isSelectedFamilyVisible) return;
+    setSelectedProviderFamily(firstVisibleFamilyId);
+    const fallbackModel = resolveDefaultModelForFamily(chatModels, firstVisibleFamilyId);
+    if (fallbackModel && fallbackModel.id !== activeModelId) {
+      lastSyncedModelIdRef.current = fallbackModel.id;
+      onSelectModel(fallbackModel.id);
+    }
+  }, [chatModels.length, firstVisibleFamilyId, isSelectedFamilyVisible, activeModelId, onSelectModel]);
+
+  const familyModels = filterModelsByProviderFamily(chatModels, selectedProviderFamily);
+  const activeFamilyMeta = getProviderFamilyMeta(selectedProviderFamily);
+  const modelCountsByFamily: Record<AIProviderFamilyId, number> = {
+    free: filterModelsByProviderFamily(chatModels, 'free').length,
+    chatgpt: filterModelsByProviderFamily(chatModels, 'chatgpt').length,
+    gemini: filterModelsByProviderFamily(chatModels, 'gemini').length,
+    claude: filterModelsByProviderFamily(chatModels, 'claude').length,
+  };
 
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<AttachmentPayload[]>([]);
@@ -215,9 +275,14 @@ export function ChatInterface({
   const voiceChatOpenRef = useRef(false);
   const voiceReplyCounterRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const isProgrammaticScrollRef = useRef(false);
+  const lastKnownScrollTopRef = useRef(0);
+  const scrollAnimRafRef = useRef<number | null>(null);
+  const programmaticResetRafRef = useRef<number | null>(null);
   const prevMsgCountRef = useRef(messages.length);
   const streamPendingTextRef = useRef<string | null>(null);
   const streamRafRef = useRef<number | null>(null);
@@ -253,6 +318,112 @@ export function ChatInterface({
     });
   }, [initialDraft, onInitialDraftConsumed]);
 
+  const cancelActiveScrollAnimation = useCallback(() => {
+    if (scrollAnimRafRef.current !== null) {
+      cancelAnimationFrame(scrollAnimRafRef.current);
+      scrollAnimRafRef.current = null;
+    }
+    if (programmaticResetRafRef.current !== null) {
+      cancelAnimationFrame(programmaticResetRafRef.current);
+      programmaticResetRafRef.current = null;
+    }
+    isProgrammaticScrollRef.current = false;
+  }, []);
+
+  const scrollToBottom = useCallback(
+    (behavior: 'auto' | 'smooth' = 'auto') => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+
+      isNearBottomRef.current = true;
+      setShowScrollToBottom(false);
+
+      const getMaxScrollTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+      cancelActiveScrollAnimation();
+
+      if (behavior === 'auto' || prefersReducedMotion) {
+        isProgrammaticScrollRef.current = true;
+        const target = getMaxScrollTop();
+        el.scrollTop = target;
+        lastKnownScrollTopRef.current = el.scrollTop;
+        programmaticResetRafRef.current = requestAnimationFrame(() => {
+          programmaticResetRafRef.current = null;
+          if (scrollContainerRef.current && isNearBottomRef.current) {
+            const settledTarget = Math.max(
+              0,
+              scrollContainerRef.current.scrollHeight - scrollContainerRef.current.clientHeight
+            );
+            if (Math.abs(settledTarget - scrollContainerRef.current.scrollTop) > 1) {
+              scrollContainerRef.current.scrollTop = settledTarget;
+              lastKnownScrollTopRef.current = scrollContainerRef.current.scrollTop;
+            }
+          }
+          isProgrammaticScrollRef.current = false;
+        });
+        return;
+      }
+
+      const startScrollTop = el.scrollTop;
+      const initialTarget = getMaxScrollTop();
+      if (Math.abs(initialTarget - startScrollTop) < 4) {
+        isProgrammaticScrollRef.current = true;
+        el.scrollTop = initialTarget;
+        lastKnownScrollTopRef.current = el.scrollTop;
+        programmaticResetRafRef.current = requestAnimationFrame(() => {
+          programmaticResetRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+        });
+        return;
+      }
+
+      isProgrammaticScrollRef.current = true;
+      const startTime = performance.now();
+      const durationMs = 220;
+
+      const step = (now: number) => {
+        const container = scrollContainerRef.current;
+        if (!container) {
+          scrollAnimRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+          return;
+        }
+        const liveTarget = Math.max(0, container.scrollHeight - container.clientHeight);
+        const progress = Math.min(1, (now - startTime) / durationMs);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        container.scrollTop = startScrollTop + (liveTarget - startScrollTop) * eased;
+        lastKnownScrollTopRef.current = container.scrollTop;
+
+        if (progress < 1) {
+          scrollAnimRafRef.current = requestAnimationFrame(step);
+        } else {
+          scrollAnimRafRef.current = null;
+          container.scrollTop = liveTarget;
+          lastKnownScrollTopRef.current = container.scrollTop;
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+          });
+        }
+      };
+
+      scrollAnimRafRef.current = requestAnimationFrame(step);
+    },
+    [cancelActiveScrollAnimation]
+  );
+
+  // Always open a newly selected conversation cleanly at its latest message
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    requestAnimationFrame(() => {
+      scrollToBottom('auto');
+    });
+  }, [conversation?.id, scrollToBottom]);
+
   useEffect(() => {
     const prevCount = prevMsgCountRef.current;
     prevMsgCountRef.current = messages.length;
@@ -266,83 +437,80 @@ export function ChatInterface({
       })
     ) {
       if (isNewUserMessage) {
-        isNearBottomRef.current = true;
-        scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-      } else if (scrollContainerRef.current) {
-        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+        scrollToBottom('smooth');
+      } else {
+        scrollToBottom('auto');
       }
     }
-  }, [messages.length, streamingText, messages]);
+  }, [messages.length, streamingText, isStreaming, messages, scrollToBottom]);
 
   // Keep latest chat messages cleanly anchored above the mobile keyboard when viewport
-  // shrinks AND smoothly aligned above the composer when the keyboard dismisses.
+  // shrinks AND smoothly aligned above the composer when content grows or keyboard dismisses.
   const hasMessagesView = messages.length > 0 || isStreaming;
   useEffect(() => {
     if (!hasMessagesView) {
       setShowScrollToBottom(false);
       isNearBottomRef.current = true;
+      lastKnownScrollTopRef.current = 0;
       return;
     }
     const el = scrollContainerRef.current;
     if (!el) return;
 
     let prevClientHeight = el.clientHeight;
-    let lastKnownScrollTop = el.scrollTop;
-    let wasNearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
-    isNearBottomRef.current = wasNearBottom;
-    let isProgrammaticScroll = false;
-    let scrollAnimRafId: number | null = null;
+    lastKnownScrollTopRef.current = el.scrollTop;
+    isNearBottomRef.current = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 80);
     let resizeRafId: number | null = null;
 
     const updateScrollButtonState = () => {
+      if (isProgrammaticScrollRef.current || isNearBottomRef.current) {
+        setShowScrollToBottom(false);
+        return;
+      }
       const hasOverflow = el.scrollHeight - el.clientHeight > 64;
-      const nearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 72);
+      const nearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 80);
       setShowScrollToBottom(hasOverflow && !nearBottom);
     };
 
-    const cancelScrollAnimation = () => {
-      if (scrollAnimRafId !== null) {
-        cancelAnimationFrame(scrollAnimRafId);
-        scrollAnimRafId = null;
-      }
-      isProgrammaticScroll = false;
-    };
-
-    const animateScrollTo = (targetScrollTop: number, durationMs = 240) => {
-      cancelScrollAnimation();
+    const animateResizeScrollTo = (targetScrollTop: number, durationMs = 230) => {
+      cancelActiveScrollAnimation();
       const startScrollTop = el.scrollTop;
       const distance = targetScrollTop - startScrollTop;
       if (Math.abs(distance) < 2) {
         el.scrollTop = targetScrollTop;
-        lastKnownScrollTop = el.scrollTop;
+        lastKnownScrollTopRef.current = el.scrollTop;
         updateScrollButtonState();
         return;
       }
 
-      isProgrammaticScroll = true;
+      isProgrammaticScrollRef.current = true;
       const startTime = performance.now();
 
       const step = (now: number) => {
         const elapsed = now - startTime;
         const progress = Math.min(1, elapsed / durationMs);
-        // Smooth ease-out cubic matching native iOS/Android sheet deceleration
         const eased = 1 - Math.pow(1 - progress, 3);
-        el.scrollTop = startScrollTop + distance * eased;
-        lastKnownScrollTop = el.scrollTop;
+        const liveTarget = isNearBottomRef.current
+          ? Math.max(0, el.scrollHeight - el.clientHeight)
+          : targetScrollTop;
+        el.scrollTop = startScrollTop + (liveTarget - startScrollTop) * eased;
+        lastKnownScrollTopRef.current = el.scrollTop;
 
         if (progress < 1) {
-          scrollAnimRafId = requestAnimationFrame(step);
+          scrollAnimRafRef.current = requestAnimationFrame(step);
         } else {
-          scrollAnimRafId = null;
-          el.scrollTop = targetScrollTop;
-          lastKnownScrollTop = el.scrollTop;
-          isProgrammaticScroll = false;
-          wasNearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
-          updateScrollButtonState();
+          scrollAnimRafRef.current = null;
+          el.scrollTop = liveTarget;
+          lastKnownScrollTopRef.current = el.scrollTop;
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+            updateScrollButtonState();
+          });
         }
       };
 
-      scrollAnimRafId = requestAnimationFrame(step);
+      scrollAnimRafRef.current = requestAnimationFrame(step);
     };
 
     const syncScrollForContainerResize = () => {
@@ -353,11 +521,11 @@ export function ChatInterface({
       if (nextClientHeight !== prevClientHeight) {
         const deltaHeight = prevClientHeight - nextClientHeight;
         const nextScrollTop = computeScrollTopOnContainerResize({
-          prevScrollTop: lastKnownScrollTop,
+          prevScrollTop: lastKnownScrollTopRef.current,
           prevClientHeight,
           nextClientHeight,
           nextScrollHeight,
-          wasNearBottom,
+          wasNearBottom: isNearBottomRef.current,
         });
 
         prevClientHeight = nextClientHeight;
@@ -373,18 +541,34 @@ export function ChatInterface({
             prefersReducedMotion,
           })
         ) {
-          animateScrollTo(nextScrollTop, 230);
+          animateResizeScrollTo(nextScrollTop, 230);
         } else {
-          cancelScrollAnimation();
-          isProgrammaticScroll = true;
+          cancelActiveScrollAnimation();
+          isProgrammaticScrollRef.current = true;
           el.scrollTop = nextScrollTop;
-          lastKnownScrollTop = el.scrollTop;
-          requestAnimationFrame(() => {
-            isProgrammaticScroll = false;
+          lastKnownScrollTopRef.current = el.scrollTop;
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+            updateScrollButtonState();
           });
-          wasNearBottom = isNearBottomScroll(el.scrollTop, nextClientHeight, nextScrollHeight);
-          updateScrollButtonState();
         }
+      } else if (isNearBottomRef.current && scrollAnimRafRef.current === null) {
+        // Content grew inside the message list while pinned to bottom — keep flush above composer
+        const target = Math.max(0, nextScrollHeight - nextClientHeight);
+        if (Math.abs(target - el.scrollTop) > 1) {
+          isProgrammaticScrollRef.current = true;
+          el.scrollTop = target;
+          lastKnownScrollTopRef.current = el.scrollTop;
+          if (programmaticResetRafRef.current !== null) {
+            cancelAnimationFrame(programmaticResetRafRef.current);
+          }
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+          });
+        }
+        setShowScrollToBottom(false);
       } else {
         updateScrollButtonState();
       }
@@ -397,16 +581,27 @@ export function ChatInterface({
         syncScrollForContainerResize();
         return;
       }
-      if (isProgrammaticScroll) return;
-      lastKnownScrollTop = el.scrollTop;
-      wasNearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 72);
-      isNearBottomRef.current = wasNearBottom;
+      if (isProgrammaticScrollRef.current) {
+        lastKnownScrollTopRef.current = el.scrollTop;
+        return;
+      }
+      const nextPinned = computeAutoScrollStateAfterScroll({
+        scrollTop: el.scrollTop,
+        prevScrollTop: lastKnownScrollTopRef.current,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+        isProgrammaticScroll: false,
+        wasAutoScrollPinned: isNearBottomRef.current,
+        thresholdPx: 80,
+      });
+      lastKnownScrollTopRef.current = el.scrollTop;
+      isNearBottomRef.current = nextPinned;
       updateScrollButtonState();
     };
 
     const handleUserScrollInterrupt = () => {
-      if (scrollAnimRafId !== null) {
-        cancelScrollAnimation();
+      if (scrollAnimRafRef.current !== null) {
+        cancelActiveScrollAnimation();
       }
     };
 
@@ -428,12 +623,15 @@ export function ChatInterface({
     if (typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(syncScrollForContainerResize);
       observer.observe(el);
+      if (messagesContentRef.current) {
+        observer.observe(messagesContentRef.current);
+      }
     }
     const vv = window.visualViewport;
     vv?.addEventListener('resize', handleViewportResize);
 
     return () => {
-      cancelScrollAnimation();
+      cancelActiveScrollAnimation();
       if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
       el.removeEventListener('scroll', handleScroll);
       el.removeEventListener('touchstart', handleUserScrollInterrupt);
@@ -441,7 +639,7 @@ export function ChatInterface({
       observer?.disconnect();
       vv?.removeEventListener('resize', handleViewportResize);
     };
-  }, [hasMessagesView]);
+  }, [hasMessagesView, cancelActiveScrollAnimation]);
 
   // Auto-resize composer textarea cleanly from exact single-row 40px up to 160px
   // without allowing long placeholder text to inflate the empty composer on mobile.
@@ -502,7 +700,26 @@ export function ChatInterface({
   };
 
   const handleModelChange = (nextModelId: string) => {
+    lastSyncedModelIdRef.current = nextModelId;
+    const nextModel = chatModels.find((m) => m.id === nextModelId);
+    if (nextModel) {
+      const detectedFamily = classifyModelProviderFamily(nextModel);
+      if (detectedFamily) {
+        setSelectedProviderFamily(detectedFamily);
+      }
+    }
     onSelectModel(nextModelId);
+  };
+
+  const handleProviderFamilyChange = (nextFamily: AIProviderFamilyId) => {
+    setSelectedProviderFamily(nextFamily);
+    const nextModel = resolveDefaultModelForFamily(chatModels, nextFamily, activeModel?.id);
+    if (nextModel) {
+      lastSyncedModelIdRef.current = nextModel.id;
+      if (nextModel.id !== activeModel?.id) {
+        onSelectModel(nextModel.id);
+      }
+    }
   };
 
   const triggerFilePicker = (kind: 'all' | 'image') => {
@@ -717,7 +934,7 @@ export function ChatInterface({
           conversationId: 'guest',
           role: 'user',
           content: opts.content,
-          modelId: 'mdl-gemini-hydrogen',
+          modelId: activeModel?.id || 'mdl-or-free-router',
           attachments: [],
           inputTokens: 0,
           outputTokens: 0,
@@ -752,7 +969,7 @@ export function ChatInterface({
                 conversationId: 'guest',
                 role: 'assistant',
                 content: accumulated,
-                modelId: activeModel?.id || 'mdl-gemini-hydrogen',
+                modelId: activeModel?.id || 'mdl-or-free-router',
                 attachments: [],
                 inputTokens: summary.inputTokens,
                 outputTokens: summary.outputTokens,
@@ -806,7 +1023,7 @@ export function ChatInterface({
               conversationId: 'guest',
               role: 'assistant',
               content: accumulated,
-              modelId: 'mdl-gemini-hydrogen',
+              modelId: activeModel?.id || 'mdl-or-free-router',
               attachments: [],
               inputTokens: 0,
               outputTokens: 0,
@@ -1162,7 +1379,7 @@ export function ChatInterface({
         </div>
       )}
 
-      <div className="relative rounded-[28px] border border-[#E6E6E8] dark:border-[#3D3D3D] bg-white dark:bg-[#2B2B2B] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] hover:border-[#D4D4D8] dark:hover:border-[#4F4F4F] px-2 sm:px-2.5 py-1.5 flex items-end gap-1 transition-all duration-200 focus-within:border-[#C7C7CC] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.09)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.34)]">
+      <div className="relative rounded-[24px] border border-[#E6E6E8] dark:border-[#3D3D3D] bg-white dark:bg-[#2B2B2B] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] hover:border-[#D4D4D8] dark:hover:border-[#4F4F4F] px-2.5 sm:px-3 pt-2 pb-2 transition-all duration-200 focus-within:border-[#C7C7CC] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.09)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.34)]">
         <input
           ref={fileInputRef}
           type="file"
@@ -1187,136 +1404,7 @@ export function ChatInterface({
             onError={(msg) => setError(msg)}
           />
         ) : (
-          <>
-            {/* ChatGPT-style Multi-Option Attach (+) Menu */}
-            <div ref={attachMenuRef} className="relative shrink-0">
-              <button
-                type="button"
-                onClick={() => setAttachMenuOpen((prev) => !prev)}
-                disabled={isStreaming}
-                aria-label="Add photos, files, or tools"
-                aria-expanded={attachMenuOpen}
-                aria-haspopup="menu"
-                className={`w-10 h-10 rounded-full inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 ${
-                  attachMenuOpen
-                    ? 'bg-[#EFEFEF] dark:bg-[#3F3F3F] text-[#0D0D0D] dark:text-white'
-                    : 'text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D]'
-                }`}
-              >
-                <Plus
-                  className={`w-[21px] h-[21px] stroke-[1.9] transition-transform duration-200 ${
-                    attachMenuOpen ? 'rotate-45' : ''
-                  }`}
-                />
-              </button>
-
-              <AnimatePresence>
-                {attachMenuOpen && (
-                  <motion.div
-                    key="attach-menu-popover"
-                    role="menu"
-                    aria-label="Attachment and tool options"
-                    variants={popoverVariants}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
-                    className="absolute bottom-full left-0 mb-2.5 w-60 rounded-2xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 z-40 origin-bottom-left"
-                  >
-                    {fileUploadEnabled && (
-                      <>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => triggerFilePicker('all')}
-                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                        >
-                          <Paperclip className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                          <span>Add photos &amp; files</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => triggerFilePicker('image')}
-                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                        >
-                          <ImageIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                          <span>Upload image</span>
-                        </button>
-                        <div className="my-1.5 border-t border-[#EBEBEB] dark:border-[#383838]" />
-                      </>
-                    )}
-
-                    {imageStudioEnabled && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setAttachMenuOpen(false);
-                          onNavigateSection?.('images');
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                      >
-                        <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                        <span>Create image</span>
-                      </button>
-                    )}
-                    {videoStudioEnabled && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setAttachMenuOpen(false);
-                          onNavigateSection?.('videos');
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                      >
-                        <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                        <span>Create video</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setAttachMenuOpen(false);
-                        onNavigateSection?.('writing');
-                      }}
-                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                    >
-                      <PenTool className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                      <span>AI Writing</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setAttachMenuOpen(false);
-                        onNavigateSection?.('coding');
-                      }}
-                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                    >
-                      <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                      <span>AI Coding</span>
-                    </button>
-                    {fileUploadEnabled && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setAttachMenuOpen(false);
-                          onNavigateSection?.('file');
-                        }}
-                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                      >
-                        <FileText className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                        <span>Analyze document</span>
-                      </button>
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
+          <div className="flex flex-col gap-1.5">
             <label htmlFor="chat-composer" className="sr-only">
               {modeMeta.placeholder}
             </label>
@@ -1329,88 +1417,242 @@ export function ChatInterface({
               onKeyDown={handleKeyDown}
               disabled={isStreaming}
               placeholder={modeMeta.placeholder}
-              className={`flex-1 min-w-0 max-h-40 resize-none bg-transparent py-2 px-1 text-[16px] sm:text-[14.5px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
-                !input ? 'h-10 overflow-hidden' : ''
+              className={`w-full min-w-0 max-h-40 resize-none bg-transparent pt-1 pb-0.5 px-1.5 text-[16px] sm:text-[14.5px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
+                !input ? 'h-9 overflow-hidden' : ''
               }`}
             />
 
-            {/* ChatGPT-style Voice Dictation Mic Button (Auto-detects any spoken language) */}
-            {voiceChatEnabled && (
-              <button
-                type="button"
-                onClick={handleStartDictation}
-                disabled={isStreaming}
-                aria-label="Voice dictation"
-                title="Dictate in any language"
-                className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D] active:scale-95 transition-all disabled:opacity-40"
-              >
-                <Mic className="w-[20px] h-[20px] stroke-[1.9]" />
-              </button>
-            )}
+            {/* Bottom Composer Toolbar: Attach (+) + Filtered Model Switcher (left) | Mic + Primary Action (right) */}
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1 min-w-0 flex-1">
+                {/* ChatGPT-style Multi-Option Attach (+) Menu */}
+                <div ref={attachMenuRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setAttachMenuOpen((prev) => !prev)}
+                    disabled={isStreaming}
+                    aria-label="Add photos, files, or tools"
+                    aria-expanded={attachMenuOpen}
+                    aria-haspopup="menu"
+                    className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 ${
+                      attachMenuOpen
+                        ? 'bg-[#EFEFEF] dark:bg-[#3F3F3F] text-[#0D0D0D] dark:text-white'
+                        : 'text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D]'
+                    }`}
+                  >
+                    <Plus
+                      className={`w-[20px] h-[20px] stroke-[1.9] transition-transform duration-200 ${
+                        attachMenuOpen ? 'rotate-45' : ''
+                      }`}
+                    />
+                  </button>
 
-            {/* Rightmost Circular Primary Action: Smooth animated swap between Stop / Send / Live Voice */}
-            <AnimatePresence mode="popLayout" initial={false}>
-              {isStreaming ? (
-                <motion.button
-                  key="action-stop"
-                  variants={composerActionVariants}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  type="button"
-                  onClick={handleStop}
-                  aria-label="Stop generating"
-                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-opacity duration-150"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                </motion.button>
-              ) : hasDraft ? (
-                <motion.button
-                  key="action-send"
-                  variants={composerActionVariants}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  type="button"
-                  onClick={handleSend}
-                  aria-label="Send message"
-                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.3)] active:scale-95 transition-colors duration-150"
-                >
-                  <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
-                </motion.button>
-              ) : voiceChatEnabled ? (
-                <motion.button
-                  key="action-voice"
-                  variants={composerActionVariants}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  type="button"
-                  onClick={handleOpenVoiceChat}
-                  aria-label="Start live voice chat"
-                  title="Live Voice (Auto language)"
-                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.32)] active:scale-95 transition-colors duration-150"
-                >
-                  <AudioLines className="w-[20px] h-[20px] stroke-[2.1]" />
-                </motion.button>
-              ) : (
-                <motion.button
-                  key="action-disabled"
-                  variants={composerActionVariants}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  type="button"
-                  onClick={handleSend}
-                  disabled
-                  aria-label="Send message"
-                  className="w-10 h-10 rounded-full shrink-0 inline-flex items-center justify-center bg-[#A3BCF7] dark:bg-[#2F4B85] text-white/95 transition-colors duration-150 disabled:cursor-default"
-                >
-                  <ArrowUp className="w-[19px] h-[19px] stroke-[2.3]" />
-                </motion.button>
-              )}
-            </AnimatePresence>
-          </>
+                  <AnimatePresence>
+                    {attachMenuOpen && (
+                      <motion.div
+                        key="attach-menu-popover"
+                        role="menu"
+                        aria-label="Attachment and tool options"
+                        variants={popoverVariants}
+                        initial="initial"
+                        animate="animate"
+                        exit="exit"
+                        className="absolute bottom-full left-0 mb-2.5 w-60 rounded-2xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 z-40 origin-bottom-left"
+                      >
+                        {fileUploadEnabled && (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => triggerFilePicker('all')}
+                              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                            >
+                              <Paperclip className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                              <span>Add photos &amp; files</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => triggerFilePicker('image')}
+                              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                            >
+                              <ImageIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                              <span>Upload image</span>
+                            </button>
+                            <div className="my-1.5 border-t border-[#EBEBEB] dark:border-[#383838]" />
+                          </>
+                        )}
+
+                        {imageStudioEnabled && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onNavigateSection?.('images');
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Create image</span>
+                          </button>
+                        )}
+                        {videoStudioEnabled && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onNavigateSection?.('videos');
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Create video</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            onNavigateSection?.('writing');
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <PenTool className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>AI Writing</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            onNavigateSection?.('coding');
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>AI Coding</span>
+                        </button>
+                        {fileUploadEnabled && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onNavigateSection?.('file');
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <FileText className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Analyze document</span>
+                          </button>
+                        )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+
+                {/* Inline Model Switcher (filtered strictly by top-bar AI provider selection) */}
+                <ModelSelectorDropdown
+                  models={familyModels}
+                  selectedModelId={activeModel?.id || ''}
+                  onSelectModel={handleModelChange}
+                  isGuest={isGuest}
+                  variant="composer"
+                  placement="top"
+                  leadingIcon={<ProviderBrandLogo family={selectedProviderFamily} size="sm" />}
+                  label={`Select ${activeFamilyMeta.label} model`}
+                  emptyText={
+                    chatModels.length === 0
+                      ? 'Loading models...'
+                      : `No ${activeFamilyMeta.label} models`
+                  }
+                  testId="composer-model-selector"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {/* ChatGPT-style Voice Dictation Mic Button (Auto-detects any spoken language) */}
+                {voiceChatEnabled && (
+                  <button
+                    type="button"
+                    onClick={handleStartDictation}
+                    disabled={isStreaming}
+                    aria-label="Voice dictation"
+                    title="Dictate in any language"
+                    className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D] active:scale-95 transition-all disabled:opacity-40"
+                  >
+                    <Mic className="w-[19px] h-[19px] stroke-[1.9]" />
+                  </button>
+                )}
+
+                {/* Rightmost Circular Primary Action: Smooth animated swap between Stop / Send / Live Voice */}
+                <AnimatePresence mode="popLayout" initial={false}>
+                  {isStreaming ? (
+                    <motion.button
+                      key="action-stop"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleStop}
+                      aria-label="Stop generating"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-opacity duration-150"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    </motion.button>
+                  ) : hasDraft ? (
+                    <motion.button
+                      key="action-send"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleSend}
+                      aria-label="Send message"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.3)] active:scale-95 transition-colors duration-150"
+                    >
+                      <ArrowUp className="w-[18px] h-[18px] stroke-[2.3]" />
+                    </motion.button>
+                  ) : voiceChatEnabled ? (
+                    <motion.button
+                      key="action-voice"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleOpenVoiceChat}
+                      aria-label="Start live voice chat"
+                      title="Live Voice (Auto language)"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.32)] active:scale-95 transition-colors duration-150"
+                    >
+                      <AudioLines className="w-[19px] h-[19px] stroke-[2.1]" />
+                    </motion.button>
+                  ) : (
+                    <motion.button
+                      key="action-disabled"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleSend}
+                      disabled
+                      aria-label="Send message"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#A3BCF7] dark:bg-[#2F4B85] text-white/95 transition-colors duration-150 disabled:cursor-default"
+                    >
+                      <ArrowUp className="w-[18px] h-[18px] stroke-[2.3]" />
+                    </motion.button>
+                  )}
+                </AnimatePresence>
+              </div>
+            </div>
+          </div>
         )}
       </div>
 
@@ -1504,16 +1746,13 @@ export function ChatInterface({
             </button>
           )}
 
-          {/* Custom Animated Model Selector Dropdown (NO native select popup on mobile!) */}
-          <div className="min-w-0 flex-1 max-w-[162px] sm:max-w-[260px] md:max-w-[300px]">
-            <ModelSelectorDropdown
-              models={chatModels}
-              selectedModelId={activeModel?.id || ''}
-              onSelectModel={handleModelChange}
-              isGuest={isGuest}
-              variant="header"
-              label="Select AI Model"
-              emptyText={siteName}
+          {/* Top-Bar AI Provider Switcher (Admin-enabled providers with official logos) */}
+          <div className="min-w-0 flex-1 max-w-[180px] sm:max-w-[260px] md:max-w-[300px]">
+            <ProviderSelectorDropdown
+              selectedFamily={selectedProviderFamily}
+              onSelectFamily={handleProviderFamilyChange}
+              modelCountsByFamily={modelCountsByFamily}
+              visibleFamilies={visibleProviderFamilies}
             />
           </div>
 
@@ -1814,9 +2053,9 @@ export function ChatInterface({
           <div
             ref={scrollContainerRef}
             data-testid="chat-message-scroller"
-            className="flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] px-3.5 sm:px-6 pt-3.5 pb-5"
+            className="flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] px-3.5 sm:px-6 pt-3.5 pb-8"
           >
-            <div className="w-full max-w-3xl min-w-0 mx-auto space-y-5 sm:space-y-6">
+            <div ref={messagesContentRef} className="w-full max-w-3xl min-w-0 mx-auto space-y-5 sm:space-y-6">
               {messages.map((msg, idx) => {
                 const isLastAssistant = msg.role !== 'user' && idx === messages.length - 1;
                 const isEditingThis = editingMessageId === msg.id;
@@ -1932,11 +2171,7 @@ export function ChatInterface({
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 8, scale: 0.9 }}
                   transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                  onClick={() => {
-                    const el = scrollContainerRef.current;
-                    if (!el) return;
-                    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-                  }}
+                  onClick={() => scrollToBottom('smooth')}
                   className="absolute -top-11 left-1/2 -translate-x-1/2 z-20 w-9 h-9 rounded-full bg-white dark:bg-[#2E2E2E] border border-[#E5E5E5] dark:border-[#424242] shadow-[0_4px_14px_rgba(0,0,0,0.12)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F5F5F5] dark:hover:bg-[#383838] active:scale-95 transition-colors"
                 >
                   <ArrowDown className="w-4 h-4 stroke-[2.2]" />

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeAutoScrollStateAfterScroll,
   computeScrollTopOnContainerResize,
   computeViewportHeightPx,
   isKeyboardLikelyOpen,
@@ -144,5 +145,59 @@ test('shouldSmoothAnimateResize animates discrete keyboard jumps and frame-locks
   assert.equal(
     shouldSmoothAnimateResize({ deltaHeight: 320, scrollDiff: 320, prefersReducedMotion: true }),
     false
+  );
+});
+
+test('computeAutoScrollStateAfterScroll stays pinned during programmatic scroll and content growth, and unpins only when user scrolls upward', () => {
+  // 1. Programmatic smooth scroll mid-flight (still 180px above bottom) MUST stay pinned
+  assert.equal(
+    computeAutoScrollStateAfterScroll({
+      scrollTop: 520,
+      prevScrollTop: 500,
+      clientHeight: 650,
+      scrollHeight: 1350,
+      isProgrammaticScroll: true,
+      wasAutoScrollPinned: true,
+    }),
+    true
+  );
+
+  // 2. New message / streaming tokens expand scrollHeight while scrollTop didn't move up -> stay pinned!
+  assert.equal(
+    computeAutoScrollStateAfterScroll({
+      scrollTop: 750,
+      prevScrollTop: 750,
+      clientHeight: 650,
+      scrollHeight: 1580,
+      isProgrammaticScroll: false,
+      wasAutoScrollPinned: true,
+    }),
+    true
+  );
+
+  // 3. User actively scrolls upward away from bottom -> unpin auto-scroll
+  assert.equal(
+    computeAutoScrollStateAfterScroll({
+      scrollTop: 620,
+      prevScrollTop: 750,
+      clientHeight: 650,
+      scrollHeight: 1580,
+      isProgrammaticScroll: false,
+      wasAutoScrollPinned: true,
+    }),
+    false
+  );
+
+  // 4. User scrolls back down near bottom -> re-pin auto-scroll
+  assert.equal(
+    computeAutoScrollStateAfterScroll({
+      scrollTop: 890,
+      prevScrollTop: 620,
+      clientHeight: 650,
+      scrollHeight: 1580,
+      isProgrammaticScroll: false,
+      wasAutoScrollPinned: false,
+    }),
+    true
   );
 });

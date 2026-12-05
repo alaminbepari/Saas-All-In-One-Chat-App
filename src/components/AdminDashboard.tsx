@@ -6,11 +6,22 @@ import {
   pageRouteVariants,
 } from '../lib/motionConfig';
 import { CustomSelectDropdown } from './CustomSelectDropdown';
+import { AdminModelsCatalog } from './AdminModelsCatalog';
+import {
+  DEFAULT_PROVIDER_FAMILY_VISIBILITY,
+  getProviderFamilyMeta,
+  parseProviderFamilyVisibility,
+  type AdminModelGroupId,
+  type AIProviderFamilyId,
+  type ProviderFamilyVisibilityMap,
+} from '../lib/providerFamilyUtils';
 import {
   Activity,
   ArrowLeft,
   BarChart3,
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   CreditCard,
@@ -36,6 +47,7 @@ import {
   Users,
   Wifi,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   Area,
@@ -51,7 +63,11 @@ import type {
   AIProviderRecord,
   AdminActivityLogRecord,
   AdminSecurityEventRecord,
+  AutomatedGatewayConfig,
   CreditTransactionRecord,
+  GatewayStatusInfo,
+  ManualAccountType,
+  ManualPaymentConfig,
   ModelCapability,
   PaymentRecord,
   SubscriptionPlanRecord,
@@ -65,9 +81,18 @@ import {
   isChatCapableModel,
   validateStrongAdminPassword,
 } from '../../shared/billingLogic';
+import {
+  DEFAULT_AUTOMATED_GATEWAY_CONFIG,
+  DEFAULT_MANUAL_BDT_RATE,
+  getManualTransferActionLabel,
+} from '../../shared/manualPaymentLogic';
 import { api } from '../lib/api';
 import { auth } from '../lib/firebase';
-import { saveFirestoreAppConfig } from '../lib/firestoreSync';
+import {
+  loadFirestorePaymentConfig,
+  saveFirestoreAppConfig,
+  saveFirestorePaymentConfig,
+} from '../lib/firestoreSync';
 
 const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
 const ALL_CAPABILITIES: ModelCapability[] = [
@@ -169,6 +194,10 @@ export function AdminDashboard({
     Record<string, { loading?: boolean; ok?: boolean; latencyMs?: number; message?: string }>
   >({});
   const [models, setModels] = useState<AIModelRecord[]>([]);
+  const [providerFamilyVisibility, setProviderFamilyVisibility] =
+    useState<ProviderFamilyVisibilityMap>(DEFAULT_PROVIDER_FAMILY_VISIBILITY);
+  const [togglingFamilyId, setTogglingFamilyId] = useState<string | null>(null);
+  const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
   const [showAddModel, setShowAddModel] = useState(false);
   const [editingModel, setEditingModel] = useState<AIModelRecord | null>(null);
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
@@ -212,6 +241,30 @@ export function AdminDashboard({
   // Financials & Usage
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
+  const [manualPaymentConfig, setManualPaymentConfig] = useState<ManualPaymentConfig>({
+    enabled: true,
+    bkashEnabled: true,
+    bkashNumber: '',
+    bkashAccountType: 'personal',
+    nagadEnabled: true,
+    nagadNumber: '',
+    nagadAccountType: 'personal',
+    bdtRate: DEFAULT_MANUAL_BDT_RATE,
+    instructions: '',
+  });
+  const [savingManualPay, setSavingManualPay] = useState(false);
+  const [manualPayFeedback, setManualPayFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [automatedGatewayConfig, setAutomatedGatewayConfig] = useState<AutomatedGatewayConfig>(
+    DEFAULT_AUTOMATED_GATEWAY_CONFIG
+  );
+  const [automatedGateways, setAutomatedGateways] = useState<GatewayStatusInfo[]>([]);
+  const [savingAutomatedGateways, setSavingAutomatedGateways] = useState(false);
+  const [paymentFilter, setPaymentFilter] = useState<'all' | 'pending' | 'verified' | 'failed'>('all');
+  const [paymentActionBusyId, setPaymentActionBusyId] = useState<string | null>(null);
+  const [copiedTrxId, setCopiedTrxId] = useState<string | null>(null);
   const [usageLogs, setUsageLogs] = useState<UsageLogRecord[]>([]);
   const [usageSearch, setUsageSearch] = useState('');
   const [usageStatusFilter, setUsageStatusFilter] = useState<'all' | 'success' | 'error'>('all');
@@ -265,6 +318,7 @@ export function AdminDashboard({
       } else if (tab === 'models') {
         const [mRes, pRes] = await Promise.all([api.adminModels(), api.adminProviders()]);
         setModels(mRes.models);
+        setProviderFamilyVisibility(parseProviderFamilyVisibility(mRes.providerFamilyVisibility));
         setProviders(pRes.providers);
       } else if (tab === 'plans') {
         const [pRes, mRes] = await Promise.all([api.adminPlans(), api.adminModels()]);
@@ -274,6 +328,42 @@ export function AdminDashboard({
         const res = await api.adminFinancials();
         setPayments(res.payments);
         setSubscriptions(res.subscriptions);
+        let effectiveManual = res.manualPayment;
+        let effectiveAuto = res.automatedGatewayConfig;
+
+        // If local SQLite has no saved bKash/Nagad numbers (e.g. after server restart),
+        // restore from Firestore cloud backup and re-sync to server SQLite automatically.
+        if (
+          effectiveManual &&
+          !effectiveManual.bkashNumber.trim() &&
+          !effectiveManual.nagadNumber.trim()
+        ) {
+          const cloudBackup = await loadFirestorePaymentConfig();
+          if (
+            cloudBackup &&
+            (cloudBackup.manualPayment.bkashNumber.trim() ||
+              cloudBackup.manualPayment.nagadNumber.trim())
+          ) {
+            effectiveManual = cloudBackup.manualPayment;
+            void api.adminUpdateManualPaymentConfig(cloudBackup.manualPayment).catch(() => {});
+            if (cloudBackup.automatedGateways) {
+              effectiveAuto = cloudBackup.automatedGateways;
+              void api
+                .adminUpdateAutomatedGatewayConfig(cloudBackup.automatedGateways)
+                .catch(() => {});
+            }
+          }
+        }
+
+        if (effectiveManual) {
+          setManualPaymentConfig(effectiveManual);
+        }
+        if (effectiveAuto) {
+          setAutomatedGatewayConfig(effectiveAuto);
+        }
+        if (res.automatedGateways) {
+          setAutomatedGateways(res.automatedGateways);
+        }
       } else if (tab === 'usage') {
         const res = await api.adminUsageLogs({
           q: usageSearch.trim() || undefined,
@@ -307,6 +397,95 @@ export function AdminDashboard({
       void loadTabData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update user status.');
+    }
+  };
+
+  const handleSaveManualPaymentConfig = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingManualPay(true);
+    setError(null);
+    setManualPayFeedback(null);
+    try {
+      const res = await api.adminUpdateManualPaymentConfig(manualPaymentConfig);
+      const savedConfig = res.manualPayment ?? manualPaymentConfig;
+      setManualPaymentConfig(savedConfig);
+      const cloudSaved = await saveFirestorePaymentConfig({
+        manualPayment: savedConfig,
+        automatedGateways: automatedGatewayConfig,
+        updatedBy: auth.currentUser?.email || user.email,
+      });
+      const successMsg = cloudSaved
+        ? 'Manual bKash & Nagad settings saved (synced to server & cloud).'
+        : 'Manual bKash & Nagad settings saved.';
+      setManualPayFeedback({ type: 'success', text: successMsg });
+      flashNotice(successMsg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save manual payment settings.';
+      setManualPayFeedback({ type: 'error', text: msg });
+      setError(msg);
+    } finally {
+      setSavingManualPay(false);
+    }
+  };
+
+  const handleSaveAutomatedGateways = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingAutomatedGateways(true);
+    setError(null);
+    try {
+      const res = await api.adminUpdateAutomatedGatewayConfig(automatedGatewayConfig);
+      const savedAuto = res.automatedGatewayConfig ?? automatedGatewayConfig;
+      setAutomatedGatewayConfig(savedAuto);
+      if (res.automatedGateways) {
+        setAutomatedGateways(res.automatedGateways);
+      }
+      void saveFirestorePaymentConfig({
+        manualPayment: manualPaymentConfig,
+        automatedGateways: savedAuto,
+        updatedBy: auth.currentUser?.email || user.email,
+      });
+      flashNotice('Automated payment gateway visibility saved.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to save automated payment gateway settings.'
+      );
+    } finally {
+      setSavingAutomatedGateways(false);
+    }
+  };
+
+  const handleCopyTrx = async (trxId: string) => {
+    try {
+      await navigator.clipboard.writeText(trxId);
+      setCopiedTrxId(trxId);
+      setTimeout(() => setCopiedTrxId((prev) => (prev === trxId ? null : prev)), 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
+
+  const handlePaymentDecision = async (
+    payment: PaymentRecord,
+    nextStatus: 'verified' | 'failed' | 'refunded'
+  ) => {
+    setPaymentActionBusyId(payment.id);
+    setError(null);
+    try {
+      await api.adminUpdatePayment(payment.id, nextStatus);
+      if (nextStatus === 'verified') {
+        flashNotice(
+          `Approved payment and activated ${payment.planName || 'plan'} for ${payment.userEmail || 'user'}.`
+        );
+      } else if (nextStatus === 'failed') {
+        flashNotice(`Rejected manual payment ${payment.manualMeta?.trxId || payment.id}.`);
+      } else {
+        flashNotice(`Marked payment ${payment.id} as refunded.`);
+      }
+      await loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update payment status.');
+    } finally {
+      setPaymentActionBusyId(null);
     }
   };
 
@@ -447,13 +626,53 @@ export function AdminDashboard({
   };
 
   const handleToggleModel = async (m: AIModelRecord) => {
+    setTogglingModelId(m.id);
     try {
       await api.adminUpdateModel(m.id, { isActive: !m.isActive });
-      flashNotice(`${m.displayName} ${!m.isActive ? 'enabled' : 'disabled'}.`);
+      setModels((prev) =>
+        prev.map((row) => (row.id === m.id ? { ...row, isActive: !m.isActive } : row))
+      );
+      flashNotice(`${m.displayName} ${!m.isActive ? 'enabled' : 'disabled'} for users.`);
+      onCatalogUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update model.');
+    } finally {
+      setTogglingModelId(null);
+    }
+  };
+
+  const handleToggleProviderFamily = async (familyId: AIProviderFamilyId, enabled: boolean) => {
+    setTogglingFamilyId(familyId);
+    try {
+      const res = await api.adminUpdateProviderFamilyVisibility(familyId, enabled);
+      setProviderFamilyVisibility(parseProviderFamilyVisibility(res.providerFamilyVisibility));
+      const meta = getProviderFamilyMeta(familyId);
+      flashNotice(
+        `${meta.label} provider ${enabled ? 'enabled' : 'disabled'} — user switcher updated.`
+      );
+      onCatalogUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update provider visibility.');
+    } finally {
+      setTogglingFamilyId(null);
+    }
+  };
+
+  const handleBulkToggleFamilyModels = async (groupId: AdminModelGroupId, isActive: boolean) => {
+    setTogglingFamilyId(groupId);
+    try {
+      const res = await api.adminBulkToggleFamilyModels(groupId, isActive);
+      const label =
+        groupId === 'media' ? 'Image & Video Studio' : getProviderFamilyMeta(groupId).label;
+      flashNotice(
+        `${isActive ? 'Enabled' : 'Disabled'} ${res.affectedCount} ${label} model${res.affectedCount === 1 ? '' : 's'}.`
+      );
       onCatalogUpdated();
       void loadTabData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update model.');
+      setError(err instanceof Error ? err.message : 'Failed to update provider models.');
+    } finally {
+      setTogglingFamilyId(null);
     }
   };
 
@@ -1675,20 +1894,7 @@ export function AdminDashboard({
 
             {/* MODELS TAB */}
             {tab === 'models' && (
-              <div className="space-y-4">
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowAddModel((v) => !v);
-                      setEditingModel(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Add AI Model</span>
-                  </button>
-                </div>
+              <div className="space-y-5">
 
                 {showAddModel && (
                   <form
@@ -2150,77 +2356,30 @@ export function AdminDashboard({
                   </form>
                 )}
 
-                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead>
-                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
-                          <th className="py-3 px-4">Model</th>
-                          <th className="py-3 px-4">Provider</th>
-                          <th className="py-3 px-4 text-right">Credit Cost</th>
-                          <th className="py-3 px-4 text-right">Min Tier</th>
-                          <th className="py-3 px-4 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
-                        {models.map((m) => (
-                          <tr key={m.id}>
-                            <td className="py-3 px-4">
-                              <p className="font-medium text-slate-900 dark:text-white">
-                                {m.displayName}
-                              </p>
-                              <p className="text-xs font-mono text-slate-500">
-                                {m.modelKey} · {m.capabilities.join(', ')}
-                              </p>
-                            </td>
-                            <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
-                              {m.providerName}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
-                              {m.creditCostBase} + {m.creditCostPer1kTokens}/1k
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
-                              Tier {m.minPlanTier}
-                            </td>
-                            <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                              <button
-                                type="button"
-                                onClick={() => void handleToggleModel(m)}
-                                className={`px-2.5 py-1 rounded text-xs font-medium ${
-                                  m.isActive
-                                    ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
-                                    : 'bg-slate-200 dark:bg-[#1B2234] text-slate-500'
-                                }`}
-                              >
-                                {m.isActive ? 'Active' : 'Disabled'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingModel({ ...m, capabilities: [...m.capabilities] });
-                                  setShowAddModel(false);
-                                  setConfirmDeleteModelId(null);
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-[#242B3E] text-xs hover:bg-slate-100 dark:hover:bg-[#171C2C]"
-                              >
-                                <Pencil className="w-3 h-3" />
-                                <span>Edit</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteModel(m)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-200 dark:border-red-500/30 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>{confirmDeleteModelId === m.id ? 'Confirm' : 'Delete'}</span>
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <AdminModelsCatalog
+                  models={models}
+                  providerFamilyVisibility={providerFamilyVisibility}
+                  togglingFamilyId={togglingFamilyId}
+                  togglingModelId={togglingModelId}
+                  confirmDeleteModelId={confirmDeleteModelId}
+                  onToggleProviderFamily={(familyId, enabled) =>
+                    void handleToggleProviderFamily(familyId, enabled)
+                  }
+                  onBulkToggleFamilyModels={(groupId, isActive) =>
+                    void handleBulkToggleFamilyModels(groupId, isActive)
+                  }
+                  onToggleModel={(m) => void handleToggleModel(m)}
+                  onEditModel={(m) => {
+                    setEditingModel({ ...m, capabilities: [...m.capabilities] });
+                    setShowAddModel(false);
+                    setConfirmDeleteModelId(null);
+                  }}
+                  onDeleteModel={(m) => void handleDeleteModel(m)}
+                  onOpenAddModel={() => {
+                    setShowAddModel((v) => !v);
+                    setEditingModel(null);
+                  }}
+                />
               </div>
             )}
 
@@ -2738,102 +2897,699 @@ export function AdminDashboard({
             )}
 
             {/* FINANCIALS TAB */}
-            {tab === 'financials' && (
-              <div className="space-y-6">
-                <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
-                  <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
-                      <h2 className="font-display text-sm font-semibold">
-                        Payment Transactions ({payments.length})
-                      </h2>
+            {tab === 'financials' && (() => {
+              const pendingManualCount = payments.filter(
+                (p) => p.gateway === 'manual' && p.status === 'pending'
+              ).length;
+              const filteredPayments = payments.filter((p) =>
+                paymentFilter === 'all' ? true : p.status === paymentFilter
+              );
+              const bkashConfigured =
+                manualPaymentConfig.bkashEnabled && manualPaymentConfig.bkashNumber.trim().length > 0;
+              const nagadConfigured =
+                manualPaymentConfig.nagadEnabled && manualPaymentConfig.nagadNumber.trim().length > 0;
+              const anyManualReady =
+                manualPaymentConfig.enabled && (bkashConfigured || nagadConfigured);
+
+              return (
+                <div className="space-y-6">
+                  {/* Manual bKash & Nagad Gateway Configuration */}
+                  <form
+                    onSubmit={handleSaveManualPaymentConfig}
+                    className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden"
+                  >
+                    <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-lg bg-[#E2136E]/10 text-[#E2136E] flex items-center justify-center">
+                          <Smartphone className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h2 className="font-display text-sm font-semibold">
+                              Manual bKash & Nagad Gateway
+                            </h2>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                                !manualPaymentConfig.enabled
+                                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-500'
+                                  : anyManualReady
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              }`}
+                            >
+                              {!manualPaymentConfig.enabled
+                                ? 'Disabled'
+                                : anyManualReady
+                                  ? 'Active & Ready'
+                                  : 'Number Needed'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            Set your bKash/Nagad receiving numbers and USD to BDT rate. Approve submitted TrxIDs below to auto-activate plans.
+                          </p>
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={manualPaymentConfig.enabled}
+                          onChange={(e) =>
+                            setManualPaymentConfig((prev) => ({
+                              ...prev,
+                              enabled: e.target.checked,
+                            }))
+                          }
+                          className="rounded border-slate-300 text-[#4F6BFF] focus:ring-[#4F6BFF]"
+                        />
+                        <span>Enable Manual Payments</span>
+                      </label>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        downloadCsv(
-                          'zelora-payments.csv',
-                          ['Date', 'User Email', 'Plan', 'Billing Cycle', 'Gateway', 'Amount USD', 'Status'],
-                          payments.map((p) => [
-                            p.createdAt,
-                            p.userEmail || '',
-                            p.planName || '',
-                            p.billingCycle,
-                            p.gateway,
-                            p.amountUsd.toFixed(2),
-                            p.status,
-                          ])
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Export CSV</span>
-                    </button>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead>
-                        <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
-                          <th className="py-3 px-4">Date</th>
-                          <th className="py-3 px-4">User</th>
-                          <th className="py-3 px-4">Plan</th>
-                          <th className="py-3 px-4">Gateway</th>
-                          <th className="py-3 px-4 text-right">Amount</th>
-                          <th className="py-3 px-4 text-right">Status</th>
-                          <th className="py-3 px-4 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
-                        {payments.length === 0 ? (
-                          <tr>
-                            <td colSpan={7} className="py-8 px-4 text-center text-xs text-slate-500">
-                              No payment transactions recorded yet.
-                            </td>
+
+                    <div className="p-5 space-y-5">
+                      {manualPaymentConfig.enabled && !anyManualReady && (
+                        <div className="rounded-lg border border-amber-300/70 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
+                          Add at least one valid 11-digit BD number (01XXXXXXXXX) for bKash or Nagad below and click Save so users can submit payments.
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        {/* bKash Box */}
+                        <div className="rounded-xl border border-[#E2136E]/25 bg-[#E2136E]/[0.03] dark:bg-[#E2136E]/[0.06] p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="w-2.5 h-2.5 rounded-full bg-[#E2136E]" />
+                              <span className="font-display text-sm font-semibold text-[#E2136E]">
+                                bKash
+                              </span>
+                            </div>
+                            <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={manualPaymentConfig.bkashEnabled}
+                                onChange={(e) =>
+                                  setManualPaymentConfig((prev) => ({
+                                    ...prev,
+                                    bkashEnabled: e.target.checked,
+                                  }))
+                                }
+                                className="rounded border-slate-300 text-[#E2136E] focus:ring-[#E2136E]"
+                              />
+                              <span>Enable bKash</span>
+                            </label>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label
+                                htmlFor="admin-bkash-number"
+                                className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                              >
+                                bKash Receiver Number
+                              </label>
+                              <input
+                                id="admin-bkash-number"
+                                type="tel"
+                                placeholder="017XXXXXXXX"
+                                value={manualPaymentConfig.bkashNumber}
+                                onChange={(e) =>
+                                  setManualPaymentConfig((prev) => ({
+                                    ...prev,
+                                    bkashNumber: e.target.value,
+                                  }))
+                                }
+                                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0D1018] text-xs font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="admin-bkash-type"
+                                className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                              >
+                                Account Type
+                              </label>
+                              <select
+                                id="admin-bkash-type"
+                                value={manualPaymentConfig.bkashAccountType}
+                                onChange={(e) =>
+                                  setManualPaymentConfig((prev) => ({
+                                    ...prev,
+                                    bkashAccountType: e.target.value as ManualAccountType,
+                                  }))
+                                }
+                                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0D1018] text-xs"
+                              >
+                                <option value="personal">Personal (Send Money)</option>
+                                <option value="merchant">Merchant (Make Payment)</option>
+                                <option value="agent">Agent (Cash Out)</option>
+                              </select>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Checkout instruction: {getManualTransferActionLabel(manualPaymentConfig.bkashAccountType)} to{' '}
+                            <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                              {manualPaymentConfig.bkashNumber.trim() || 'Not configured yet'}
+                            </span>
+                          </p>
+                        </div>
+
+                        {/* Nagad Box */}
+                        <div className="rounded-xl border border-[#F15A24]/25 bg-[#F15A24]/[0.03] dark:bg-[#F15A24]/[0.06] p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="w-2.5 h-2.5 rounded-full bg-[#F15A24]" />
+                              <span className="font-display text-sm font-semibold text-[#F15A24]">
+                                Nagad
+                              </span>
+                            </div>
+                            <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={manualPaymentConfig.nagadEnabled}
+                                onChange={(e) =>
+                                  setManualPaymentConfig((prev) => ({
+                                    ...prev,
+                                    nagadEnabled: e.target.checked,
+                                  }))
+                                }
+                                className="rounded border-slate-300 text-[#F15A24] focus:ring-[#F15A24]"
+                              />
+                              <span>Enable Nagad</span>
+                            </label>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label
+                                htmlFor="admin-nagad-number"
+                                className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                              >
+                                Nagad Receiver Number
+                              </label>
+                              <input
+                                id="admin-nagad-number"
+                                type="tel"
+                                placeholder="018XXXXXXXX"
+                                value={manualPaymentConfig.nagadNumber}
+                                onChange={(e) =>
+                                  setManualPaymentConfig((prev) => ({
+                                    ...prev,
+                                    nagadNumber: e.target.value,
+                                  }))
+                                }
+                                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0D1018] text-xs font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="admin-nagad-type"
+                                className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                              >
+                                Account Type
+                              </label>
+                              <select
+                                id="admin-nagad-type"
+                                value={manualPaymentConfig.nagadAccountType}
+                                onChange={(e) =>
+                                  setManualPaymentConfig((prev) => ({
+                                    ...prev,
+                                    nagadAccountType: e.target.value as ManualAccountType,
+                                  }))
+                                }
+                                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0D1018] text-xs"
+                              >
+                                <option value="personal">Personal (Send Money)</option>
+                                <option value="merchant">Merchant (Make Payment)</option>
+                                <option value="agent">Agent (Cash Out)</option>
+                              </select>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Checkout instruction: {getManualTransferActionLabel(manualPaymentConfig.nagadAccountType)} to{' '}
+                            <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                              {manualPaymentConfig.nagadNumber.trim() || 'Not configured yet'}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div>
+                          <label
+                            htmlFor="admin-bdt-rate"
+                            className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                          >
+                            USD to BDT Rate (৳ per $1)
+                          </label>
+                          <input
+                            id="admin-bdt-rate"
+                            type="number"
+                            min={50}
+                            max={500}
+                            step={1}
+                            value={manualPaymentConfig.bdtRate}
+                            onChange={(e) =>
+                              setManualPaymentConfig((prev) => ({
+                                ...prev,
+                                bdtRate: Number(e.target.value) || DEFAULT_MANUAL_BDT_RATE,
+                              }))
+                            }
+                            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0D1018] text-xs font-mono"
+                          />
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Example: $10 plan = ৳{Math.round(10 * (manualPaymentConfig.bdtRate || DEFAULT_MANUAL_BDT_RATE)).toLocaleString()}
+                          </p>
+                        </div>
+
+                        <div className="md:col-span-2">
+                          <label
+                            htmlFor="admin-manual-instructions"
+                            className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                          >
+                            Payment Instructions Shown to Users
+                          </label>
+                          <input
+                            id="admin-manual-instructions"
+                            type="text"
+                            maxLength={600}
+                            value={manualPaymentConfig.instructions}
+                            onChange={(e) =>
+                              setManualPaymentConfig((prev) => ({
+                                ...prev,
+                                instructions: e.target.value,
+                              }))
+                            }
+                            placeholder="Send the exact BDT amount and submit your sender number & TrxID..."
+                            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0D1018] text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-h-[20px]">
+                          {manualPayFeedback && (
+                            <p
+                              role={manualPayFeedback.type === 'error' ? 'alert' : 'status'}
+                              className={`text-xs font-medium ${
+                                manualPayFeedback.type === 'error'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              {manualPayFeedback.text}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={savingManualPay}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3F5AF0] disabled:opacity-60 transition-colors"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{savingManualPay ? 'Saving...' : 'Save Manual Payment Settings'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  {/* Automated Payment Gateways Visibility Controls */}
+                  <form
+                    onSubmit={handleSaveAutomatedGateways}
+                    className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden"
+                  >
+                    <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-lg bg-[#4F6BFF]/10 text-[#4F6BFF] flex items-center justify-center">
+                          <CreditCard className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h2 className="font-display text-sm font-semibold">
+                            Automated Payment Gateways
+                          </h2>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            Disabled gateways stay hidden on user Billing. Turn them on here anytime you are ready.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        {[
+                          automatedGatewayConfig.stripe,
+                          automatedGatewayConfig.sslcommerz,
+                          automatedGatewayConfig.bkash,
+                        ].filter(Boolean).length}{' '}
+                        / 3 Active
+                      </span>
+                    </div>
+
+                    <div className="p-5 space-y-4">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        {(
+                          automatedGateways.length > 0
+                            ? automatedGateways
+                            : [
+                                {
+                                  gateway: 'stripe' as const,
+                                  label: 'Stripe Checkout',
+                                  region: 'Global (Cards, Apple Pay, Google Pay)',
+                                  currencies: ['USD'],
+                                  configured: false,
+                                  requiredEnvVars: ['STRIPE_SECRET_KEY'],
+                                },
+                                {
+                                  gateway: 'sslcommerz' as const,
+                                  label: 'SSLCommerz',
+                                  region: 'Bangladesh (Visa, Mastercard, Nagad, Mobile Banking)',
+                                  currencies: ['BDT', 'USD'],
+                                  configured: false,
+                                  requiredEnvVars: ['SSLCOMMERZ_STORE_ID', 'SSLCOMMERZ_STORE_PASSWORD'],
+                                },
+                                {
+                                  gateway: 'bkash' as const,
+                                  label: 'bKash Tokenized Checkout',
+                                  region: 'Bangladesh (bKash Wallet)',
+                                  currencies: ['BDT'],
+                                  configured: false,
+                                  requiredEnvVars: ['BKASH_APP_KEY', 'BKASH_APP_SECRET'],
+                                },
+                              ]
+                        ).map((gw) => {
+                          const isEnabled = automatedGatewayConfig[gw.gateway];
+                          return (
+                            <label
+                              key={gw.gateway}
+                              className={`block rounded-xl border p-4 cursor-pointer transition-all ${
+                                isEnabled
+                                  ? 'border-[#4F6BFF] bg-[#4F6BFF]/[0.04] dark:bg-[#4F6BFF]/10'
+                                  : 'border-slate-200 dark:border-[#1E2436] bg-slate-50/60 dark:bg-[#0D1018]/60 hover:border-slate-300 dark:hover:border-[#2A334B]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={isEnabled}
+                                    onChange={(e) =>
+                                      setAutomatedGatewayConfig((prev) => ({
+                                        ...prev,
+                                        [gw.gateway]: e.target.checked,
+                                      }))
+                                    }
+                                    aria-label={`Enable ${gw.label}`}
+                                    className="rounded border-slate-300 text-[#4F6BFF] focus:ring-[#4F6BFF]"
+                                  />
+                                  <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                                    {gw.label}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-mono shrink-0 ${
+                                    !isEnabled
+                                      ? 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                                      : gw.configured
+                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {!isEnabled
+                                    ? 'Disabled'
+                                    : gw.configured
+                                      ? 'Active'
+                                      : 'Active · Env Unset'}
+                                </span>
+                              </div>
+                              <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                                {gw.region}
+                              </p>
+                              <p className="mt-1 text-[11px] font-mono text-slate-400">
+                                Currencies: {gw.currencies.join(', ')}
+                              </p>
+                            </label>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-end">
+                        <button
+                          type="submit"
+                          disabled={savingAutomatedGateways}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3F5AF0] disabled:opacity-60 transition-colors"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>
+                            {savingAutomatedGateways ? 'Saving...' : 'Save Gateway Visibility'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  {/* Payment Transactions & Manual Approvals */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
+                    <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
+                        <h2 className="font-display text-sm font-semibold">
+                          Payment Transactions ({filteredPayments.length})
+                        </h2>
+                        {pendingManualCount > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
+                            <Clock className="w-3 h-3" />
+                            {pendingManualCount} Pending Verification
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex rounded-lg border border-slate-200 dark:border-[#242B3E] p-0.5 bg-slate-50 dark:bg-[#0D1018]">
+                          {(['all', 'pending', 'verified', 'failed'] as const).map((statusKey) => (
+                            <button
+                              key={statusKey}
+                              type="button"
+                              onClick={() => setPaymentFilter(statusKey)}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium capitalize transition-colors ${
+                                paymentFilter === statusKey
+                                  ? 'bg-white dark:bg-[#1A2033] text-slate-900 dark:text-white shadow-xs'
+                                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                              }`}
+                            >
+                              {statusKey === 'failed' ? 'Rejected' : statusKey}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadCsv(
+                              'sostaai-payments.csv',
+                              [
+                                'Date',
+                                'User Email',
+                                'Plan',
+                                'Billing Cycle',
+                                'Gateway',
+                                'Method',
+                                'Sender Number',
+                                'TrxID',
+                                'Amount BDT',
+                                'Amount USD',
+                                'Status',
+                              ],
+                              payments.map((p) => [
+                                p.createdAt,
+                                p.userEmail || '',
+                                p.planName || '',
+                                p.billingCycle,
+                                p.gateway,
+                                p.manualMeta?.manualMethod || '',
+                                p.manualMeta?.senderNumber || '',
+                                p.manualMeta?.trxId || '',
+                                p.manualMeta?.bdtAmount ?? '',
+                                p.amountUsd.toFixed(2),
+                                p.status,
+                              ])
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Export CSV</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500">
+                            <th className="py-3 px-4">Date</th>
+                            <th className="py-3 px-4">User</th>
+                            <th className="py-3 px-4">Plan</th>
+                            <th className="py-3 px-4">Method & TrxID</th>
+                            <th className="py-3 px-4 text-right">Amount</th>
+                            <th className="py-3 px-4 text-right">Status</th>
+                            <th className="py-3 px-4 text-right">Action</th>
                           </tr>
-                        ) : (
-                          payments.map((p) => (
-                            <tr key={p.id}>
-                              <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums">
-                                {new Date(p.createdAt).toLocaleDateString()}
-                              </td>
-                              <td className="py-3 px-4 text-xs font-mono">{p.userEmail}</td>
-                              <td className="py-3 px-4 text-xs">
-                                {p.planName} ({p.billingCycle})
-                              </td>
-                              <td className="py-3 px-4 text-xs font-mono uppercase">{p.gateway}</td>
-                              <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
-                                ${p.amountUsd.toFixed(2)}
-                              </td>
-                              <td className="py-3 px-4 text-right text-xs font-mono">{p.status}</td>
-                              <td className="py-3 px-4 text-right">
-                                {p.status === 'verified' && (
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      try {
-                                        await api.adminUpdatePayment(p.id, 'refunded');
-                                        flashNotice(`Marked payment ${p.id} as refunded.`);
-                                        void loadTabData();
-                                      } catch (err) {
-                                        setError(
-                                          err instanceof Error ? err.message : 'Failed to refund payment.'
-                                        );
-                                      }
-                                    }}
-                                    className="text-xs text-amber-600 dark:text-amber-400 hover:underline"
-                                  >
-                                    Mark Refunded
-                                  </button>
-                                )}
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
+                          {filteredPayments.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="py-8 px-4 text-center text-xs text-slate-500">
+                                {paymentFilter === 'all'
+                                  ? 'No payment transactions recorded yet.'
+                                  : `No ${paymentFilter === 'failed' ? 'rejected' : paymentFilter} payments found.`}
                               </td>
                             </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
+                          ) : (
+                            filteredPayments.map((p) => {
+                              const isPendingManual = p.gateway === 'manual' && p.status === 'pending';
+                              const isBusy = paymentActionBusyId === p.id;
+                              const meta = p.manualMeta;
+                              return (
+                                <tr
+                                  key={p.id}
+                                  className={
+                                    isPendingManual
+                                      ? 'bg-amber-50/40 dark:bg-amber-500/[0.04]'
+                                      : undefined
+                                  }
+                                >
+                                  <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                                    {new Date(p.createdAt).toLocaleDateString()}
+                                    <div className="text-[10px] text-slate-400">
+                                      {new Date(p.createdAt).toLocaleTimeString([], {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })}
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-4 text-xs font-mono">{p.userEmail}</td>
+                                  <td className="py-3 px-4 text-xs whitespace-nowrap">
+                                    <div className="font-medium text-slate-900 dark:text-slate-100">
+                                      {p.planName}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 capitalize">
+                                      {p.billingCycle}
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-4 text-xs">
+                                    {p.gateway === 'manual' && meta ? (
+                                      <div className="space-y-1">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                                              meta.manualMethod === 'bkash'
+                                                ? 'bg-[#E2136E]/15 text-[#E2136E]'
+                                                : 'bg-[#F15A24]/15 text-[#F15A24]'
+                                            }`}
+                                          >
+                                            {meta.manualMethod === 'bkash' ? 'bKash' : 'Nagad'}
+                                          </span>
+                                          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                            {meta.trxId}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleCopyTrx(meta.trxId)}
+                                            aria-label={`Copy TrxID ${meta.trxId}`}
+                                            className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                                            title="Copy TrxID"
+                                          >
+                                            {copiedTrxId === meta.trxId ? (
+                                              <Check className="w-3 h-3 text-emerald-500" />
+                                            ) : (
+                                              <Copy className="w-3 h-3" />
+                                            )}
+                                          </button>
+                                        </div>
+                                        <div className="text-[11px] text-slate-500 font-mono">
+                                          From: {meta.senderNumber}
+                                          {meta.receiverNumber ? ` → ${meta.receiverNumber}` : ''}
+                                        </div>
+                                        {meta.note && (
+                                          <div className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xs truncate">
+                                            Note: {meta.note}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="font-mono uppercase">{p.gateway}</span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono text-xs tabular-nums whitespace-nowrap">
+                                    {meta?.bdtAmount ? (
+                                      <div>
+                                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                          ৳{meta.bdtAmount.toLocaleString()}
+                                        </div>
+                                        <div className="text-[10px] text-slate-500">
+                                          ${p.amountUsd.toFixed(2)}
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <span>${p.amountUsd.toFixed(2)}</span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono capitalize ${
+                                        p.status === 'verified'
+                                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                          : p.status === 'pending'
+                                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                            : p.status === 'failed'
+                                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                              : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      {p.status === 'failed' ? 'rejected' : p.status}
+                                    </span>
+                                  </td>
+                                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                                    {isPendingManual ? (
+                                      <div className="inline-flex items-center justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() => void handlePaymentDecision(p, 'verified')}
+                                          aria-label={`Approve payment ${meta?.trxId || p.id}`}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-50 transition-colors"
+                                        >
+                                          <CheckCircle2 className="w-3.5 h-3.5" />
+                                          <span>{isBusy ? 'Working...' : 'Approve'}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() => void handlePaymentDecision(p, 'failed')}
+                                          aria-label={`Reject payment ${meta?.trxId || p.id}`}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-[11px] font-semibold disabled:opacity-50 transition-colors"
+                                        >
+                                          <XCircle className="w-3.5 h-3.5" />
+                                          <span>Reject</span>
+                                        </button>
+                                      </div>
+                                    ) : p.status === 'verified' ? (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => void handlePaymentDecision(p, 'refunded')}
+                                        className="text-xs text-amber-600 dark:text-amber-400 hover:underline disabled:opacity-50"
+                                      >
+                                        Mark Refunded
+                                      </button>
+                                    ) : (
+                                      <span className="text-[11px] text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
-                </div>
 
                 <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
                   <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1B2030]">
@@ -2879,7 +3635,8 @@ export function AdminDashboard({
                   </div>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* USAGE LOGS TAB */}
             {tab === 'usage' && (

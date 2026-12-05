@@ -1,9 +1,28 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
-import { db, getRuntimeConfig, getSystemSettings, logAdminActivity } from '../db';
+import {
+  db,
+  getAutomatedGatewayConfig,
+  getManualPaymentConfig,
+  getProviderFamilyVisibility,
+  getRuntimeConfig,
+  getSystemSettings,
+  logAdminActivity,
+  saveAutomatedGatewayConfig,
+  saveManualPaymentConfig,
+  saveProviderFamilyVisibility,
+} from '../db';
+import {
+  classifyModelProviderFamily,
+  isProviderFamilyId,
+} from '../../shared/providerFamilies';
 import { isProviderEnvConfigured, resolveProviderApiKey } from '../aiRouter';
 import { adjustCreditsAtomic } from '../creditService';
+import {
+  activateVerifiedSubscriptionPayment,
+  getPaymentGatewayStatuses,
+} from '../paymentService';
 import { requireAdmin, revokeUserSessions } from '../security';
 import {
   buildTotpUri,
@@ -18,10 +37,20 @@ import {
   isAllowedProviderBaseUrl,
   normalizeAdminPortalPath,
 } from '../../shared/billingLogic';
+import {
+  parseManualPaymentMetadata,
+  validateBdMobileNumber,
+} from '../../shared/manualPaymentLogic';
 
 const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
 
 export const adminRouter = Router();
+adminRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
 adminRouter.use(requireAdmin);
 
 // 1. Overview & Analytics
@@ -573,6 +602,7 @@ adminRouter.post('/providers/:id/test', async (req, res) => {
 
 // 4. AI Models CRUD
 adminRouter.get('/models', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const rows = db
     .prepare(
       `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
@@ -603,7 +633,99 @@ adminRouter.get('/models', (_req, res) => {
       minPlanTier: Number(r.min_plan_tier),
       isActive: Boolean(r.is_active),
     })),
+    providerFamilyVisibility: getProviderFamilyVisibility(),
   });
+});
+
+const providerFamilyToggleSchema = z.object({
+  enabled: z.boolean(),
+});
+
+adminRouter.patch('/provider-families/:familyId', (req, res) => {
+  const familyId = String(req.params.familyId || '').trim().toLowerCase();
+  if (!isProviderFamilyId(familyId)) {
+    res.status(400).json({ error: 'Invalid AI provider family.' });
+    return;
+  }
+
+  const parsed = providerFamilyToggleSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'enabled must be a boolean.' });
+    return;
+  }
+
+  const providerFamilyVisibility = saveProviderFamilyVisibility({
+    [familyId]: parsed.data.enabled,
+  });
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: parsed.data.enabled ? 'enable_provider_family' : 'disable_provider_family',
+    targetType: 'provider_family',
+    targetId: familyId,
+    details: { enabled: parsed.data.enabled },
+  });
+
+  res.json({ ok: true, providerFamilyVisibility });
+});
+
+const bulkFamilyModelsToggleSchema = z.object({
+  isActive: z.boolean(),
+});
+
+adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
+  const familyId = String(req.params.familyId || '').trim().toLowerCase();
+  if (!isProviderFamilyId(familyId) && familyId !== 'media') {
+    res.status(400).json({ error: 'Invalid provider group.' });
+    return;
+  }
+
+  const parsed = bulkFamilyModelsToggleSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'isActive must be a boolean.' });
+    return;
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT m.id, m.model_key, m.display_name, m.capabilities_json, p.slug as provider_slug
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const targetIds: string[] = [];
+  for (const r of rows) {
+    const family = classifyModelProviderFamily({
+      id: String(r.id),
+      modelKey: String(r.model_key),
+      displayName: String(r.display_name),
+      providerSlug: String(r.provider_slug),
+      capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+    });
+    if ((familyId === 'media' && family === null) || family === familyId) {
+      targetIds.push(String(r.id));
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updateStmt = db.prepare('UPDATE ai_models SET is_active = ?, updated_at = ? WHERE id = ?');
+  const tx = db.transaction((ids: string[]) => {
+    for (const id of ids) {
+      updateStmt.run(parsed.data.isActive ? 1 : 0, nowIso, id);
+    }
+  });
+  tx(targetIds);
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: parsed.data.isActive ? 'bulk_enable_family_models' : 'bulk_disable_family_models',
+    targetType: 'provider_family',
+    targetId: familyId,
+    details: { isActive: parsed.data.isActive, affectedCount: targetIds.length },
+  });
+
+  res.json({ ok: true, affectedCount: targetIds.length });
 });
 
 const modelPayloadSchema = z.object({
@@ -908,7 +1030,16 @@ adminRouter.get('/financials', (_req, res) => {
     )
     .all() as Array<Record<string, unknown>>;
 
+  const automatedGatewayConfig = getAutomatedGatewayConfig();
+  const automatedGateways = getPaymentGatewayStatuses().map((gw) => ({
+    ...gw,
+    enabled: automatedGatewayConfig[gw.gateway],
+  }));
+
   res.json({
+    manualPayment: getManualPaymentConfig(),
+    automatedGatewayConfig,
+    automatedGateways,
     payments: payments.map((p) => ({
       id: String(p.id),
       userId: String(p.user_id),
@@ -921,6 +1052,7 @@ adminRouter.get('/financials', (_req, res) => {
       gateway: String(p.gateway),
       gatewaySessionId: p.gateway_session_id ? String(p.gateway_session_id) : null,
       status: String(p.status),
+      manualMeta: parseManualPaymentMetadata(p.metadata_json),
       createdAt: String(p.created_at),
     })),
     subscriptions: subscriptions.map((s) => ({
@@ -941,27 +1073,243 @@ adminRouter.get('/financials', (_req, res) => {
   });
 });
 
-adminRouter.patch('/payments/:id', (req, res) => {
-  const status = req.body?.status;
-  if (!['refunded', 'failed'].includes(status)) {
-    res.status(400).json({ error: 'Only refund or failed status transitions are permitted manually.' });
+const manualPaymentConfigSchema = z.object({
+  enabled: z.boolean(),
+  bkashEnabled: z.boolean(),
+  bkashNumber: z.string().max(30),
+  bkashAccountType: z.enum(['personal', 'merchant', 'agent']),
+  nagadEnabled: z.boolean(),
+  nagadNumber: z.string().max(30),
+  nagadAccountType: z.enum(['personal', 'merchant', 'agent']),
+  bdtRate: z.number().min(50).max(500),
+  instructions: z.string().max(600),
+});
+
+const handleUpdateManualPaymentConfig: RequestHandler = (req, res) => {
+  const parsed = manualPaymentConfigSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid manual payment settings.',
+    });
     return;
   }
-  const result = db
-    .prepare('UPDATE payments SET status = ?, updated_at = ? WHERE id = ?')
-    .run(status, new Date().toISOString(), req.params.id);
-  if (result.changes === 0) {
+
+  const d = parsed.data;
+  let normalizedBkash = '';
+  if (d.bkashNumber.trim()) {
+    const check = validateBdMobileNumber(d.bkashNumber);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ error: `bKash number: ${check.error}` });
+      return;
+    }
+    normalizedBkash = check.normalized;
+  }
+
+  let normalizedNagad = '';
+  if (d.nagadNumber.trim()) {
+    const check = validateBdMobileNumber(d.nagadNumber);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ error: `Nagad number: ${check.error}` });
+      return;
+    }
+    normalizedNagad = check.normalized;
+  }
+
+  const saved = saveManualPaymentConfig({
+    enabled: d.enabled,
+    bkashEnabled: d.bkashEnabled,
+    bkashNumber: normalizedBkash,
+    bkashAccountType: d.bkashAccountType,
+    nagadEnabled: d.nagadEnabled,
+    nagadNumber: normalizedNagad,
+    nagadAccountType: d.nagadAccountType,
+    bdtRate: d.bdtRate,
+    instructions: d.instructions,
+  });
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_manual_payment_config',
+    targetType: 'system_settings',
+    targetId: 'manual_payment',
+    details: {
+      enabled: saved.enabled,
+      bkashEnabled: saved.bkashEnabled,
+      bkashConfigured: Boolean(saved.bkashNumber),
+      nagadEnabled: saved.nagadEnabled,
+      nagadConfigured: Boolean(saved.nagadNumber),
+      bdtRate: saved.bdtRate,
+    },
+  });
+
+  res.json({ ok: true, manualPayment: saved });
+};
+
+adminRouter.patch('/manual-payment-config', handleUpdateManualPaymentConfig);
+adminRouter.post('/manual-payment-config', handleUpdateManualPaymentConfig);
+
+const automatedGatewayConfigSchema = z.object({
+  stripe: z.boolean(),
+  sslcommerz: z.boolean(),
+  bkash: z.boolean(),
+});
+
+const handleUpdateAutomatedGatewayConfig: RequestHandler = (req, res) => {
+  const parsed = automatedGatewayConfigSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid gateway visibility settings.',
+    });
+    return;
+  }
+
+  const saved = saveAutomatedGatewayConfig(parsed.data);
+  const automatedGateways = getPaymentGatewayStatuses().map((gw) => ({
+    ...gw,
+    enabled: saved[gw.gateway],
+  }));
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_automated_gateway_config',
+    targetType: 'system_settings',
+    targetId: 'automated_gateways',
+    details: { ...saved },
+  });
+
+  res.json({
+    ok: true,
+    automatedGatewayConfig: saved,
+    automatedGateways,
+  });
+};
+
+adminRouter.patch('/gateway-config', handleUpdateAutomatedGatewayConfig);
+adminRouter.post('/gateway-config', handleUpdateAutomatedGatewayConfig);
+
+adminRouter.patch('/payments/:id', (req, res) => {
+  const status = req.body?.status;
+  const adminNote =
+    typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : '';
+
+  if (!['verified', 'refunded', 'failed'].includes(status)) {
+    res.status(400).json({
+      error: 'Only verified, failed (reject), or refunded status transitions are permitted.',
+    });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT id, user_id, plan_id, gateway, status, metadata_json FROM payments WHERE id = ?')
+    .get(req.params.id) as
+    | {
+        id: string;
+        user_id: string;
+        plan_id: string;
+        gateway: string;
+        status: string;
+        metadata_json: string;
+      }
+    | undefined;
+
+  if (!existing) {
     res.status(404).json({ error: 'Payment record not found.' });
     return;
   }
+
+  const nowIso = new Date().toISOString();
+  let parsedMeta: Record<string, unknown> = {};
+  try {
+    const rawMeta = JSON.parse(existing.metadata_json || '{}');
+    if (rawMeta && typeof rawMeta === 'object') {
+      parsedMeta = rawMeta as Record<string, unknown>;
+    }
+  } catch {
+    parsedMeta = {};
+  }
+
+  if (status === 'verified') {
+    if (existing.gateway !== 'manual') {
+      res.status(400).json({
+        error: 'Only pending manual bKash / Nagad payments can be approved manually.',
+      });
+      return;
+    }
+    if (existing.status === 'verified') {
+      res.json({ ok: true, status: 'verified', activated: false });
+      return;
+    }
+    if (existing.status !== 'pending') {
+      res.status(409).json({
+        error: `Cannot approve payment in '${existing.status}' status.`,
+      });
+      return;
+    }
+
+    const activated = activateVerifiedSubscriptionPayment(existing.id);
+    if (!activated) {
+      res.status(500).json({ error: 'Failed to activate subscription for this payment.' });
+      return;
+    }
+
+    const updatedMeta = {
+      ...parsedMeta,
+      ...(adminNote ? { adminNote } : {}),
+      reviewedBy: req.authUser!.email,
+      reviewedAt: nowIso,
+    };
+    db.prepare('UPDATE payments SET metadata_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(updatedMeta),
+      nowIso,
+      existing.id
+    );
+
+    logAdminActivity({
+      adminUserId: req.authUser!.id,
+      action: 'approve_manual_payment',
+      targetType: 'payment',
+      targetId: existing.id,
+      details: {
+        userId: existing.user_id,
+        planId: existing.plan_id,
+        trxId: parsedMeta.trxId ?? null,
+        method: parsedMeta.manualMethod ?? 'manual',
+        adminNote: adminNote || undefined,
+      },
+    });
+
+    res.json({ ok: true, status: 'verified', activated: true });
+    return;
+  }
+
+  if (status === 'failed' && existing.status === 'verified') {
+    res.status(409).json({
+      error: 'Already verified payments cannot be rejected. Mark as refunded instead.',
+    });
+    return;
+  }
+
+  const updatedMeta = {
+    ...parsedMeta,
+    ...(adminNote ? { adminNote } : {}),
+    reviewedBy: req.authUser!.email,
+    reviewedAt: nowIso,
+  };
+  db.prepare('UPDATE payments SET status = ?, metadata_json = ?, updated_at = ? WHERE id = ?').run(
+    status,
+    JSON.stringify(updatedMeta),
+    nowIso,
+    existing.id
+  );
+
   logAdminActivity({
     adminUserId: req.authUser!.id,
-    action: 'update_payment_status',
+    action: status === 'failed' && existing.gateway === 'manual' ? 'reject_manual_payment' : 'update_payment_status',
     targetType: 'payment',
-    targetId: req.params.id,
-    details: { status },
+    targetId: existing.id,
+    details: { status, adminNote: adminNote || undefined },
   });
-  res.json({ ok: true });
+  res.json({ ok: true, status });
 });
 
 adminRouter.get('/usage-logs', (req, res) => {
@@ -1049,14 +1397,15 @@ adminRouter.get('/settings', (req, res) => {
 
   res.json({
     settings: {
-      siteName: raw.siteName || 'Zelora AI',
+      siteName: raw.siteName || 'SostaAI',
       tagline: raw.tagline || 'One Workspace. Multiple AI Models.',
-      supportEmail: raw.supportEmail || 'support@zelora.ai',
+      supportEmail: raw.supportEmail || 'support@sostaai.com',
       allowRegistration: raw.allowRegistration !== 'false',
       defaultFreeCredits: Number(raw.defaultFreeCredits || 250),
       ...runtime,
       adminGoogleOnly: raw.adminGoogleOnly === 'true',
       adminPortalPath: getActiveAdminPortalPath(),
+      manualPayment: getManualPaymentConfig(),
     },
     security: {
       totpEnabled: totpRow?.totp_enabled === 1,
@@ -1193,7 +1542,7 @@ adminRouter.patch('/settings', (req, res) => {
 adminRouter.post('/security/totp/setup', (req, res) => {
   const secret = generateTotpSecret();
   const settings = getSystemSettings();
-  const issuer = settings.siteName || 'Zelora AI';
+  const issuer = settings.siteName || 'SostaAI';
   db.prepare('UPDATE users SET totp_secret = ?, totp_enabled = 0, updated_at = ? WHERE id = ?').run(
     secret,
     new Date().toISOString(),

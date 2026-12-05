@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
+  Clock,
   CreditCard,
   Download,
   ExternalLink,
   Loader2,
   Moon,
+  Smartphone,
   Sun,
   Trash2,
 } from 'lucide-react';
@@ -24,11 +26,17 @@ import {
   isChatCapableModel,
   isSafeExternalCheckoutUrl,
 } from '../../shared/billingLogic';
+import {
+  calculateManualBdtAmount,
+  isManualMethodReady,
+} from '../../shared/manualPaymentLogic';
 import type {
   AIModelRecord,
   BillingCycle,
   CreditTransactionRecord,
   GatewayStatusInfo,
+  ManualPaymentConfig,
+  ManualPaymentMethod,
   PaymentRecord,
   SubscriptionPlanRecord,
   SubscriptionRecord,
@@ -36,7 +44,9 @@ import type {
   UserProfile,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { loadFirestorePaymentConfig } from '../lib/firestoreSync';
 import type { LegalDocType } from './LegalPageView';
+import { ManualPaymentModal } from './ManualPaymentModal';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -342,10 +352,15 @@ export function SubscriptionBillingView({
 }) {
   const [plans, setPlans] = useState<SubscriptionPlanRecord[]>([]);
   const [gateways, setGateways] = useState<GatewayStatusInfo[]>([]);
+  const [manualPayment, setManualPayment] = useState<ManualPaymentConfig | null>(null);
   const [subscription, setSubscription] = useState<SubscriptionRecord | null>(null);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>(user.billingCycle);
-  const [selectedGateway, setSelectedGateway] = useState<'stripe' | 'sslcommerz' | 'bkash'>('stripe');
+  const [selectedGateway, setSelectedGateway] = useState<
+    'manual_bkash' | 'manual_nagad' | 'stripe' | 'sslcommerz' | 'bkash'
+  >('manual_bkash');
+  const [manualModalPlan, setManualModalPlan] = useState<SubscriptionPlanRecord | null>(null);
+  const [manualModalMethod, setManualModalMethod] = useState<ManualPaymentMethod>('bkash');
   const [loading, setLoading] = useState(true);
   const [checkoutBusyId, setCheckoutBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -359,11 +374,44 @@ export function SubscriptionBillingView({
     setLoading(true);
     api
       .getBilling()
-      .then((d) => {
+      .then(async (d) => {
         setPlans(d.plans);
         setGateways(d.gateways);
+        let manualCfg = d.manualPayment ?? null;
+        if (manualCfg && !manualCfg.bkashNumber.trim() && !manualCfg.nagadNumber.trim()) {
+          const cloudBackup = await loadFirestorePaymentConfig();
+          if (
+            cloudBackup &&
+            (cloudBackup.manualPayment.bkashNumber.trim() ||
+              cloudBackup.manualPayment.nagadNumber.trim())
+          ) {
+            manualCfg = cloudBackup.manualPayment;
+          }
+        }
+        setManualPayment(manualCfg);
         setSubscription(d.subscription);
         setPayments(d.payments);
+        setSelectedGateway((prev) => {
+          const manualBkashOn = Boolean(manualCfg?.enabled && manualCfg.bkashEnabled);
+          const manualNagadOn = Boolean(manualCfg?.enabled && manualCfg.nagadEnabled);
+          const visibleAuto = d.gateways.map((g) => g.gateway);
+
+          if (prev === 'manual_bkash' && manualBkashOn) return prev;
+          if (prev === 'manual_nagad' && manualNagadOn) return prev;
+          if (
+            (prev === 'stripe' || prev === 'sslcommerz' || prev === 'bkash') &&
+            visibleAuto.includes(prev)
+          ) {
+            return prev;
+          }
+
+          if (manualBkashOn && isManualMethodReady(manualCfg, 'bkash')) return 'manual_bkash';
+          if (manualNagadOn && isManualMethodReady(manualCfg, 'nagad')) return 'manual_nagad';
+          if (manualBkashOn) return 'manual_bkash';
+          if (manualNagadOn) return 'manual_nagad';
+          if (visibleAuto.length > 0) return visibleAuto[0];
+          return 'manual_bkash';
+        });
         onUserUpdated(d.user);
       })
       .catch((err) => {
@@ -379,14 +427,43 @@ export function SubscriptionBillingView({
     loadBilling();
   }, []);
 
+  const hasManualOption = Boolean(
+    manualPayment?.enabled && (manualPayment.bkashEnabled || manualPayment.nagadEnabled)
+  );
+  const hasAnyPaymentMethod = hasManualOption || gateways.length > 0;
+
   const handleCheckout = async (plan: SubscriptionPlanRecord) => {
     setNotice(null);
+    const amountUsd = billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+
+    if (amountUsd > 0 && !hasAnyPaymentMethod) {
+      setNotice({
+        type: 'error',
+        text: 'No payment methods are currently enabled. Please contact the administrator.',
+      });
+      return;
+    }
+
+    if (
+      amountUsd > 0 &&
+      (selectedGateway === 'manual_bkash' || selectedGateway === 'manual_nagad')
+    ) {
+      setManualModalMethod(selectedGateway === 'manual_nagad' ? 'nagad' : 'bkash');
+      setManualModalPlan(plan);
+      return;
+    }
+
+    const automatedGateway: 'stripe' | 'sslcommerz' | 'bkash' =
+      selectedGateway === 'manual_bkash' || selectedGateway === 'manual_nagad'
+        ? gateways[0]?.gateway || 'stripe'
+        : selectedGateway;
+
     setCheckoutBusyId(plan.id);
     try {
       const res = await api.initiateCheckout({
         planId: plan.id,
         billingCycle,
-        gateway: selectedGateway,
+        gateway: automatedGateway,
       });
       if (res.user) {
         onUserUpdated(res.user);
@@ -394,9 +471,9 @@ export function SubscriptionBillingView({
       if (res.checkoutUrl && isSafeExternalCheckoutUrl(res.checkoutUrl)) {
         setNotice({
           type: 'info',
-          text: `Checkout session created via ${selectedGateway.toUpperCase()}. Click below to complete payment securely.`,
+          text: `Checkout session created via ${automatedGateway.toUpperCase()}. Click below to complete payment securely.`,
           checkoutUrl: res.checkoutUrl,
-          gatewayLabel: selectedGateway.toUpperCase(),
+          gatewayLabel: automatedGateway.toUpperCase(),
         });
       } else {
         setNotice({ type: 'info', text: res.message });
@@ -527,47 +604,176 @@ export function SubscriptionBillingView({
               )}
             </div>
 
-            {/* Payment Gateway Selector */}
-            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
-              <div className="flex items-center gap-2 mb-3">
-                <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
-                <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
-                  Select Payment Gateway (Verified Checkout Only)
-                </h2>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {gateways.map((gw) => (
-                  <button
-                    key={gw.gateway}
-                    type="button"
-                    onClick={() => setSelectedGateway(gw.gateway)}
-                    className={`text-left rounded-lg border p-3.5 transition-colors ${
-                      selectedGateway === gw.gateway
-                        ? 'border-[#4F6BFF] bg-[#4F6BFF]/5'
-                        : 'border-slate-200 dark:border-[#1E2436] hover:border-slate-300 dark:hover:border-[#2A334B]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-slate-950 dark:text-white">
-                        {gw.label}
-                      </span>
-                      <span
-                        className={`text-[11px] font-mono ${
-                          gw.configured
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
-                        }`}
+            {/* Pending Manual Payment Requests */}
+            {payments.some((p) => p.gateway === 'manual' && p.status === 'pending') && (
+              <div className="rounded-xl border border-amber-300/70 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 p-4 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                  <Clock className="w-4 h-4 shrink-0" />
+                  <span>Pending Manual Payment Verification</span>
+                </div>
+                <div className="space-y-1.5">
+                  {payments
+                    .filter((p) => p.gateway === 'manual' && p.status === 'pending')
+                    .map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900/90 dark:text-amber-100/90"
                       >
-                        {gw.configured ? 'Ready' : 'Env Unset'}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{gw.region}</p>
-                    <p className="mt-1 text-[11px] font-mono text-slate-400">
-                      Currencies: {gw.currencies.join(', ')}
-                    </p>
-                  </button>
-                ))}
+                        <span>
+                          <strong>{p.manualMeta?.manualMethod === 'nagad' ? 'Nagad' : 'bKash'}</strong>{' '}
+                          · {p.planName} ({p.billingCycle}) · TrxID:{' '}
+                          <span className="font-mono font-semibold">{p.manualMeta?.trxId || '—'}</span>
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          ৳{(p.manualMeta?.bdtAmount || calculateManualBdtAmount(p.amountUsd, manualPayment?.bdtRate ?? 120)).toLocaleString()} BDT · Awaiting Admin Approval
+                        </span>
+                      </div>
+                    ))}
+                </div>
               </div>
+            )}
+
+            {/* Payment Gateway Selector */}
+            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
+                  <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                    Select Payment Method
+                  </h2>
+                </div>
+                {hasManualOption && manualPayment && (
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    1 USD = ৳{manualPayment.bdtRate} BDT
+                  </span>
+                )}
+              </div>
+
+              {!hasAnyPaymentMethod && (
+                <div className="rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50 dark:bg-[#0D1018] px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                  No payment methods are currently enabled. Please check back later or contact support.
+                </div>
+              )}
+
+              {hasManualOption && manualPayment && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {manualPayment.bkashEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGateway('manual_bkash')}
+                      className={`text-left rounded-xl border p-4 transition-all ${
+                        selectedGateway === 'manual_bkash'
+                          ? 'border-[#E2136E] bg-[#E2136E]/[0.05] dark:bg-[#E2136E]/10 ring-1 ring-[#E2136E]/30'
+                          : 'border-slate-200 dark:border-[#1E2436] hover:border-[#E2136E]/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Smartphone className="w-4 h-4 text-[#E2136E]" />
+                          <span className="text-sm font-bold text-slate-950 dark:text-white">
+                            bKash (Manual)
+                          </span>
+                        </div>
+                        <span
+                          className={`text-[11px] font-mono ${
+                            isManualMethodReady(manualPayment, 'bkash')
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {isManualMethodReady(manualPayment, 'bkash') ? 'Active' : 'Number Unset'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        Send Money / Payment via bKash &amp; submit TrxID for fast approval
+                      </p>
+                      <p className="mt-1 text-[11px] font-mono text-slate-400">
+                        Currency: BDT (৳) · Bangladesh
+                      </p>
+                    </button>
+                  )}
+
+                  {manualPayment.nagadEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGateway('manual_nagad')}
+                      className={`text-left rounded-xl border p-4 transition-all ${
+                        selectedGateway === 'manual_nagad'
+                          ? 'border-[#F15A24] bg-[#F15A24]/[0.05] dark:bg-[#F15A24]/10 ring-1 ring-[#F15A24]/30'
+                          : 'border-slate-200 dark:border-[#1E2436] hover:border-[#F15A24]/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Smartphone className="w-4 h-4 text-[#F15A24]" />
+                          <span className="text-sm font-bold text-slate-950 dark:text-white">
+                            Nagad (Manual)
+                          </span>
+                        </div>
+                        <span
+                          className={`text-[11px] font-mono ${
+                            isManualMethodReady(manualPayment, 'nagad')
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {isManualMethodReady(manualPayment, 'nagad') ? 'Active' : 'Number Unset'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        Send Money / Payment via Nagad &amp; submit TrxID for fast approval
+                      </p>
+                      <p className="mt-1 text-[11px] font-mono text-slate-400">
+                        Currency: BDT (৳) · Bangladesh
+                      </p>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {gateways.length > 0 && (
+                <div
+                  className={`grid grid-cols-1 gap-3 ${
+                    gateways.length === 1
+                      ? 'md:grid-cols-1 sm:max-w-md'
+                      : gateways.length === 2
+                        ? 'md:grid-cols-2'
+                        : 'md:grid-cols-3'
+                  }`}
+                >
+                  {gateways.map((gw) => (
+                    <button
+                      key={gw.gateway}
+                      type="button"
+                      onClick={() => setSelectedGateway(gw.gateway)}
+                      className={`text-left rounded-lg border p-3.5 transition-colors ${
+                        selectedGateway === gw.gateway
+                          ? 'border-[#4F6BFF] bg-[#4F6BFF]/5'
+                          : 'border-slate-200 dark:border-[#1E2436] hover:border-slate-300 dark:hover:border-[#2A334B]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-950 dark:text-white">
+                          {gw.label}
+                        </span>
+                        <span
+                          className={`text-[11px] font-mono ${
+                            gw.configured
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {gw.configured ? 'Ready' : 'Env Unset'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{gw.region}</p>
+                      <p className="mt-1 text-[11px] font-mono text-slate-400">
+                        Currencies: {gw.currencies.join(', ')}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Plan Grid */}
@@ -578,6 +784,26 @@ export function SubscriptionBillingView({
                   billingCycle === 'yearly'
                     ? Math.round(plan.yearlyPriceUsd / 12)
                     : plan.monthlyPriceUsd;
+                const totalCycleUsd =
+                  billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+                const bdtTotal =
+                  totalCycleUsd > 0
+                    ? calculateManualBdtAmount(totalCycleUsd, manualPayment?.bdtRate ?? 120)
+                    : 0;
+                const isManualSelected =
+                  selectedGateway === 'manual_bkash' || selectedGateway === 'manual_nagad';
+                const ctaLabel = isCurrent
+                  ? 'Current Plan'
+                  : plan.monthlyPriceUsd === 0
+                  ? 'Switch to Free'
+                  : !hasAnyPaymentMethod
+                  ? 'Payments Disabled'
+                  : selectedGateway === 'manual_bkash'
+                  ? 'Pay via bKash'
+                  : selectedGateway === 'manual_nagad'
+                  ? 'Pay via Nagad'
+                  : `Checkout via ${selectedGateway.toUpperCase()}`;
+
                 return (
                   <div
                     key={plan.id}
@@ -595,6 +821,11 @@ export function SubscriptionBillingView({
                       ${price}
                       <span className="text-xs font-normal text-slate-500">/mo</span>
                     </p>
+                    {isManualSelected && bdtTotal > 0 && (
+                      <p className="mt-0.5 text-xs font-mono font-semibold text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
+                        ৳{bdtTotal.toLocaleString()} BDT/{billingCycle === 'yearly' ? 'yr' : 'mo'}
+                      </p>
+                    )}
                     <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
                       {plan.monthlyCredits.toLocaleString()} credits · {plan.dailyRequestLimit} req/day
                     </p>
@@ -615,22 +846,33 @@ export function SubscriptionBillingView({
                       className={`mt-5 w-full py-2 px-3 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 ${
                         isCurrent
                           ? 'bg-slate-100 dark:bg-[#191F30] text-slate-500 dark:text-slate-400 cursor-default'
+                          : selectedGateway === 'manual_bkash' && plan.monthlyPriceUsd > 0
+                          ? 'bg-[#E2136E] hover:bg-[#C60E5F] text-white'
+                          : selectedGateway === 'manual_nagad' && plan.monthlyPriceUsd > 0
+                          ? 'bg-[#F15A24] hover:bg-[#D94D1B] text-white'
                           : 'bg-[#4F6BFF] hover:bg-[#3E58E8] text-white'
                       }`}
                     >
                       {checkoutBusyId === plan.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>
-                        {isCurrent
-                          ? 'Current Plan'
-                          : plan.monthlyPriceUsd === 0
-                          ? 'Switch to Free'
-                          : `Checkout via ${selectedGateway.toUpperCase()}`}
-                      </span>
+                      <span>{ctaLabel}</span>
                     </button>
                   </div>
                 );
               })}
             </div>
+
+            <ManualPaymentModal
+              open={Boolean(manualModalPlan)}
+              plan={manualModalPlan}
+              billingCycle={billingCycle}
+              config={manualPayment}
+              initialMethod={manualModalMethod}
+              onClose={() => setManualModalPlan(null)}
+              onSubmitted={(message) => {
+                setNotice({ type: 'info', text: message });
+                loadBilling();
+              }}
+            />
           </>
         ) : (
           <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] overflow-hidden">
@@ -645,7 +887,7 @@ export function SubscriptionBillingView({
                     <tr className="border-b border-slate-200 dark:border-[#1B2030] text-xs text-slate-500 dark:text-slate-400">
                       <th className="py-3 px-4">Date</th>
                       <th className="py-3 px-4">Plan</th>
-                      <th className="py-3 px-4">Gateway</th>
+                      <th className="py-3 px-4">Method &amp; Reference</th>
                       <th className="py-3 px-4 text-right">Amount</th>
                       <th className="py-3 px-4 text-right">Verification Status</th>
                     </tr>
@@ -653,29 +895,61 @@ export function SubscriptionBillingView({
                   <tbody className="divide-y divide-slate-200/60 dark:divide-[#1B2030]">
                     {payments.map((p) => (
                       <tr key={p.id}>
-                        <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums">
+                        <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
                           {new Date(p.createdAt).toLocaleString()}
                         </td>
                         <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
                           {p.planName} ({p.billingCycle})
                         </td>
-                        <td className="py-3 px-4 text-xs uppercase font-mono text-slate-600 dark:text-slate-300">
-                          {p.gateway}
+                        <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
+                          {p.manualMeta ? (
+                            <div className="space-y-0.5">
+                              <span
+                                className={`font-semibold ${
+                                  p.manualMeta.manualMethod === 'bkash'
+                                    ? 'text-[#E2136E]'
+                                    : 'text-[#F15A24]'
+                                }`}
+                              >
+                                {p.manualMeta.manualMethod === 'bkash' ? 'bKash' : 'Nagad'} (Manual)
+                              </span>
+                              <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                TrxID: {p.manualMeta.trxId} · From: {p.manualMeta.senderNumber}
+                              </p>
+                              {p.manualMeta.adminNote && (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  Admin note: {p.manualMeta.adminNote}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="uppercase font-mono">{p.gateway}</span>
+                          )}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-white">
-                          {formatPaymentAmount(p.amountUsd, p.currency)}
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                          {p.manualMeta?.bdtAmount
+                            ? `৳${p.manualMeta.bdtAmount.toLocaleString()} BDT ($${p.amountUsd.toFixed(2)})`
+                            : formatPaymentAmount(p.amountUsd, p.currency)}
                         </td>
-                        <td className="py-3 px-4 text-right text-xs font-mono">
+                        <td className="py-3 px-4 text-right text-xs font-mono whitespace-nowrap">
                           <span
                             className={
                               p.status === 'verified'
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : p.status === 'unconfigured_gateway'
-                                ? 'text-amber-600 dark:text-amber-400'
+                                ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                : p.status === 'pending'
+                                ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                : p.status === 'failed'
+                                ? 'text-red-600 dark:text-red-400 font-semibold'
                                 : 'text-slate-500 dark:text-slate-400'
                             }
                           >
-                            {p.status}
+                            {p.status === 'pending'
+                              ? 'Pending Review'
+                              : p.status === 'verified'
+                              ? 'Verified'
+                              : p.status === 'failed'
+                              ? 'Rejected'
+                              : p.status}
                           </span>
                         </td>
                       </tr>
@@ -745,7 +1019,7 @@ export function SettingsProfileView({
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `zelora-account-export-${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = `sostaai-account-export-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);

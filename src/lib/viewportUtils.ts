@@ -165,4 +165,49 @@ export function shouldAutoScrollOnStreamUpdate(params: {
   return params.isNewUserMessage || params.wasNearBottom;
 }
 
+/**
+ * Updates the chat auto-scroll pinned state when a `scroll` event fires.
+ *
+ * - Programmatic scrolls (e.g., smooth-scroll to a newly sent message or streaming follow)
+ *   never unpin auto-scroll.
+ * - Reaching within `thresholdPx` of the bottom always re-pins auto-scroll.
+ * - Unpinning ONLY happens when the user actively scrolls upward (`scrollTop < prevScrollTop - 4`)
+ *   away from the bottom—NOT when new messages or streaming tokens expand `scrollHeight`
+ *   before the scroll offset catches up.
+ */
+export function computeAutoScrollStateAfterScroll(params: {
+  scrollTop: number;
+  prevScrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+  isProgrammaticScroll: boolean;
+  wasAutoScrollPinned: boolean;
+  thresholdPx?: number;
+}): boolean {
+  const {
+    scrollTop,
+    prevScrollTop,
+    clientHeight,
+    scrollHeight,
+    isProgrammaticScroll,
+    wasAutoScrollPinned,
+    thresholdPx = 80,
+  } = params;
+
+  if (isProgrammaticScroll) {
+    return wasAutoScrollPinned;
+  }
+
+  if (isNearBottomScroll(scrollTop, clientHeight, scrollHeight, thresholdPx)) {
+    return true;
+  }
+
+  const scrolledUpward = scrollTop < prevScrollTop - 4;
+  if (scrolledUpward) {
+    return false;
+  }
+
+  return wasAutoScrollPinned;
+}
+
 

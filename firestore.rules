@@ -99,6 +99,32 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPaymentConfig(data) {
+      return data.keys().hasAll([
+          'enabled', 'bkashEnabled', 'bkashNumber', 'bkashAccountType',
+          'nagadEnabled', 'nagadNumber', 'nagadAccountType', 'bdtRate', 'instructions', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'enabled', 'bkashEnabled', 'bkashNumber', 'bkashAccountType',
+          'nagadEnabled', 'nagadNumber', 'nagadAccountType', 'bdtRate', 'instructions',
+          'stripeEnabled', 'sslcommerzEnabled', 'bkashTokenizedEnabled', 'updatedBy', 'updatedAt'
+        ])
+        && data.enabled is bool
+        && data.bkashEnabled is bool
+        && data.bkashNumber is string && data.bkashNumber.size() <= 20
+        && data.bkashAccountType is string && data.bkashAccountType in ['personal', 'merchant', 'agent']
+        && data.nagadEnabled is bool
+        && data.nagadNumber is string && data.nagadNumber.size() <= 20
+        && data.nagadAccountType is string && data.nagadAccountType in ['personal', 'merchant', 'agent']
+        && data.bdtRate is number && data.bdtRate >= 50 && data.bdtRate <= 500
+        && data.instructions is string && data.instructions.size() <= 600
+        && (!('stripeEnabled' in data) || data.stripeEnabled is bool)
+        && (!('sslcommerzEnabled' in data) || data.sslcommerzEnabled is bool)
+        && (!('bkashTokenizedEnabled' in data) || data.bkashTokenizedEnabled is bool)
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 254))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidProject(data, userId, projectId) {
       return data.keys().hasAll(['id', 'userId', 'name', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'userId', 'name', 'createdAt', 'updatedAt'])
@@ -240,24 +266,38 @@ service cloud.firestore {
       allow delete: if isValidId(adminId) && isAdmin();
     }
 
-    // Public branding/catalog summary readable by clients; strictly admin-writable
+    // Public branding/catalog/payment summary readable by clients; strictly admin-writable
     match /appConfig/{docId} {
-      allow get: if isValidId(docId) && docId in ['settings', 'catalog'];
+      allow get: if isValidId(docId) && docId in ['settings', 'catalog', 'payments'];
       allow list: if false;
       allow create: if isValidId(docId)
-        && docId in ['settings', 'catalog']
-        && isAdmin()
-        && isValidAppConfig(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(docId)
-        && docId in ['settings', 'catalog']
-        && isValidAppConfig(incoming())
         && isAdmin()
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'siteName', 'tagline', 'supportEmail', 'allowRegistration',
-          'defaultFreeCredits', 'modelCount', 'planCount', 'updatedBy', 'updatedAt'
-        ]);
+        && (
+          (docId in ['settings', 'catalog'] && isValidAppConfig(incoming())) ||
+          (docId == 'payments' && isValidPaymentConfig(incoming()))
+        );
+      allow update: if isValidId(docId)
+        && isAdmin()
+        && incoming().updatedAt == request.time
+        && (
+          (
+            docId in ['settings', 'catalog']
+            && isValidAppConfig(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'siteName', 'tagline', 'supportEmail', 'allowRegistration',
+              'defaultFreeCredits', 'modelCount', 'planCount', 'updatedBy', 'updatedAt'
+            ])
+          ) || (
+            docId == 'payments'
+            && isValidPaymentConfig(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled', 'bkashEnabled', 'bkashNumber', 'bkashAccountType',
+              'nagadEnabled', 'nagadNumber', 'nagadAccountType', 'bdtRate', 'instructions',
+              'stripeEnabled', 'sslcommerzEnabled', 'bkashTokenizedEnabled', 'updatedBy', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if false;
     }
 

@@ -127,6 +127,39 @@
       },
       "required": ["siteName", "tagline", "supportEmail", "updatedAt"]
     },
+    "PaymentConfigDoc": {
+      "title": "PaymentConfigDoc",
+      "description": "Publicly readable payment receiver and gateway visibility config stored under /appConfig/payments, writable only by verified admins.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "bkashEnabled": { "type": "boolean" },
+        "bkashNumber": { "type": "string", "maxLength": 20 },
+        "bkashAccountType": { "type": "string", "enum": ["personal", "merchant", "agent"] },
+        "nagadEnabled": { "type": "boolean" },
+        "nagadNumber": { "type": "string", "maxLength": 20 },
+        "nagadAccountType": { "type": "string", "enum": ["personal", "merchant", "agent"] },
+        "bdtRate": { "type": "number" },
+        "instructions": { "type": "string", "maxLength": 600 },
+        "stripeEnabled": { "type": "boolean" },
+        "sslcommerzEnabled": { "type": "boolean" },
+        "bkashTokenizedEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "enabled",
+        "bkashEnabled",
+        "bkashNumber",
+        "bkashAccountType",
+        "nagadEnabled",
+        "nagadNumber",
+        "nagadAccountType",
+        "bdtRate",
+        "instructions",
+        "updatedAt"
+      ]
+    },
     "ProjectDoc": {
       "title": "ProjectDoc",
       "description": "User-owned workspace project folder for organizing conversations.",

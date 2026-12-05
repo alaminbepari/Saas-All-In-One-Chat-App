@@ -2,6 +2,12 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { AutomatedGatewayConfig, ManualAccountType, ManualPaymentConfig } from '../shared/types';
+import { DEFAULT_MANUAL_BDT_RATE, normalizeBdMobileNumber } from '../shared/manualPaymentLogic';
+import {
+  parseProviderFamilyVisibility,
+  type ProviderFamilyVisibilityMap,
+} from '../shared/providerFamilies';
 import { isProviderEnvConfigured } from './aiRouter';
 
 const dbPath = path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/zelora.db');
@@ -43,7 +49,7 @@ export function initDatabase(): void {
       plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
       billing_cycle TEXT NOT NULL CHECK(billing_cycle IN ('monthly', 'yearly')) DEFAULT 'monthly',
       cycle_renews_at TEXT NOT NULL,
-      default_model_id TEXT NOT NULL DEFAULT 'mdl-gemini-hydrogen',
+      default_model_id TEXT NOT NULL DEFAULT 'mdl-or-free-router',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -722,7 +728,7 @@ function seedInitialCatalog(): void {
       10.0,
       128000,
       16384,
-      0,
+      1,
     ],
     [
       'mdl-or-gpt4o-mini',
@@ -739,6 +745,48 @@ function seedInitialCatalog(): void {
       0,
     ],
     [
+      'mdl-or-gpt5-sol',
+      'openai/gpt-5.6-sol',
+      'GPT-5.6 Sol',
+      'High-speed next-generation OpenAI model for balanced coding, writing, and analysis.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      5,
+      2.0,
+      2.5,
+      10.0,
+      200000,
+      16384,
+      2,
+    ],
+    [
+      'mdl-or-gpt5-luna',
+      'openai/gpt-5.6-luna',
+      'GPT-5.6 Luna',
+      'Flagship OpenAI deep reasoning and software architecture model.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      8,
+      3.0,
+      5.0,
+      15.0,
+      200000,
+      16384,
+      2,
+    ],
+    [
+      'mdl-or-claude-haiku',
+      'anthropic/claude-haiku-5.5',
+      'Claude Haiku 5.5',
+      'Ultra-fast, lightweight Anthropic model for crisp writing, Q&A, and quick code edits.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      2,
+      0.8,
+      0.8,
+      4.0,
+      200000,
+      16384,
+      1,
+    ],
+    [
       'mdl-or-claude-sonnet',
       'anthropic/claude-sonnet-5.5',
       'Claude Sonnet 5.5',
@@ -750,7 +798,21 @@ function seedInitialCatalog(): void {
       15.0,
       200000,
       16384,
-      0,
+      2,
+    ],
+    [
+      'mdl-or-claude-opus',
+      'anthropic/claude-opus-5.5',
+      'Claude Opus 5.5',
+      'Anthropic flagship intelligence for complex reasoning, research, and long-horizon coding.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      10,
+      4.0,
+      15.0,
+      75.0,
+      200000,
+      16384,
+      2,
     ],
     [
       'mdl-or-deepseek-pro',
@@ -874,13 +936,41 @@ function seedInitialCatalog(): void {
       0,
     ],
     [
+      'mdl-or-gemma-4-26b',
+      'google/gemma-4-26b-a4b-it:free',
+      'Gemma 4 26B Fast',
+      'Lightweight mixture-of-experts Google Gemma 4 model on OpenRouter free tier.',
+      JSON.stringify(['chat', 'writing', 'coding']),
+      0,
+      0,
+      0,
+      0,
+      128000,
+      4096,
+      0,
+    ],
+    [
+      'mdl-or-nemotron-lightning',
+      'nvidia/nemotron-3.5-lightning:free',
+      'Nemotron 3.5 Lightning',
+      'Ultra-fast NVIDIA open model built for instant free-tier answers and summaries.',
+      JSON.stringify(['chat', 'writing', 'coding']),
+      0,
+      0,
+      0,
+      0,
+      128000,
+      4096,
+      0,
+    ],
+    [
       'mdl-or-nemotron-super-vl',
       'nvidia/nemotron-3.5-super-vl:free',
       'Nemotron 3.5 Super VL',
       'Multimodal vision and language model from NVIDIA available on the free tier.',
       JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      1,
-      0.25,
+      0,
+      0,
       0,
       0,
       128000,
@@ -901,91 +991,105 @@ function seedInitialCatalog(): void {
     "UPDATE ai_models SET display_name = 'Auto Router' WHERE id = 'mdl-or-auto' AND display_name = 'OpenRouter Auto Router'"
   ).run();
 
-  const hasOpenRouterKey = isProviderEnvConfigured('OPENROUTER_API_KEY');
-
-  // Active free-first lineup: Google Gemini (built-in) + OpenRouter :free models (if key present).
-  // Paid OpenAI & paid OpenRouter models stay registered in Admin Panel and paused for now to prevent $0 credit errors.
-  const activeProviderSlugs: string[] = ['google'];
-  if (hasOpenRouterKey) {
-    activeProviderSlugs.push('openrouter');
-  }
-  const slugPlaceholders = activeProviderSlugs.map(() => '?').join(', ');
-  db.prepare(`UPDATE ai_providers SET is_active = 1 WHERE slug IN (${slugPlaceholders})`).run(...activeProviderSlugs);
-  db.prepare(`UPDATE ai_providers SET is_active = 0 WHERE slug NOT IN (${slugPlaceholders})`).run(...activeProviderSlugs);
-
-  // Pause all models first, then explicitly enable verified free models
-  db.prepare('UPDATE ai_models SET is_active = 0').run();
-
   db.prepare(
     "UPDATE ai_models SET display_name = 'Gemini Flash Image (Nano Banana Lite)', description = 'Fast general-purpose Gemini image generation and editing across standard aspect ratios.' WHERE id = 'mdl-gemini-image'"
   ).run();
 
-  // Enable all Google Gemini free-tier chat, reasoning, image & video models across plans
-  db.prepare(
-    `UPDATE ai_models SET min_plan_tier = 0, is_active = 1
-     WHERE id IN (
-       'mdl-gemini-hydrogen',
-       'mdl-gemini-flash-lite',
-       'mdl-gemini-neon',
-       'mdl-gemini-carbon',
-       'mdl-gemini-image',
-       'mdl-gemini-nano-banana-21',
-       'mdl-gemini-pro-image',
-       'mdl-gemini-video'
-     )`
-  ).run();
+  // One-time migration for the Multi-Provider Header Switcher (Free Model, ChatGPT, Gemini, Claude).
+  // Runs once so any subsequent Admin Panel toggles remain preserved across restarts.
+  const lineupMigrated = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'providerSwitcherLineupV1'")
+    .get() as { value: string } | undefined;
 
-  if (hasOpenRouterKey) {
+  if (!lineupMigrated) {
+    db.prepare("UPDATE ai_providers SET is_active = 1 WHERE slug IN ('openrouter', 'google')").run();
+    db.prepare("UPDATE ai_providers SET is_active = 0 WHERE slug NOT IN ('openrouter', 'google')").run();
+    db.prepare('UPDATE ai_models SET is_active = 0').run();
+
+    const freeOpenRouterIds = [
+      'mdl-or-free-router',
+      'mdl-or-gemma-4-31b',
+      'mdl-or-gemma-4-26b',
+      'mdl-or-nemotron-ultra',
+      'mdl-or-nemotron-super-vl',
+      'mdl-or-nemotron-lightning',
+    ];
+    for (const id of freeOpenRouterIds) {
+      db.prepare(
+        'UPDATE ai_models SET min_plan_tier = 0, credit_cost_base = 0, credit_cost_per_1k_tokens = 0, is_active = 1 WHERE id = ?'
+      ).run(id);
+    }
+
+    // Activate ChatGPT, Gemini, and Claude chat families so switching provider in the top bar
+    // populates that provider's models cleanly in the composer model switcher.
+    const familyModelTiers: Array<[string, number]> = [
+      ['mdl-or-gpt4o-mini', 0],
+      ['mdl-or-gpt4o', 1],
+      ['mdl-or-gpt5-sol', 2],
+      ['mdl-or-gpt5-luna', 2],
+      ['mdl-gemini-hydrogen', 0],
+      ['mdl-gemini-flash-lite', 0],
+      ['mdl-gemini-neon', 2],
+      ['mdl-gemini-carbon', 2],
+      ['mdl-or-claude-haiku', 1],
+      ['mdl-or-claude-sonnet', 2],
+      ['mdl-or-claude-opus', 2],
+    ];
+    for (const [id, tier] of familyModelTiers) {
+      db.prepare('UPDATE ai_models SET min_plan_tier = ?, is_active = 1 WHERE id = ?').run(tier, id);
+    }
+
+    const freeAllowedModels = JSON.stringify([
+      ...freeOpenRouterIds,
+      'mdl-or-gpt4o-mini',
+      'mdl-gemini-hydrogen',
+      'mdl-gemini-flash-lite',
+    ]);
+    const starterAllowedModels = JSON.stringify([
+      ...freeOpenRouterIds,
+      'mdl-or-gpt4o-mini',
+      'mdl-or-gpt4o',
+      'mdl-gemini-hydrogen',
+      'mdl-gemini-flash-lite',
+      'mdl-or-claude-haiku',
+    ]);
     db.prepare(
-      `UPDATE ai_models SET min_plan_tier = 0, is_active = 1
-       WHERE id IN (
-         'mdl-or-free-router',
-         'mdl-or-gemma-4-31b',
-         'mdl-or-nemotron-ultra',
-         'mdl-or-nemotron-super-vl'
-       )`
-    ).run();
+      "UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ? WHERE id = 'plan-free'"
+    ).run(
+      freeAllowedModels,
+      JSON.stringify([
+        '250 monthly workspace credits',
+        'OpenRouter Free Models suite for chat, writing & coding',
+        'Fast entry models across ChatGPT & Gemini',
+      ])
+    );
+    db.prepare(
+      "UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ? WHERE id = 'plan-starter'"
+    ).run(
+      starterAllowedModels,
+      JSON.stringify([
+        '2,500 monthly workspace credits',
+        'All Free Models plus GPT-4o, Gemini & Claude Haiku',
+        '10 MB file assistant uploads',
+      ])
+    );
+
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run('providerSwitcherLineupV1', 'true', now);
   }
 
-  // Ensure users whose default_model_id pointed to a paused paid model fall back cleanly to Gemini 4 Hydrogen
+  // Ensure users whose default_model_id pointed to a paused model fall back cleanly to Free Models Router
   db.prepare(
-    `UPDATE users SET default_model_id = 'mdl-gemini-hydrogen'
+    `UPDATE users SET default_model_id = 'mdl-or-free-router'
      WHERE default_model_id NOT IN (SELECT id FROM ai_models WHERE is_active = 1)`
   ).run();
+  db.prepare(
+    `UPDATE system_settings SET value = 'mdl-or-free-router', updated_at = ?
+     WHERE key = 'defaultNewUserModelId'
+       AND value NOT IN (SELECT id FROM ai_models WHERE is_active = 1)`
+  ).run(now);
 
-  // Align subscription plans on existing databases to all active free models
-  const coreAllowedModels = JSON.stringify([
-    'mdl-gemini-hydrogen',
-    'mdl-gemini-flash-lite',
-    'mdl-gemini-neon',
-    'mdl-gemini-carbon',
-    'mdl-gemini-image',
-    'mdl-gemini-nano-banana-21',
-    'mdl-gemini-pro-image',
-    'mdl-gemini-video',
-    'mdl-or-free-router',
-    'mdl-or-gemma-4-31b',
-    'mdl-or-nemotron-ultra',
-    'mdl-or-nemotron-super-vl',
-  ]);
-  db.prepare("UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ? WHERE id = 'plan-free'").run(
-    coreAllowedModels,
-    JSON.stringify([
-      '250 monthly workspace credits',
-      'Gemini 4 Hydrogen, Neon, Carbon & Flash Lite access',
-      '4 Free OpenRouter models (Free Router, Gemma 4 31B, Nemotron Ultra & Super VL)',
-      'AI Chat, Writing, Coding, Image & Video modes',
-    ])
-  );
-  db.prepare("UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ? WHERE id = 'plan-starter'").run(
-    coreAllowedModels,
-    JSON.stringify([
-      '2,500 monthly workspace credits',
-      'All Gemini 4 & Free Open-Weights Models',
-      'All Image Generation Studios (1K–4K & Editing)',
-      '10 MB file assistant uploads',
-    ])
-  );
   db.prepare("UPDATE subscription_plans SET features_json = ? WHERE id = 'plan-pro'").run(
     JSON.stringify([
       '9,000 monthly workspace credits',
@@ -1010,9 +1114,9 @@ function seedInitialCatalog(): void {
       'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)'
     );
     const defaults: Array<[string, string]> = [
-      ['siteName', 'Zelora AI'],
+      ['siteName', 'SostaAI'],
       ['tagline', 'One Workspace. Multiple AI Models.'],
-      ['supportEmail', 'support@zelora.ai'],
+      ['supportEmail', 'support@sostaai.com'],
       ['allowRegistration', 'true'],
       ['defaultFreeCredits', '250'],
       ['maintenanceMode', 'false'],
@@ -1021,6 +1125,13 @@ function seedInitialCatalog(): void {
       for (const [k, v] of defaults) insertSetting.run(k, v, now);
     });
     tx();
+  } else {
+    db.prepare(
+      "UPDATE system_settings SET value = 'SostaAI', updated_at = ? WHERE key = 'siteName' AND LOWER(TRIM(value)) = 'zelora ai'"
+    ).run(now);
+    db.prepare(
+      "UPDATE system_settings SET value = 'support@sostaai.com', updated_at = ? WHERE key = 'supportEmail' AND LOWER(TRIM(value)) = 'support@zelora.ai'"
+    ).run(now);
   }
 
   // 5. Ensure no legacy demo/sample seed rows remain in the database (real user & workspace data only)
@@ -1043,6 +1154,25 @@ export function getSystemSettings(): Record<string, string> {
   return map;
 }
 
+export function getProviderFamilyVisibility(): ProviderFamilyVisibilityMap {
+  const raw = getSystemSettings();
+  return parseProviderFamilyVisibility(raw.providerFamilyVisibility);
+}
+
+export function saveProviderFamilyVisibility(
+  patch: Partial<ProviderFamilyVisibilityMap>
+): ProviderFamilyVisibilityMap {
+  const current = getProviderFamilyVisibility();
+  const next = parseProviderFamilyVisibility({ ...current, ...patch });
+  const nowIso = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO system_settings (key, value, updated_at)
+    VALUES ('providerFamilyVisibility', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(JSON.stringify(next), nowIso);
+  return next;
+}
+
 export function getRuntimeConfig() {
   const raw = getSystemSettings();
   const parsedGuestLimit = Number.parseInt(raw.guestChatLimit ?? '5', 10);
@@ -1054,7 +1184,7 @@ export function getRuntimeConfig() {
     maintenanceMode: raw.maintenanceMode === 'true',
     maintenanceMessage:
       raw.maintenanceMessage?.trim() ||
-      'Zelora AI is undergoing scheduled maintenance. Please check back shortly.',
+      'SostaAI is undergoing scheduled maintenance. Please check back shortly.',
     announcementEnabled: raw.announcementEnabled === 'true',
     announcementText: raw.announcementText?.trim() || '',
     guestChatEnabled: raw.guestChatEnabled !== 'false',
@@ -1063,9 +1193,188 @@ export function getRuntimeConfig() {
     imageStudioEnabled: raw.imageStudioEnabled !== 'false',
     videoStudioEnabled: raw.videoStudioEnabled !== 'false',
     fileUploadEnabled: raw.fileUploadEnabled !== 'false',
-    defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-gemini-hydrogen',
+    defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-or-free-router',
     globalSystemPrompt: raw.globalSystemPrompt?.trim() || '',
+    providerFamilyVisibility: parseProviderFamilyVisibility(raw.providerFamilyVisibility),
   };
+}
+
+function parseAccountType(rawVal: string | undefined): ManualAccountType {
+  if (rawVal === 'merchant' || rawVal === 'agent') return rawVal;
+  return 'personal';
+}
+
+export function getManualPaymentConfig(): ManualPaymentConfig {
+  const raw = getSystemSettings();
+  const parsedRate = Number.parseFloat(raw.manualBdtRate ?? String(DEFAULT_MANUAL_BDT_RATE));
+  const bdtRate =
+    Number.isFinite(parsedRate) && parsedRate >= 50 && parsedRate <= 500
+      ? Math.round(parsedRate)
+      : DEFAULT_MANUAL_BDT_RATE;
+
+  return {
+    enabled: raw.manualPaymentEnabled !== 'false',
+    bkashEnabled: raw.manualBkashEnabled !== 'false',
+    bkashNumber: raw.manualBkashNumber?.trim() || '',
+    bkashAccountType: parseAccountType(raw.manualBkashAccountType),
+    nagadEnabled: raw.manualNagadEnabled !== 'false',
+    nagadNumber: raw.manualNagadNumber?.trim() || '',
+    nagadAccountType: parseAccountType(raw.manualNagadAccountType),
+    bdtRate,
+    instructions:
+      raw.manualPaymentInstructions?.trim() ||
+      'Send the exact BDT amount using bKash or Nagad, then enter your sender mobile number and Transaction ID (TrxID) below. Your plan activates immediately once verified by the admin.',
+  };
+}
+
+export function saveManualPaymentConfig(cfg: ManualPaymentConfig): ManualPaymentConfig {
+  const nowIso = new Date().toISOString();
+  const upsert = db.prepare(
+    'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  );
+  const cleanBkash = cfg.bkashNumber.trim() ? normalizeBdMobileNumber(cfg.bkashNumber) : '';
+  const cleanNagad = cfg.nagadNumber.trim() ? normalizeBdMobileNumber(cfg.nagadNumber) : '';
+  const safeRate =
+    Number.isFinite(cfg.bdtRate) && cfg.bdtRate >= 50 && cfg.bdtRate <= 500
+      ? Math.round(cfg.bdtRate)
+      : DEFAULT_MANUAL_BDT_RATE;
+
+  const tx = db.transaction(() => {
+    upsert.run('manualPaymentEnabled', String(Boolean(cfg.enabled)), nowIso);
+    upsert.run('manualBkashEnabled', String(Boolean(cfg.bkashEnabled)), nowIso);
+    upsert.run('manualBkashNumber', cleanBkash, nowIso);
+    upsert.run('manualBkashAccountType', parseAccountType(cfg.bkashAccountType), nowIso);
+    upsert.run('manualNagadEnabled', String(Boolean(cfg.nagadEnabled)), nowIso);
+    upsert.run('manualNagadNumber', cleanNagad, nowIso);
+    upsert.run('manualNagadAccountType', parseAccountType(cfg.nagadAccountType), nowIso);
+    upsert.run('manualBdtRate', String(safeRate), nowIso);
+    upsert.run('manualPaymentInstructions', cfg.instructions.trim().slice(0, 600), nowIso);
+  });
+  tx();
+  try {
+    db.pragma('wal_checkpoint(PASSIVE)');
+  } catch {
+    // Ignore checkpoint errors if WAL mode is not active
+  }
+  return getManualPaymentConfig();
+}
+
+export function getAutomatedGatewayConfig(): AutomatedGatewayConfig {
+  const raw = getSystemSettings();
+  return {
+    stripe: raw.gatewayStripeEnabled === 'true',
+    sslcommerz: raw.gatewaySslcommerzEnabled === 'true',
+    bkash: raw.gatewayBkashTokenizedEnabled === 'true',
+  };
+}
+
+export function saveAutomatedGatewayConfig(
+  cfg: AutomatedGatewayConfig
+): AutomatedGatewayConfig {
+  const nowIso = new Date().toISOString();
+  const upsert = db.prepare(
+    'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  );
+  const tx = db.transaction(() => {
+    upsert.run('gatewayStripeEnabled', String(Boolean(cfg.stripe)), nowIso);
+    upsert.run('gatewaySslcommerzEnabled', String(Boolean(cfg.sslcommerz)), nowIso);
+    upsert.run('gatewayBkashTokenizedEnabled', String(Boolean(cfg.bkash)), nowIso);
+  });
+  tx();
+  try {
+    db.pragma('wal_checkpoint(PASSIVE)');
+  } catch {
+    // Ignore checkpoint errors if WAL mode is not active
+  }
+  return getAutomatedGatewayConfig();
+}
+
+export async function hydratePaymentConfigFromFirestore(): Promise<boolean> {
+  const current = getManualPaymentConfig();
+  if (current.bkashNumber.trim() || current.nagadNumber.trim()) {
+    return false;
+  }
+
+  let projectId = '';
+  let databaseId = '(default)';
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(configPath)) return false;
+    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
+    projectId = (cfg.projectId || '').trim();
+    databaseId = (cfg.firestoreDatabaseId || '(default)').trim();
+  } catch {
+    return false;
+  }
+
+  if (!projectId) return false;
+
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents/appConfig/payments`;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return false;
+    const payload = (await res.json()) as {
+      fields?: Record<
+        string,
+        {
+          booleanValue?: boolean;
+          stringValue?: string;
+          integerValue?: string;
+          doubleValue?: number;
+        }
+      >;
+    };
+    const f = payload.fields;
+    if (!f) return false;
+
+    const bkashNumber = (f.bkashNumber?.stringValue || '').trim();
+    const nagadNumber = (f.nagadNumber?.stringValue || '').trim();
+    if (!bkashNumber && !nagadNumber) return false;
+
+    const rawRate = Number(
+      f.bdtRate?.doubleValue ?? f.bdtRate?.integerValue ?? DEFAULT_MANUAL_BDT_RATE
+    );
+    const bdtRate =
+      Number.isFinite(rawRate) && rawRate >= 50 && rawRate <= 500
+        ? Math.round(rawRate)
+        : DEFAULT_MANUAL_BDT_RATE;
+
+    saveManualPaymentConfig({
+      enabled: f.enabled?.booleanValue !== false,
+      bkashEnabled: f.bkashEnabled?.booleanValue !== false,
+      bkashNumber,
+      bkashAccountType: parseAccountType(f.bkashAccountType?.stringValue),
+      nagadEnabled: f.nagadEnabled?.booleanValue !== false,
+      nagadNumber,
+      nagadAccountType: parseAccountType(f.nagadAccountType?.stringValue),
+      bdtRate,
+      instructions: (f.instructions?.stringValue || current.instructions).trim().slice(0, 600),
+    });
+
+    if (
+      typeof f.stripeEnabled?.booleanValue === 'boolean' ||
+      typeof f.sslcommerzEnabled?.booleanValue === 'boolean' ||
+      typeof f.bkashTokenizedEnabled?.booleanValue === 'boolean'
+    ) {
+      saveAutomatedGatewayConfig({
+        stripe: Boolean(f.stripeEnabled?.booleanValue),
+        sslcommerz: Boolean(f.sslcommerzEnabled?.booleanValue),
+        bkash: Boolean(f.bkashTokenizedEnabled?.booleanValue),
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function logAdminActivity(params: {

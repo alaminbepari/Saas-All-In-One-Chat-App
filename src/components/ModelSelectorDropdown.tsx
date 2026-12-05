@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, ChevronDown, Lock } from 'lucide-react';
 import type { AIModelRecord } from '../../shared/types';
-import { dropdownMenuVariants } from '../lib/motionConfig';
+import { dropdownMenuVariants, popoverVariants } from '../lib/motionConfig';
 import {
   buildModelOptionMeta,
   formatModelTriggerLabel,
@@ -14,10 +14,15 @@ interface ModelSelectorDropdownProps {
   selectedModelId: string;
   onSelectModel: (modelId: string) => void;
   isGuest?: boolean;
-  /** Compact top-bar styling for Chat header vs form field styling for studios */
-  variant?: 'header' | 'field';
+  /** Compact header, inline chat composer, or form field styling */
+  variant?: 'header' | 'composer' | 'field';
+  /** Direction the dropdown menu opens relative to trigger */
+  placement?: 'bottom' | 'top';
+  /** Optional small brand mark rendered before the model title */
+  leadingIcon?: ReactNode;
   label?: string;
   emptyText?: string;
+  testId?: string;
 }
 
 export function ModelSelectorDropdown({
@@ -26,8 +31,11 @@ export function ModelSelectorDropdown({
   onSelectModel,
   isGuest = false,
   variant = 'header',
+  placement = 'bottom',
+  leadingIcon,
   label = 'Select AI model',
   emptyText = 'No models available',
+  testId,
 }: ModelSelectorDropdownProps) {
   const [open, setOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -103,12 +111,39 @@ export function ModelSelectorDropdown({
   };
 
   const isHeader = variant === 'header';
+  const isComposer = variant === 'composer';
+  const isTopPlacement = placement === 'top';
+
+  const triggerClassName = isHeader
+    ? `group inline-flex items-center gap-1.5 min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-full text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.01em] text-[#0D0D0D] dark:text-[#ECECEC] transition-all duration-200 max-w-full min-w-0 cursor-pointer select-none active:scale-[0.98] ${
+        open ? 'bg-[#F2F2F2] dark:bg-[#2F2F2F]' : 'hover:bg-[#F4F4F4] dark:hover:bg-[#2C2C2C]'
+      }`
+    : isComposer
+    ? `group inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full text-[12.5px] sm:text-[13px] font-medium tracking-[-0.005em] text-[#262626] dark:text-[#E5E5E5] transition-all duration-150 max-w-[185px] sm:max-w-[260px] min-w-0 cursor-pointer select-none active:scale-[0.98] disabled:opacity-50 disabled:cursor-default ${
+        open
+          ? 'bg-[#EFEFEF] dark:bg-[#3A3A3A] text-[#0D0D0D] dark:text-white'
+          : 'hover:bg-[#F3F3F3] dark:hover:bg-[#383838]'
+      }`
+    : `w-full min-h-[42px] flex items-center justify-between gap-2 rounded-xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-3.5 py-2 text-[13.5px] font-medium text-[#0D0D0D] dark:text-[#ECECEC] hover:border-[#BDBDBD] dark:hover:border-[#525252] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D]/15 dark:focus:ring-white/20 transition-all duration-200 cursor-pointer text-left`;
+
+  const popoverPositionClass = isTopPlacement
+    ? 'bottom-full mb-2.5 origin-bottom-left'
+    : 'top-full mt-2 origin-top-left';
+
+  const popoverWidthClass =
+    isHeader || isComposer
+      ? 'left-0 w-[min(292px,calc(100vw-2.5rem))] sm:w-[320px]'
+      : 'left-0 right-0 w-full';
 
   return (
-    <div ref={containerRef} className={`relative ${isHeader ? 'inline-flex min-w-0 max-w-full' : 'w-full'}`}>
+    <div
+      ref={containerRef}
+      className={`relative ${isHeader || isComposer ? 'inline-flex min-w-0 max-w-full' : 'w-full'}`}
+    >
       <button
         ref={triggerRef}
         type="button"
+        data-testid={testId}
         aria-label={label}
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -116,21 +151,18 @@ export function ModelSelectorDropdown({
         disabled={models.length === 0}
         onClick={() => setOpen((prev) => !prev)}
         onKeyDown={handleTriggerKeyDown}
-        className={
-          isHeader
-            ? `group inline-flex items-center gap-1 min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-full text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.01em] text-[#0D0D0D] dark:text-[#ECECEC] transition-all duration-200 max-w-full min-w-0 cursor-pointer select-none active:scale-[0.98] ${
-                open
-                  ? 'bg-[#F2F2F2] dark:bg-[#2F2F2F]'
-                  : 'hover:bg-[#F4F4F4] dark:hover:bg-[#2C2C2C]'
-              }`
-            : `w-full min-h-[42px] flex items-center justify-between gap-2 rounded-xl border border-[#DCDCDC] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] px-3.5 py-2 text-[13.5px] font-medium text-[#0D0D0D] dark:text-[#ECECEC] hover:border-[#BDBDBD] dark:hover:border-[#525252] focus:outline-none focus:ring-2 focus:ring-[#0D0D0D]/15 dark:focus:ring-white/20 transition-all duration-200 cursor-pointer text-left`
-        }
+        className={triggerClassName}
       >
+        {leadingIcon && (
+          <span className="inline-flex items-center justify-center shrink-0" aria-hidden="true">
+            {leadingIcon}
+          </span>
+        )}
         <span className="truncate">
           {formatModelTriggerLabel(activeModel, emptyText)}
         </span>
         <ChevronDown
-          className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-[#737373] dark:text-[#A1A1AA] transition-transform duration-300 ease-out ${
+          className={`w-3.5 h-3.5 shrink-0 text-[#737373] dark:text-[#A1A1AA] transition-transform duration-200 ease-out ${
             open ? 'rotate-180 text-[#0D0D0D] dark:text-white' : ''
           }`}
         />
@@ -142,17 +174,13 @@ export function ModelSelectorDropdown({
             id={listboxId}
             role="listbox"
             aria-label={label}
-            variants={dropdownMenuVariants}
+            variants={isTopPlacement ? popoverVariants : dropdownMenuVariants}
             initial="initial"
             animate="animate"
             exit="exit"
-            className={`absolute top-full mt-2 z-50 origin-top-left rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden ${
-              isHeader
-                ? 'left-0 w-[min(284px,calc(100vw-4.5rem))] sm:w-[310px]'
-                : 'left-0 right-0 w-full'
-            }`}
+            className={`absolute ${popoverPositionClass} z-50 rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden ${popoverWidthClass}`}
           >
-            <div className="max-h-[min(340px,55vh)] overflow-y-auto overscroll-contain space-y-0.5 pr-0.5">
+            <div className="max-h-[min(320px,50vh)] overflow-y-auto overscroll-contain space-y-0.5 pr-0.5">
               {models.map((model, idx) => {
                 const meta = buildModelOptionMeta(model, isGuest);
                 const isSelected = activeModel?.id === model.id;

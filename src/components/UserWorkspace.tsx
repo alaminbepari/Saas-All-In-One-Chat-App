@@ -45,7 +45,7 @@ import type {
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
-import { GUEST_FREE_CHAT_LIMIT, isPremiumSubscription } from '../../shared/billingLogic';
+import { GUEST_FREE_CHAT_LIMIT, isChatCapableModel, isPremiumSubscription } from '../../shared/billingLogic';
 import {
   parseAndroidLaunchIntent,
   stripAndroidLaunchParams,
@@ -150,7 +150,7 @@ export function UserWorkspace({
   const [models, setModels] = useState<AIModelRecord[]>([]);
   const [publicPlans, setPublicPlans] = useState<SubscriptionPlanRecord[]>([]);
   const [selectedModelId, setSelectedModelId] = useState(
-    user?.defaultModelId || 'mdl-gemini-hydrogen'
+    user?.defaultModelId || 'mdl-or-free-router'
   );
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -178,7 +178,7 @@ export function UserWorkspace({
   });
 
   const userId = user?.id ?? null;
-  const userDefaultModelId = user?.defaultModelId ?? 'mdl-gemini-hydrogen';
+  const userDefaultModelId = user?.defaultModelId ?? 'mdl-or-free-router';
 
   const loadModelsAndCatalog = useCallback(async () => {
     try {
@@ -192,7 +192,11 @@ export function UserWorkspace({
         );
       } else {
         setModels(catalog.models);
-        setSelectedModelId('mdl-gemini-hydrogen');
+        const guestDefault =
+          catalog.models.find((m) => isChatCapableModel(m))?.id ||
+          catalog.models[0]?.id ||
+          'mdl-or-free-router';
+        setSelectedModelId(guestDefault);
       }
     } catch {
       // ignore transient error
@@ -297,14 +301,7 @@ export function UserWorkspace({
   useEffect(() => {
     if (!userId) {
       setSection((prev) =>
-        prev === 'usage' ||
-        prev === 'subscription' ||
-        prev === 'billing' ||
-        prev === 'settings' ||
-        prev === 'profile' ||
-        prev === 'library'
-          ? 'chat'
-          : prev
+        prev === 'chat' || prev === 'subscription' || prev === 'settings' ? prev : 'chat'
       );
       setActiveConversation(null);
       setActiveProjectId(null);
@@ -314,7 +311,7 @@ export function UserWorkspace({
         .then((quota) => setGuestQuota(quota))
         .catch(() => {});
     } else {
-      setSelectedModelId(userDefaultModelId || 'mdl-gemini-hydrogen');
+      setSelectedModelId(userDefaultModelId || 'mdl-or-free-router');
       // Clear ephemeral guest messages so authenticated chats start a fresh persisted conversation
       setMessages((prev) => (prev.some((m) => m.conversationId === 'guest') ? [] : prev));
     }
@@ -547,7 +544,7 @@ export function UserWorkspace({
   };
 
   const handleSelectNav = (target: WorkspaceSection) => {
-    if (isGuest && target !== 'chat') {
+    if (isGuest && target !== 'chat' && target !== 'settings' && target !== 'subscription') {
       const featureLabels: Partial<Record<WorkspaceSection, string>> = {
         images: 'Image Generation Studio',
         videos: 'Video Generation Studio',
@@ -1404,6 +1401,7 @@ export function UserWorkspace({
                   imageStudioEnabled={canUseImages}
                   videoStudioEnabled={canUseVideos}
                   guestChatEnabled={canUseGuestChat}
+                  providerFamilyVisibility={runtimeConfig?.providerFamilyVisibility}
                   initialDraft={sharedDraft}
                   onInitialDraftConsumed={() => setSharedDraft(null)}
                 />
@@ -1711,7 +1709,7 @@ export function UserWorkspace({
                         Simple plans for every AI workflow
                       </h1>
                       <p className="mt-2 text-[13.5px] sm:text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
-                        Access Google Gemini 4 models, Image Studio, and Video Studio from one unified workspace.
+                        Access fast AI chat, writing, coding, and creative studios from one unified workspace.
                       </p>
                     </div>
 

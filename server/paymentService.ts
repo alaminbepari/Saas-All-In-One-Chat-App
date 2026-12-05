@@ -102,7 +102,7 @@ export async function initiateGatewayCheckout(params: {
     form.set('line_items[0][price_data][unit_amount]', String(Math.round(params.amountUsd * 100)));
     form.set(
       'line_items[0][price_data][product_data][name]',
-      `Zelora AI — ${params.planName} (${params.billingCycle})`
+      `SostaAI — ${params.planName} (${params.billingCycle})`
     );
     form.set('line_items[0][quantity]', '1');
     form.set('metadata[paymentId]', paymentId);
@@ -175,7 +175,7 @@ export async function initiateGatewayCheckout(params: {
       fail_url: `${appUrl}/?checkout=failed&gateway=sslcommerz&payment_id=${paymentId}`,
       cancel_url: `${appUrl}/?checkout=canceled&gateway=sslcommerz&payment_id=${paymentId}`,
       ipn_url: `${appUrl}/api/payments/webhook/sslcommerz`,
-      product_name: `Zelora AI ${params.planName} (${params.billingCycle})`,
+      product_name: `SostaAI ${params.planName} (${params.billingCycle})`,
       product_category: 'SaaS',
       product_profile: 'non-physical-goods',
       cus_name: params.userName,

@@ -22,7 +22,24 @@ import type {
   MediaGalleryItem,
   SubscriptionPlanRecord,
 } from '../../shared/types';
-import { db, getRuntimeConfig, getSystemSettings } from '../db';
+import {
+  buildManualGatewaySessionKey,
+  calculateManualBdtAmount,
+  filterVisibleAutomatedGateways,
+  isAutomatedGatewayEnabled,
+  isManualMethodReady,
+  parseManualPaymentMetadata,
+  validateBdMobileNumber,
+  validateTrxId,
+} from '../../shared/manualPaymentLogic';
+import { isModelVisibleForFamilySettings } from '../../shared/providerFamilies';
+import {
+  db,
+  getAutomatedGatewayConfig,
+  getManualPaymentConfig,
+  getRuntimeConfig,
+  getSystemSettings,
+} from '../db';
 import {
   buildModeSystemInstruction,
   enhanceVideoPromptWithGemini,
@@ -71,6 +88,12 @@ const voiceRateLimit = createRateLimiter({
   windowMs: 60_000,
   maxRequests: 20,
   keyPrefix: 'voice',
+});
+
+const manualPaymentRateLimit = createRateLimiter({
+  windowMs: 10 * 60_000,
+  maxRequests: 10,
+  keyPrefix: 'manual-pay',
 });
 
 function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
@@ -128,6 +151,7 @@ function mapModelRow(
 
 // Public branding & pricing catalog (for Landing Page + Billing)
 workspaceRouter.get('/public/catalog', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const planRows = db
     .prepare('SELECT * FROM subscription_plans WHERE is_active = 1 ORDER BY tier_level ASC')
     .all() as Array<Record<string, unknown>>;
@@ -143,13 +167,17 @@ workspaceRouter.get('/public/catalog', (_req, res) => {
 
   const settings = getSystemSettings();
   const { globalSystemPrompt: _hiddenPrompt, ...publicRuntimeConfig } = getRuntimeConfig();
+  const visibleModels = modelRows
+    .map((r) => mapModelRow(r))
+    .filter((m) => isModelVisibleForFamilySettings(m, publicRuntimeConfig.providerFamilyVisibility));
+
   res.json({
     plans: planRows.map(mapPlanRow),
-    models: modelRows.map((r) => mapModelRow(r)),
+    models: visibleModels,
     branding: {
-      siteName: settings.siteName || 'Zelora AI',
+      siteName: settings.siteName || 'SostaAI',
       tagline: settings.tagline || 'One Workspace. Multiple AI Models.',
-      supportEmail: settings.supportEmail || 'support@zelora.ai',
+      supportEmail: settings.supportEmail || 'support@sostaai.com',
     },
     runtimeConfig: publicRuntimeConfig,
   });
@@ -299,7 +327,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   }
 
   const requestedModelId = parsed.data.modelId?.trim();
-  const fallbackModelId = runtime.defaultNewUserModelId || 'mdl-gemini-hydrogen';
+  const fallbackModelId = runtime.defaultNewUserModelId || 'mdl-or-free-router';
 
   const loadModelForGuest = (id: string) =>
     db
@@ -315,7 +343,20 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   let modelRow = loadModelForGuest(requestedModelId || fallbackModelId);
   if (modelRow) {
     const candidate = mapModelRow(modelRow);
-    if (!isGuestEligibleModel(candidate)) {
+    const familyAllowed = isModelVisibleForFamilySettings(
+      candidate,
+      runtime.providerFamilyVisibility
+    );
+    if (!familyAllowed) {
+      if (requestedModelId) {
+        res.status(503).json({
+          error:
+            'This AI provider is currently disabled by the administrator. Please choose another provider.',
+        });
+        return;
+      }
+      modelRow = undefined;
+    } else if (!isGuestEligibleModel(candidate)) {
       if (requestedModelId) {
         res.status(403).json({
           error:
@@ -335,10 +376,16 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
          FROM ai_models m
          JOIN ai_providers p ON p.id = m.provider_id
          WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0
-         ORDER BY CASE WHEN m.id = 'mdl-gemini-hydrogen' THEN 0 ELSE 1 END, m.display_name ASC`
+         ORDER BY CASE WHEN m.id = 'mdl-or-free-router' THEN 0 ELSE 1 END, m.display_name ASC`
       )
       .all() as Array<Record<string, unknown>>;
-    modelRow = freeChatRows.find((r) => isGuestEligibleModel(mapModelRow(r)));
+    modelRow = freeChatRows.find((r) => {
+      const m = mapModelRow(r);
+      return (
+        isGuestEligibleModel(m) &&
+        isModelVisibleForFamilySettings(m, runtime.providerFamilyVisibility)
+      );
+    });
   }
 
   if (!modelRow) {
@@ -425,10 +472,12 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
 
 // Authenticated Models list with plan eligibility
 workspaceRouter.get('/models', requireAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const planRow = db
     .prepare('SELECT * FROM subscription_plans WHERE id = ?')
     .get(req.authUser!.plan_id) as Record<string, unknown> | undefined;
   const plan = planRow ? mapPlanRow(planRow) : undefined;
+  const runtime = getRuntimeConfig();
 
   const modelRows = db
     .prepare(
@@ -440,7 +489,11 @@ workspaceRouter.get('/models', requireAuth, (req, res) => {
     )
     .all() as Array<Record<string, unknown>>;
 
-  res.json({ models: modelRows.map((r) => mapModelRow(r, plan)) });
+  const visibleModels = modelRows
+    .map((r) => mapModelRow(r, plan))
+    .filter((m) => isModelVisibleForFamilySettings(m, runtime.providerFamilyVisibility));
+
+  res.json({ models: visibleModels });
 });
 
 // Projects CRUD
@@ -567,7 +620,7 @@ workspaceRouter.post('/conversations', requireAuth, (req, res) => {
   const nowIso = new Date().toISOString();
   const id = 'conv-' + crypto.randomUUID();
   const title = parsed.data.title?.trim() || 'New Conversation';
-  const modelId = parsed.data.modelId || req.authUser!.default_model_id || 'mdl-gemini-hydrogen';
+  const modelId = parsed.data.modelId || req.authUser!.default_model_id || 'mdl-or-free-router';
   const projectId = parsed.data.projectId ?? null;
   if (projectId) {
     const ownedProject = db
@@ -847,6 +900,14 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   }
 
   const model = mapModelRow(modelRow, plan);
+  const runtimeCfg = getRuntimeConfig();
+  if (!isModelVisibleForFamilySettings(model, runtimeCfg.providerFamilyVisibility)) {
+    res.status(503).json({
+      error:
+        'This AI provider is currently disabled by the administrator. Please choose another provider.',
+    });
+    return;
+  }
   const availability = validateStudioModelAvailability(model, 'chat');
   if (!availability.valid) {
     res.status(availability.status ?? 503).json({ error: availability.error });
@@ -2021,10 +2082,15 @@ workspaceRouter.get('/billing', requireAuth, (req, res) => {
     )
     .get(userId) as Record<string, unknown> | undefined;
 
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.json({
     user,
     plans: planRows.map(mapPlanRow),
-    gateways: getPaymentGatewayStatuses(),
+    gateways: filterVisibleAutomatedGateways(
+      getPaymentGatewayStatuses(),
+      getAutomatedGatewayConfig()
+    ),
+    manualPayment: getManualPaymentConfig(),
     subscription: activeSub
       ? {
           id: String(activeSub.id),
@@ -2051,10 +2117,165 @@ workspaceRouter.get('/billing', requireAuth, (req, res) => {
       gateway: String(p.gateway),
       gatewaySessionId: p.gateway_session_id ? String(p.gateway_session_id) : null,
       status: String(p.status),
+      manualMeta: parseManualPaymentMetadata(p.metadata_json),
       createdAt: String(p.created_at),
     })),
   });
 });
+
+const manualPaymentSubmitSchema = z.object({
+  planId: z.string().min(1).max(80),
+  billingCycle: z.enum(['monthly', 'yearly']),
+  method: z.enum(['bkash', 'nagad']),
+  senderNumber: z.string().min(1).max(30),
+  trxId: z.string().min(1).max(50),
+  note: z.string().max(200).optional(),
+});
+
+workspaceRouter.post(
+  '/payments/manual/submit',
+  requireAuth,
+  manualPaymentRateLimit,
+  (req, res) => {
+    if (enforceMaintenanceGate(req, res)) return;
+
+    const parsed = manualPaymentSubmitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid manual payment submission.',
+      });
+      return;
+    }
+
+    const cfg = getManualPaymentConfig();
+    if (!cfg.enabled) {
+      res.status(503).json({
+        error: 'Manual bKash / Nagad payments are currently disabled by the administrator.',
+      });
+      return;
+    }
+
+    const { planId, billingCycle, method } = parsed.data;
+    const methodLabel = method === 'bkash' ? 'bKash' : 'Nagad';
+    if (!isManualMethodReady(cfg, method)) {
+      res.status(503).json({
+        error: `Manual ${methodLabel} receiver number is not configured yet. Please contact the administrator.`,
+      });
+      return;
+    }
+
+    const senderCheck = validateBdMobileNumber(parsed.data.senderNumber);
+    if (!senderCheck.valid || !senderCheck.normalized) {
+      res.status(400).json({ error: senderCheck.error });
+      return;
+    }
+
+    const trxCheck = validateTrxId(parsed.data.trxId);
+    if (!trxCheck.valid || !trxCheck.normalized) {
+      res.status(400).json({ error: trxCheck.error });
+      return;
+    }
+
+    const planRow = db
+      .prepare('SELECT * FROM subscription_plans WHERE id = ? AND is_active = 1')
+      .get(planId) as Record<string, unknown> | undefined;
+    if (!planRow) {
+      res.status(404).json({ error: 'Selected plan not found or inactive.' });
+      return;
+    }
+    const plan = mapPlanRow(planRow);
+
+    const amountUsd =
+      billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+    if (amountUsd <= 0) {
+      res.status(400).json({ error: 'Free plans do not require manual payment.' });
+      return;
+    }
+
+    const userId = req.authUser!.id;
+    const pendingCount = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as c FROM payments WHERE user_id = ? AND gateway = 'manual' AND status = 'pending'"
+        )
+        .get(userId) as { c: number }
+    ).c;
+    if (pendingCount >= 3) {
+      res.status(429).json({
+        error:
+          'You already have 3 pending manual payment requests awaiting admin review. Please wait for verification before submitting another.',
+      });
+      return;
+    }
+
+    const sessionKey = buildManualGatewaySessionKey(method, trxCheck.normalized);
+    const duplicate = db
+      .prepare(
+        "SELECT id, status FROM payments WHERE gateway_session_id = ? AND status IN ('pending', 'verified') LIMIT 1"
+      )
+      .get(sessionKey) as { id: string; status: string } | undefined;
+    if (duplicate) {
+      res.status(409).json({
+        error: `Transaction ID ${trxCheck.normalized} has already been submitted (${duplicate.status}). Please double-check your ${methodLabel} TrxID.`,
+      });
+      return;
+    }
+
+    const receiverNumber = method === 'bkash' ? cfg.bkashNumber : cfg.nagadNumber;
+    const accountType = method === 'bkash' ? cfg.bkashAccountType : cfg.nagadAccountType;
+    const bdtAmount = calculateManualBdtAmount(amountUsd, cfg.bdtRate);
+    const cleanNote = parsed.data.note?.trim() ? parsed.data.note.trim().slice(0, 200) : undefined;
+
+    const paymentId = 'pay-' + crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const manualMeta = {
+      manualMethod: method,
+      senderNumber: senderCheck.normalized,
+      trxId: trxCheck.normalized,
+      bdtAmount,
+      bdtRate: cfg.bdtRate,
+      receiverNumber,
+      accountType,
+      ...(cleanNote ? { note: cleanNote } : {}),
+    };
+
+    db.prepare(`
+      INSERT INTO payments (
+        id, user_id, plan_id, billing_cycle, amount_usd, currency, gateway,
+        gateway_session_id, status, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'BDT', 'manual', ?, 'pending', ?, ?, ?)
+    `).run(
+      paymentId,
+      userId,
+      plan.id,
+      billingCycle,
+      amountUsd,
+      sessionKey,
+      JSON.stringify(manualMeta),
+      nowIso,
+      nowIso
+    );
+
+    res.status(201).json({
+      ok: true,
+      message: `${methodLabel} payment (TrxID: ${trxCheck.normalized}, ৳${bdtAmount.toLocaleString()}) submitted for admin verification. Your ${plan.name} plan will activate once approved.`,
+      payment: {
+        id: paymentId,
+        userId,
+        planId: plan.id,
+        planName: plan.name,
+        billingCycle,
+        amountUsd,
+        currency: 'BDT',
+        gateway: 'manual',
+        gatewaySessionId: sessionKey,
+        status: 'pending',
+        manualMeta,
+        createdAt: nowIso,
+      },
+    });
+  }
+);
 
 const checkoutSchema = z.object({
   planId: z.string().min(1),
@@ -2090,6 +2311,14 @@ workspaceRouter.post('/payments/checkout', requireAuth, async (req, res) => {
       status: 'switched_free',
       message: `Switched to ${plan.name} plan.`,
       user: loadUserProfile(req.authUser!.id),
+    });
+    return;
+  }
+
+  const automatedCfg = getAutomatedGatewayConfig();
+  if (!isAutomatedGatewayEnabled(automatedCfg, parsed.data.gateway)) {
+    res.status(403).json({
+      error: 'This payment gateway is currently disabled by the administrator.',
     });
     return;
   }

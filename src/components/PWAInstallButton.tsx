@@ -10,7 +10,7 @@ interface PWAInstallButtonProps {
   compact?: boolean;
 }
 
-export function PWAInstallButton({ siteName = 'Zelora AI', compact = false }: PWAInstallButtonProps) {
+export function PWAInstallButton({ siteName = 'SostaAI', compact = false }: PWAInstallButtonProps) {
   const { isInstalled, isIOS, isAndroid, installAction, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
@@ -59,7 +59,7 @@ export function PWAInstallButton({ siteName = 'Zelora AI', compact = false }: PW
                 <img
                   src="/pwa-192x192.png"
                   alt={`${siteName} icon`}
-                  className="w-11 h-11 rounded-xl shrink-0 shadow-sm"
+                  className="w-11 h-11 rounded-xl shrink-0 shadow-sm border border-black/5 dark:border-white/10"
                 />
                 <div>
                   <h3
@@ -105,7 +105,7 @@ export function PWAInstallButton({ siteName = 'Zelora AI', compact = false }: PW
               <div className="mt-5 space-y-3 text-xs leading-relaxed text-[#3F3F46] dark:text-[#D4D4D8]">
                 <a
                   href="/api/android-apk"
-                  download="Zelora-AI-Android.apk"
+                  download="SostaAI-Android.apk"
                   className="w-full py-2.5 px-4 rounded-xl bg-[#4F6BFF] hover:bg-[#3F5AF0] text-white text-[13px] font-semibold inline-flex items-center justify-center gap-2 transition-colors shadow-sm"
                 >
                   <Download className="w-4 h-4 shrink-0" />
@@ -127,7 +127,7 @@ export function PWAInstallButton({ siteName = 'Zelora AI', compact = false }: PW
                   <Smartphone className="w-4 h-4 text-[#4F6BFF] shrink-0 mt-0.5" />
                   <p>
                     <strong className="text-[#0D0D0D] dark:text-white">APK Install:</strong>{' '}
-                    Download <code className="font-mono text-[11px]">Zelora-AI-Android.apk</code>{' '}
+                    Download <code className="font-mono text-[11px]">SostaAI-Android.apk</code>{' '}
                     (~1 MB), tap the file on your Android phone, and allow install from browser.
                   </p>
                 </div>

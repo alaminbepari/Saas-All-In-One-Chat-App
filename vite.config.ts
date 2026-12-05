@@ -14,7 +14,6 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         useCredentials: true,
         includeAssets: [
-          'icon.svg',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -22,8 +21,8 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Zelora AI',
-          short_name: 'Zelora AI',
+          name: 'SostaAI',
+          short_name: 'SostaAI',
           description:
             'One Workspace. Multiple AI Models. Multi-model AI workspace with streaming chat, AI writing, coding, image & video studios.',
           lang: 'en',

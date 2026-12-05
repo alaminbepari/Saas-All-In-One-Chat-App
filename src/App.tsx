@@ -17,6 +17,7 @@ import {
 import {
   api,
   getAuthToken,
+  isGoogleSignInInProgress,
   isSessionActive,
   setAuthToken,
   setOnUnauthorizedHandler,
@@ -84,9 +85,9 @@ export default function App() {
   });
 
   const [branding, setBranding] = useState({
-    siteName: 'Zelora AI',
+    siteName: 'SostaAI',
     tagline: 'One Workspace. Multiple AI Models.',
-    supportEmail: 'support@zelora.ai',
+    supportEmail: 'support@sostaai.com',
   });
 
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap>({
@@ -101,7 +102,7 @@ export default function App() {
     imageStudioEnabled: true,
     videoStudioEnabled: true,
     fileUploadEnabled: true,
-    defaultNewUserModelId: 'mdl-gemini-hydrogen',
+    defaultNewUserModelId: 'mdl-or-free-router',
   });
 
   const themeRef = useRef(theme);
@@ -248,6 +249,11 @@ export default function App() {
     }
   }, [checkoutBanner]);
 
+  const isAdminPortalRef = useRef(isAdminPortal);
+  useEffect(() => {
+    isAdminPortalRef.current = isAdminPortal;
+  }, [isAdminPortal]);
+
   // Track Firebase Auth state and sync verified Google users with Firestore + backend session
   useEffect(() => {
     let active = true;
@@ -264,13 +270,22 @@ export default function App() {
           }
         }
         if (!active) return;
-        // Never create duplicate DB sessions or overwrite an active cookie/admin session
-        if (getAuthToken() || isSessionActive()) {
+        // Never race an active popup sign-in flow, overwrite an active session, or bypass Admin Portal PIN/2FA
+        if (
+          isGoogleSignInInProgress() ||
+          isAdminPortalRef.current ||
+          isAdminPortalPath(window.location.pathname) ||
+          getAuthToken() ||
+          isSessionActive()
+        ) {
           void ensureFirestoreUserProfile(fbUser, { theme: themeRef.current }).catch(() => {});
           return;
         }
         try {
           const idToken = await fbUser.getIdToken();
+          if (!active || isGoogleSignInInProgress() || getAuthToken() || isSessionActive()) {
+            return;
+          }
           const res = await api.firebaseLogin({ idToken });
           if (active && 'token' in res && res.user) {
             setAuthToken(res.token);
@@ -296,8 +311,12 @@ export default function App() {
 
   useEffect(() => {
     setOnUnauthorizedHandler((msg) => {
+      setAuthToken(null);
       setSessionActive(false);
       setUser(null);
+      setFirebaseUid(null);
+      clearFirestoreSyncQueue();
+      void signOut(auth).catch(() => {});
       if (!isAdminPortal) {
         setAuthModal({
           open: true,

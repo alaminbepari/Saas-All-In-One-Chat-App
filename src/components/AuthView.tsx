@@ -3,7 +3,7 @@ import { signInWithPopup } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, Eye, EyeOff, Loader2, Moon, Phone, Sun, X } from 'lucide-react';
 import type { UserProfile } from '../../shared/types';
-import { api, setAuthToken } from '../lib/api';
+import { api, beginGoogleSignInFlow, endGoogleSignInFlow, setAuthToken } from '../lib/api';
 import { auth, googleAuthProvider } from '../lib/firebase';
 import { ensureFirestoreUserProfile } from '../lib/firestoreSync';
 import {
@@ -154,6 +154,7 @@ export function AuthView({
     setError(null);
     setNotice(null);
     setLoading(true);
+    beginGoogleSignInFlow();
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       const idToken = await cred.user.getIdToken();
@@ -176,6 +177,7 @@ export function AuthView({
         setError(err instanceof Error ? err.message : 'Google sign-in failed. Please try again.');
       }
     } finally {
+      endGoogleSignInFlow();
       setLoading(false);
     }
   };
@@ -325,7 +327,7 @@ export function AuthView({
         res = await api.login({ email, password });
       } else if (step === 'email-register') {
         res = await api.register({
-          name: name.trim() || deriveNameFromEmail(email) || 'Zelora User',
+          name: name.trim() || deriveNameFromEmail(email) || 'SostaAI User',
           email,
           password,
         });
@@ -333,7 +335,7 @@ export function AuthView({
         res = await api.phoneLogin({ phone, password });
       } else {
         res = await api.phoneRegister({
-          name: name.trim() || 'Zelora User',
+          name: name.trim() || 'SostaAI User',
           phone,
           password,
         });
@@ -821,14 +823,20 @@ export function AuthView({
 
           {step === 'email-login' && (
             <div className="mt-4 text-center">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => void handleStartPasswordReset('email')}
-                className="text-xs font-medium text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white underline transition-colors"
-              >
-                Forgot password?
-              </button>
+              {providerStatus.emailOtpConfigured ? (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleStartPasswordReset('email')}
+                  className="text-xs font-medium text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white underline transition-colors"
+                >
+                  Forgot password?
+                </button>
+              ) : (
+                <p className="text-[11.5px] text-[#7A7A82] dark:text-[#8E8E93]">
+                  Need help signing in? Continue with Google or contact support.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -976,14 +984,20 @@ export function AuthView({
 
           {step === 'phone-login' && (
             <div className="mt-4 text-center">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => void handleStartPasswordReset('phone')}
-                className="text-xs font-medium text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white underline transition-colors"
-              >
-                Forgot password?
-              </button>
+              {providerStatus.phoneOtpConfigured ? (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleStartPasswordReset('phone')}
+                  className="text-xs font-medium text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white underline transition-colors"
+                >
+                  Forgot password?
+                </button>
+              ) : (
+                <p className="text-[11.5px] text-[#7A7A82] dark:text-[#8E8E93]">
+                  Need help signing in? Continue with Google or contact support.
+                </p>
+              )}
             </div>
           )}
         </div>

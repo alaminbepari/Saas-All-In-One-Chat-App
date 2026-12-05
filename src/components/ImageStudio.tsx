@@ -333,7 +333,7 @@ export function ImageStudio({
     try {
       if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
         await navigator.share({
-          title: 'Zelora AI Image',
+          title: 'SostaAI Image',
           text: item.prompt,
         });
       } else {

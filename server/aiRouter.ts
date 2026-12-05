@@ -102,7 +102,7 @@ export function buildModeSystemInstruction(
     ? ' LIVE VOICE MODE: You are in a real-time spoken voice conversation. Keep your reply warm, natural, direct, and easy to listen to aloud (typically 1 to 4 concise spoken sentences unless the user asks for a detailed explanation). Avoid raw Markdown symbols, bullet characters, tables, or code fences unless specifically requested, and speak natively in the user\'s detected language.'
     : '';
 
-  const base = `You are Zelora AI, a precise, helpful, and structured assistant. ${multilingualRule}${voiceRule} ${
+  const base = `You are SostaAI, a precise, helpful, and structured assistant. ${multilingualRule}${voiceRule} ${
     isVoiceMode
       ? ''
       : 'Format code in fenced Markdown blocks with language identifiers. Be direct, thorough, and clear.'
@@ -324,7 +324,7 @@ async function streamOpenAICompatible(
   };
   if (params.providerSlug === 'openrouter') {
     requestHeaders['HTTP-Referer'] = process.env.APP_URL || 'http://localhost:3000';
-    requestHeaders['X-Title'] = 'Zelora AI';
+    requestHeaders['X-Title'] = 'SostaAI';
   }
 
   const initialMaxTokens =
@@ -632,7 +632,7 @@ export async function routeImageGeneration(params: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
         'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-        'X-Title': 'Zelora AI',
+        'X-Title': 'SostaAI',
       },
       body: JSON.stringify(body),
     });

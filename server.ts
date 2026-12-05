@@ -3,14 +3,16 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { initDatabase } from './server/db';
+import { hydratePaymentConfigFromFirestore, initDatabase } from './server/db';
 import { authRouter } from './server/routes/authRoutes';
 import { workspaceRouter } from './server/routes/workspaceRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
 import { buildAssetLinksPayload } from './shared/twaUtils';
+import { isMethodDowngradedApiPath } from './src/lib/apiRetryUtils';
 
 initDatabase();
+void hydratePaymentConfigFromFirestore();
 
 async function startServer() {
   const app = express();
@@ -50,7 +52,7 @@ async function startServer() {
 
   // API routes
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'zelora-ai' });
+    res.json({ ok: true, service: 'sostaai' });
   });
 
   app.get('/api/android-apk', (_req, res) => {
@@ -64,7 +66,7 @@ async function startServer() {
       return;
     }
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-    res.setHeader('Content-Disposition', 'attachment; filename="Zelora-AI-Android.apk"');
+    res.setHeader('Content-Disposition', 'attachment; filename="SostaAI-Android.apk"');
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.sendFile(apkPath);
   });
@@ -83,8 +85,15 @@ async function startServer() {
   );
   app.use('/api/admin', verifySameOriginMutation, adminRouter);
 
-  // Unknown API route returns JSON 404
-  app.use('/api', (_req, res) => {
+  // Detect proxy 302 redirects that downgraded a POST-only API route to GET
+  app.use('/api', (req, res) => {
+    if (isMethodDowngradedApiPath(req.method, req.path)) {
+      res.status(405).json({
+        code: 'METHOD_DOWNGRADED_RETRY',
+        error: 'Connection refreshed after inactivity. Retrying request…',
+      });
+      return;
+    }
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
@@ -158,11 +167,11 @@ export function injectQuery(url) {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Zelora AI server listening on http://localhost:${port}`);
+    console.log(`SostaAI server listening on http://localhost:${port}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Zelora AI server:', err);
+  console.error('Failed to start SostaAI server:', err);
   process.exit(1);
 });

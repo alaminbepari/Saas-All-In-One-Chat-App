@@ -4,6 +4,7 @@ import type {
   AdminActivityLogRecord,
   AdminSecurityEventRecord,
   AttachmentPayload,
+  AutomatedGatewayConfig,
   BillingCycle,
   ChatMessage,
   Conversation,
@@ -11,6 +12,8 @@ import type {
   GatewayStatusInfo,
   ImageAspectRatio,
   ImageResolution,
+  ManualPaymentConfig,
+  ManualPaymentMethod,
   MediaGalleryItem,
   PaymentRecord,
   ProjectRecord,
@@ -22,15 +25,32 @@ import type {
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
+import {
+  formatProxyRecoveryError,
+  shouldRetryRedirectedMutation,
+} from './apiRetryUtils';
 
 // Hold optional Bearer token and session flag strictly in JS memory; server also maintains an HttpOnly session cookie
 let authToken: string | null = null;
 let hasActiveSession = false;
+let googleSignInDepth = 0;
 let onUnauthorizedHandler: ((message: string) => void) | null = null;
 const guestClientId: string =
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : 'guest-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+export function beginGoogleSignInFlow(): void {
+  googleSignInDepth += 1;
+}
+
+export function endGoogleSignInFlow(): void {
+  googleSignInDepth = Math.max(0, googleSignInDepth - 1);
+}
+
+export function isGoogleSignInInProgress(): boolean {
+  return googleSignInDepth > 0;
+}
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
@@ -86,54 +106,97 @@ function handleSessionExpiredIfApplicable(
   }
 }
 
+async function warmUpProxySession(signal?: AbortSignal | null): Promise<void> {
+  try {
+    await fetch('/api/health', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      signal: signal ?? undefined,
+    });
+  } catch {
+    // Ignore warmup failures and let the retry report the real network/API error
+  }
+}
+
 async function requestJson<T>(
   path: string,
   init: RequestInit & { silentAuth?: boolean } = {}
 ): Promise<T> {
   const { silentAuth, ...fetchInit } = init;
-  const headers = new Headers(fetchInit.headers);
-  if (!headers.has('Content-Type') && fetchInit.body && typeof fetchInit.body === 'string') {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
-  }
-  headers.set('X-Guest-Id', guestClientId);
+  const method = (fetchInit.method || 'GET').toUpperCase();
 
-  const res = await fetch(path, { ...fetchInit, credentials: 'include', headers });
-  const text = await res.text();
-  let data: unknown = {};
-  let jsonParseFailed = false;
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    jsonParseFailed = true;
-    const isHtmlResponse = /^\s*<!doctype|^\s*<html/i.test(text);
-    data = {
-      error: isHtmlResponse
-        ? 'Unexpected server response. Please refresh the page and try again.'
-        : text || `Request failed with status ${res.status}`,
-    };
-  }
-
-  if (!res.ok || (jsonParseFailed && text.trim().length > 0)) {
-    const errObj = data as { error?: string; message?: string; code?: string };
-    const errMsg =
-      errObj.error ||
-      errObj.message ||
-      (jsonParseFailed
-        ? 'Unexpected server response. Please refresh the page and try again.'
-        : `HTTP ${res.status}`);
-    if (!res.ok) {
-      handleSessionExpiredIfApplicable(path, res.status, errMsg, errObj.code, silentAuth);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headers = new Headers(fetchInit.headers);
+    if (!headers.has('Content-Type') && fetchInit.body && typeof fetchInit.body === 'string') {
+      headers.set('Content-Type', 'application/json');
     }
-    const err = new Error(errMsg);
-    (err as Error & { status?: number; payload?: unknown }).status = res.status;
-    (err as Error & { status?: number; payload?: unknown }).payload = data;
-    throw err;
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    headers.set('X-Guest-Id', guestClientId);
+
+    const res = await fetch(path, {
+      ...fetchInit,
+      credentials: 'include',
+      cache: 'no-store',
+      headers,
+    });
+    const text = await res.text();
+    let data: unknown = {};
+    let jsonParseFailed = false;
+    let isHtmlResponse = false;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      jsonParseFailed = true;
+      isHtmlResponse = /^\s*<!doctype|^\s*<html/i.test(text);
+      data = {
+        error: isHtmlResponse
+          ? 'Unexpected server response. Please refresh the page and try again.'
+          : text || `Request failed with status ${res.status}`,
+      };
+    }
+
+    if (!res.ok || (jsonParseFailed && text.trim().length > 0)) {
+      const errObj = data as { error?: string; message?: string; code?: string };
+      const rawErrMsg =
+        errObj.error ||
+        errObj.message ||
+        (jsonParseFailed
+          ? 'Unexpected server response. Please refresh the page and try again.'
+          : `HTTP ${res.status}`);
+
+      if (
+        attempt === 0 &&
+        shouldRetryRedirectedMutation({
+          method,
+          status: res.status,
+          redirected: res.redirected,
+          contentType: res.headers.get('content-type'),
+          errorCode: errObj.code,
+          errorMessage: rawErrMsg,
+          isHtmlResponse,
+        })
+      ) {
+        await warmUpProxySession(fetchInit.signal);
+        continue;
+      }
+
+      const errMsg = formatProxyRecoveryError(rawErrMsg, errObj.code, isHtmlResponse);
+      if (!res.ok) {
+        handleSessionExpiredIfApplicable(path, res.status, errMsg, errObj.code, silentAuth);
+      }
+      const err = new Error(errMsg);
+      (err as Error & { status?: number; payload?: unknown }).status = res.status;
+      (err as Error & { status?: number; payload?: unknown }).payload = data;
+      throw err;
+    }
+
+    return data as T;
   }
 
-  return data as T;
+  throw new Error('Request failed. Please try again.');
 }
 
 export const api = {
@@ -516,6 +579,7 @@ export const api = {
       user: UserProfile;
       plans: SubscriptionPlanRecord[];
       gateways: GatewayStatusInfo[];
+      manualPayment?: ManualPaymentConfig;
       subscription: SubscriptionRecord | null;
       payments: PaymentRecord[];
     }>('/api/billing'),
@@ -533,6 +597,23 @@ export const api = {
       missingEnvVars?: string[];
       user?: UserProfile;
     }>('/api/payments/checkout', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  submitManualPayment: (payload: {
+    planId: string;
+    billingCycle: BillingCycle;
+    method: ManualPaymentMethod;
+    senderNumber: string;
+    trxId: string;
+    note?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      message: string;
+      payment: PaymentRecord;
+    }>('/api/payments/manual/submit', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -653,7 +734,35 @@ export const api = {
       }
     ),
 
-  adminModels: () => requestJson<{ models: AIModelRecord[] }>('/api/admin/models'),
+  adminModels: () =>
+    requestJson<{
+      models: AIModelRecord[];
+      providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+    }>('/api/admin/models'),
+
+  adminUpdateProviderFamilyVisibility: (
+    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude',
+    enabled: boolean
+  ) =>
+    requestJson<{
+      ok: boolean;
+      providerFamilyVisibility: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+    }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  adminBulkToggleFamilyModels: (
+    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude' | 'media',
+    isActive: boolean
+  ) =>
+    requestJson<{ ok: boolean; affectedCount: number }>(
+      `/api/admin/provider-families/${encodeURIComponent(familyId)}/models-toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ isActive }),
+      }
+    ),
 
   adminCreateModel: (payload: Omit<AIModelRecord, 'id' | 'providerSlug' | 'providerName' | 'providerConfigured' | 'providerActive' | 'accessibleOnCurrentPlan'>) =>
     requestJson<{ id: string }>('/api/admin/models', {
@@ -687,15 +796,45 @@ export const api = {
     }),
 
   adminFinancials: () =>
-    requestJson<{ payments: PaymentRecord[]; subscriptions: SubscriptionRecord[] }>(
-      '/api/admin/financials'
+    requestJson<{
+      manualPayment?: ManualPaymentConfig;
+      automatedGatewayConfig?: AutomatedGatewayConfig;
+      automatedGateways?: GatewayStatusInfo[];
+      payments: PaymentRecord[];
+      subscriptions: SubscriptionRecord[];
+    }>('/api/admin/financials'),
+
+  adminUpdateManualPaymentConfig: (payload: ManualPaymentConfig) =>
+    requestJson<{ ok: boolean; manualPayment: ManualPaymentConfig }>(
+      '/api/admin/manual-payment-config',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
     ),
 
-  adminUpdatePayment: (id: string, status: 'refunded' | 'failed') =>
-    requestJson<{ ok: boolean }>(`/api/admin/payments/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status }),
+  adminUpdateAutomatedGatewayConfig: (payload: AutomatedGatewayConfig) =>
+    requestJson<{
+      ok: boolean;
+      automatedGatewayConfig: AutomatedGatewayConfig;
+      automatedGateways: GatewayStatusInfo[];
+    }>('/api/admin/gateway-config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
+
+  adminUpdatePayment: (
+    id: string,
+    status: 'verified' | 'refunded' | 'failed',
+    adminNote?: string
+  ) =>
+    requestJson<{ ok: boolean; status?: string; activated?: boolean }>(
+      `/api/admin/payments/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status, ...(adminNote ? { adminNote } : {}) }),
+      }
+    ),
 
   adminUsageLogs: (params?: { q?: string; status?: string; limit?: number }) => {
     const qs = new URLSearchParams();
@@ -792,17 +931,52 @@ export async function streamChatRequest(
     headers.Authorization = `Bearer ${authToken}`;
   }
 
-  const res = await fetch('/api/chat/stream', {
-    method: 'POST',
-    credentials: 'include',
-    headers,
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const doStreamFetch = () =>
+    fetch('/api/chat/stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
 
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-    const errMsg = errBody.error || `Request failed (${res.status})`;
+  let res = await doStreamFetch();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const contentType = res.headers.get('content-type') || '';
+    const isHtml = /text\/html/i.test(contentType);
+    if (res.ok && !isHtml) {
+      break;
+    }
+
+    const rawText = await res.text().catch(() => '');
+    let errBody: { error?: string; code?: string } = {};
+    try {
+      errBody = rawText ? (JSON.parse(rawText) as { error?: string; code?: string }) : {};
+    } catch {
+      errBody = {};
+    }
+    const isHtmlBody = isHtml || /^\s*<!doctype|^\s*<html/i.test(rawText);
+    const rawErrMsg = errBody.error || `Request failed (${res.status})`;
+
+    if (
+      attempt === 0 &&
+      shouldRetryRedirectedMutation({
+        method: 'POST',
+        status: res.status,
+        redirected: res.redirected,
+        contentType,
+        errorCode: errBody.code,
+        errorMessage: rawErrMsg,
+        isHtmlResponse: isHtmlBody,
+      })
+    ) {
+      await warmUpProxySession(signal);
+      res = await doStreamFetch();
+      continue;
+    }
+
+    const errMsg = formatProxyRecoveryError(rawErrMsg, errBody.code, isHtmlBody);
     handleSessionExpiredIfApplicable('/api/chat/stream', res.status, errMsg, errBody.code);
     callbacks.onError(errMsg);
     return;
@@ -879,24 +1053,60 @@ export async function streamGuestChatRequest(
   callbacks: GuestStreamCallbacks,
   signal: AbortSignal
 ): Promise<void> {
-  const res = await fetch('/api/chat/guest-stream', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Guest-Id': guestClientId,
-    },
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const doGuestFetch = () =>
+    fetch('/api/chat/guest-stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Guest-Id': guestClientId,
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
 
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as {
+  let res = await doGuestFetch();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const contentType = res.headers.get('content-type') || '';
+    const isHtml = /text\/html/i.test(contentType);
+    if (res.ok && !isHtml) {
+      break;
+    }
+
+    const rawText = await res.text().catch(() => '');
+    let errBody: {
       code?: string;
       error?: string;
       used?: number;
       remaining?: number;
       limit?: number;
-    };
+    } = {};
+    try {
+      errBody = rawText ? (JSON.parse(rawText) as typeof errBody) : {};
+    } catch {
+      errBody = {};
+    }
+    const isHtmlBody = isHtml || /^\s*<!doctype|^\s*<html/i.test(rawText);
+    const rawErrMsg = errBody.error || `Request failed (${res.status})`;
+
+    if (
+      attempt === 0 &&
+      shouldRetryRedirectedMutation({
+        method: 'POST',
+        status: res.status,
+        redirected: res.redirected,
+        contentType,
+        errorCode: errBody.code,
+        errorMessage: rawErrMsg,
+        isHtmlResponse: isHtmlBody,
+      })
+    ) {
+      await warmUpProxySession(signal);
+      res = await doGuestFetch();
+      continue;
+    }
+
     if (res.status === 401 && errBody.code === 'GUEST_LIMIT_REACHED') {
       callbacks.onLimitReached(
         errBody.error || 'You have used all free guest chats. Log in or sign up to continue.',
@@ -908,7 +1118,8 @@ export async function streamGuestChatRequest(
       );
       return;
     }
-    callbacks.onError(errBody.error || `Request failed (${res.status})`);
+
+    callbacks.onError(formatProxyRecoveryError(rawErrMsg, errBody.code, isHtmlBody));
     return;
   }
 

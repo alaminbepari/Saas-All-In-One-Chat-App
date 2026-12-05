@@ -3,6 +3,8 @@ export type UserStatus = 'active' | 'suspended';
 export type WorkspaceMode = 'chat' | 'writing' | 'coding' | 'file';
 export type BillingCycle = 'monthly' | 'yearly';
 export type PaymentGateway = 'stripe' | 'sslcommerz' | 'bkash' | 'manual';
+export type ManualPaymentMethod = 'bkash' | 'nagad';
+export type ManualAccountType = 'personal' | 'merchant' | 'agent';
 export type ModelCapability = 'chat' | 'writing' | 'coding' | 'vision' | 'image' | 'video' | 'reasoning';
 export type ImageAspectRatio = '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1';
 export type ImageResolution = '1K' | '2K' | '4K';
@@ -172,6 +174,32 @@ export interface CreditTransactionRecord {
   createdAt: string;
 }
 
+export interface ManualPaymentConfig {
+  enabled: boolean;
+  bkashEnabled: boolean;
+  bkashNumber: string;
+  bkashAccountType: ManualAccountType;
+  nagadEnabled: boolean;
+  nagadNumber: string;
+  nagadAccountType: ManualAccountType;
+  bdtRate: number;
+  instructions: string;
+}
+
+export interface ManualPaymentMeta {
+  manualMethod: ManualPaymentMethod;
+  senderNumber: string;
+  trxId: string;
+  bdtAmount: number;
+  bdtRate: number;
+  receiverNumber: string;
+  accountType: ManualAccountType;
+  note?: string;
+  adminNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+}
+
 export interface PaymentRecord {
   id: string;
   userId: string;
@@ -184,6 +212,7 @@ export interface PaymentRecord {
   gateway: PaymentGateway;
   gatewaySessionId: string | null;
   status: 'pending' | 'verified' | 'failed' | 'refunded' | 'unconfigured_gateway';
+  manualMeta?: ManualPaymentMeta | null;
   createdAt: string;
 }
 
@@ -199,6 +228,7 @@ export interface RuntimeConfigMap {
   videoStudioEnabled: boolean;
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
+  providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
 }
 
 export interface SystemSettingsMap extends RuntimeConfigMap {
@@ -210,6 +240,7 @@ export interface SystemSettingsMap extends RuntimeConfigMap {
   globalSystemPrompt: string;
   adminGoogleOnly?: boolean;
   adminPortalPath?: string;
+  manualPayment?: ManualPaymentConfig;
 }
 
 export interface AdminSecurityEventRecord {
@@ -233,12 +264,19 @@ export interface AdminActivityLogRecord {
   createdAt: string;
 }
 
+export interface AutomatedGatewayConfig {
+  stripe: boolean;
+  sslcommerz: boolean;
+  bkash: boolean;
+}
+
 export interface GatewayStatusInfo {
   gateway: 'stripe' | 'sslcommerz' | 'bkash';
   label: string;
   region: string;
   currencies: string[];
   configured: boolean;
+  enabled?: boolean;
   requiredEnvVars: string[];
 }
 

@@ -14,10 +14,13 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import type {
+  AutomatedGatewayConfig,
   ChatMessage,
   Conversation,
   ImageAspectRatio,
   ImageResolution,
+  ManualAccountType,
+  ManualPaymentConfig,
   ProjectRecord,
   WorkspaceMode,
 } from '../../shared/types';
@@ -122,11 +125,11 @@ export async function ensureFirestoreUserProfile(
   const displayName = clampString(
     firebaseUser.displayName || firebaseUser.email.split('@')[0],
     100,
-    'Zelora User'
+    'SostaAI User'
   );
-  const email = clampString(firebaseUser.email.toLowerCase(), 254, 'user@zelora.ai');
+  const email = clampString(firebaseUser.email.toLowerCase(), 254, 'user@sostaai.com');
   const photoURL = clampString(firebaseUser.photoURL, 1024, '');
-  const defaultModelId = sanitizeId(options?.defaultModelId || 'mdl-gemini-hydrogen', 'mdl').slice(0, 100);
+  const defaultModelId = sanitizeId(options?.defaultModelId || 'mdl-or-free-router', 'mdl').slice(0, 100);
   const theme: 'light' | 'dark' = options?.theme === 'dark' ? 'dark' : 'light';
 
   if (isBrowserOffline()) {
@@ -316,7 +319,7 @@ export async function upsertFirestoreConversation(
   const safeProjectId = conv.projectId ? sanitizeId(conv.projectId, 'proj') : '';
   const safeTitle = clampString(conv.title, 200, 'New Conversation');
   const safeMode: WorkspaceMode = VALID_MODES.has(conv.mode) ? conv.mode : 'chat';
-  const safeModelId = sanitizeId(conv.modelId || 'mdl-gemini-hydrogen', 'mdl').slice(0, 100);
+  const safeModelId = sanitizeId(conv.modelId || 'mdl-or-free-router', 'mdl').slice(0, 100);
 
   if (isBrowserOffline()) {
     scheduleRetryWhenOnline(path, async () => {
@@ -418,7 +421,7 @@ export function subscribeFirestoreConversations(
             projectId: data.projectId ? String(data.projectId) : null,
             title: String(data.title || 'New Conversation'),
             mode: (VALID_MODES.has(data.mode) ? data.mode : 'chat') as WorkspaceMode,
-            modelId: String(data.modelId || 'mdl-gemini-hydrogen'),
+            modelId: String(data.modelId || 'mdl-or-free-router'),
             isSaved: Boolean(data.isSaved),
             isPinned: Boolean(data.isPinned),
             createdAt: timestampToIso(data.createdAt),
@@ -727,7 +730,7 @@ export async function saveFirestoreUsageLog(
     await setDoc(ref, {
       id: safeId,
       userId: safeUid,
-      modelId: clampString(entry.modelId, 100, 'mdl-gemini-hydrogen'),
+      modelId: clampString(entry.modelId, 100, 'mdl-or-free-router'),
       mode: normalizeUsageLogMode(entry.mode),
       inputTokens: Math.max(0, Math.min(2000000, Number(entry.inputTokens) || 0)),
       outputTokens: Math.max(0, Math.min(2000000, Number(entry.outputTokens) || 0)),
@@ -754,10 +757,12 @@ export function subscribeAppSettings(
       if (!snap.exists()) return;
       const d = snap.data();
       if (typeof d.siteName === 'string' && d.siteName.trim()) {
+        const normalizedSiteName =
+          d.siteName.trim().toLowerCase() === 'zelora ai' ? 'SostaAI' : d.siteName.trim();
         onSettings({
-          siteName: d.siteName,
+          siteName: normalizedSiteName,
           tagline: typeof d.tagline === 'string' ? d.tagline : 'One Workspace. Multiple AI Models.',
-          supportEmail: typeof d.supportEmail === 'string' ? d.supportEmail : 'support@zelora.ai',
+          supportEmail: typeof d.supportEmail === 'string' ? d.supportEmail : 'support@sostaai.com',
         });
       }
     },
@@ -783,9 +788,9 @@ export async function saveFirestoreAppConfig(config: {
     await setDoc(
       ref,
       {
-        siteName: clampString(config.siteName, 80, 'Zelora AI'),
+        siteName: clampString(config.siteName, 80, 'SostaAI'),
         tagline: clampString(config.tagline, 200, 'One Workspace. Multiple AI Models.'),
-        supportEmail: clampString(config.supportEmail, 254, 'support@zelora.ai'),
+        supportEmail: clampString(config.supportEmail, 254, 'support@sostaai.com'),
         ...(typeof config.allowRegistration === 'boolean'
           ? { allowRegistration: config.allowRegistration }
           : {}),
@@ -805,5 +810,101 @@ export async function saveFirestoreAppConfig(config: {
     );
   } catch (error) {
     reportFirestoreFailure(error, OperationType.WRITE, path);
+  }
+}
+
+function normalizeManualAccountType(raw: unknown): ManualAccountType {
+  if (raw === 'merchant' || raw === 'agent') return raw;
+  return 'personal';
+}
+
+export async function loadFirestorePaymentConfig(): Promise<{
+  manualPayment: ManualPaymentConfig;
+  automatedGateways?: AutomatedGatewayConfig;
+} | null> {
+  if (isBrowserOffline()) return null;
+  const ref = doc(db, 'appConfig', 'payments');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const rawRate = Number(d.bdtRate);
+    const bdtRate =
+      Number.isFinite(rawRate) && rawRate >= 50 && rawRate <= 500 ? Math.round(rawRate) : 122;
+    const manualPayment: ManualPaymentConfig = {
+      enabled: d.enabled !== false,
+      bkashEnabled: d.bkashEnabled !== false,
+      bkashNumber: typeof d.bkashNumber === 'string' ? d.bkashNumber.trim().slice(0, 20) : '',
+      bkashAccountType: normalizeManualAccountType(d.bkashAccountType),
+      nagadEnabled: d.nagadEnabled !== false,
+      nagadNumber: typeof d.nagadNumber === 'string' ? d.nagadNumber.trim().slice(0, 20) : '',
+      nagadAccountType: normalizeManualAccountType(d.nagadAccountType),
+      bdtRate,
+      instructions:
+        typeof d.instructions === 'string' && d.instructions.trim()
+          ? d.instructions.trim().slice(0, 600)
+          : 'Send the exact BDT amount using bKash or Nagad, then enter your sender mobile number and Transaction ID (TrxID) below. Your plan activates immediately once verified by the admin.',
+    };
+    const hasAuto =
+      typeof d.stripeEnabled === 'boolean' ||
+      typeof d.sslcommerzEnabled === 'boolean' ||
+      typeof d.bkashTokenizedEnabled === 'boolean';
+    return {
+      manualPayment,
+      ...(hasAuto
+        ? {
+            automatedGateways: {
+              stripe: Boolean(d.stripeEnabled),
+              sslcommerz: Boolean(d.sslcommerzEnabled),
+              bkash: Boolean(d.bkashTokenizedEnabled),
+            },
+          }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveFirestorePaymentConfig(params: {
+  manualPayment: ManualPaymentConfig;
+  automatedGateways?: AutomatedGatewayConfig;
+  updatedBy?: string;
+}): Promise<boolean> {
+  if (isBrowserOffline()) return false;
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    return false;
+  }
+  const ref = doc(db, 'appConfig', 'payments');
+  const m = params.manualPayment;
+  const safeRate =
+    Number.isFinite(m.bdtRate) && m.bdtRate >= 50 && m.bdtRate <= 500
+      ? Math.round(m.bdtRate)
+      : 122;
+  try {
+    await setDoc(ref, {
+      enabled: Boolean(m.enabled),
+      bkashEnabled: Boolean(m.bkashEnabled),
+      bkashNumber: m.bkashNumber.trim().slice(0, 20),
+      bkashAccountType: normalizeManualAccountType(m.bkashAccountType),
+      nagadEnabled: Boolean(m.nagadEnabled),
+      nagadNumber: m.nagadNumber.trim().slice(0, 20),
+      nagadAccountType: normalizeManualAccountType(m.nagadAccountType),
+      bdtRate: safeRate,
+      instructions: m.instructions.trim().slice(0, 600),
+      ...(params.automatedGateways
+        ? {
+            stripeEnabled: Boolean(params.automatedGateways.stripe),
+            sslcommerzEnabled: Boolean(params.automatedGateways.sslcommerz),
+            bkashTokenizedEnabled: Boolean(params.automatedGateways.bkash),
+          }
+        : {}),
+      ...(params.updatedBy ? { updatedBy: clampString(params.updatedBy, 254, '') } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
   }
 }

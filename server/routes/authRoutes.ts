@@ -364,12 +364,12 @@ authRouter.post('/firebase', authRateLimit, async (req, res) => {
   const displayName =
     (typeof decoded.name === 'string' && decoded.name.trim()) ||
     normalizedEmail.split('@')[0] ||
-    'Zelora User';
+    'SostaAI User';
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
   const randomPassword = crypto.randomBytes(32).toString('hex');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-gemini-hydrogen';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -447,7 +447,7 @@ authRouter.post('/otp/request', authRateLimit, async (req, res) => {
   }
 
   const settings = getSystemSettings();
-  const siteName = settings.siteName || 'Zelora AI';
+  const siteName = settings.siteName || 'SostaAI';
 
   try {
     const result = await createAndSendOtpChallenge({
@@ -614,10 +614,10 @@ authRouter.post('/otp/verify', authRateLimit, (req, res) => {
   const phoneValue = parsed.data.channel === 'phone' ? normalizedTarget : null;
   const fallbackName =
     parsed.data.name?.trim() ||
-    (parsed.data.channel === 'email' ? normalizedTarget.split('@')[0] : 'Zelora User');
+    (parsed.data.channel === 'email' ? normalizedTarget.split('@')[0] : 'SostaAI User');
   const randomPassword = crypto.randomBytes(32).toString('hex');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-gemini-hydrogen';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -757,6 +757,16 @@ authRouter.post('/claim-admin', adminAuthRateLimit, (req, res) => {
       .get(OWNER_ADMIN_EMAIL);
     const isOwnerClaim = normalizedEmail === OWNER_ADMIN_EMAIL && !ownerAdminRow;
 
+    if (!isOwnerClaim && !configuredPasscode) {
+      return {
+        error:
+          adminCount > 0
+            ? 'Administrator setup is locked. Please sign in with an authorized administrator account.'
+            : 'Initial administrator setup is restricted to the platform owner account. Please use the owner email or Google sign-in.',
+        status: 403 as const,
+      };
+    }
+
     if (adminCount > 0 && !isOwnerClaim && !configuredPasscode) {
       return {
         error: 'Administrator setup is locked. Please sign in with an authorized administrator account.',
@@ -794,7 +804,7 @@ authRouter.post('/claim-admin', adminAuthRateLimit, (req, res) => {
       INSERT INTO users (
         id, email, name, password_hash, role, status, credits_balance, plan_id,
         billing_cycle, cycle_renews_at, default_model_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, 'monthly', ?, 'mdl-gemini-hydrogen', ?, ?)
+      ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, 'monthly', ?, 'mdl-or-free-router', ?, ?)
     `).run(userId, normalizedEmail, name.trim(), hashPassword(password), initialCredits, planId, nextRenewal, nowIso, nowIso);
 
     db.prepare(`
@@ -882,7 +892,7 @@ authRouter.post('/register', authRateLimit, (req, res) => {
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-gemini-hydrogen';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -1172,7 +1182,7 @@ authRouter.post('/phone-register', authRateLimit, (req, res) => {
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
   const syntheticEmail = `phone_${phoneCheck.normalized.replace(/\D/g, '')}@phone.zelora.local`;
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-gemini-hydrogen';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -1508,7 +1518,7 @@ authRouter.post('/password-reset/request', authRateLimit, async (req, res) => {
     const challenge = await createAndSendOtpChallenge({
       channel: parsed.data.channel,
       target: normalizedTarget,
-      siteName: settings.siteName || 'Zelora AI',
+      siteName: settings.siteName || 'SostaAI',
     });
     res.json({
       challengeId: challenge.challengeId,
