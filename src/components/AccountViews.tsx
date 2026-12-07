@@ -10,6 +10,7 @@ import {
   Moon,
   Smartphone,
   Sun,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import {
@@ -22,8 +23,11 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  calculatePlanEffectivePricing,
   formatPaymentAmount,
+  formatUsdPrice,
   isChatCapableModel,
+  isPromoCampaignActive,
   isSafeExternalCheckoutUrl,
 } from '../../shared/billingLogic';
 import {
@@ -38,6 +42,7 @@ import type {
   ManualPaymentConfig,
   ManualPaymentMethod,
   PaymentRecord,
+  PromoCampaignConfig,
   SubscriptionPlanRecord,
   SubscriptionRecord,
   UsageLogRecord,
@@ -353,6 +358,7 @@ export function SubscriptionBillingView({
   const [plans, setPlans] = useState<SubscriptionPlanRecord[]>([]);
   const [gateways, setGateways] = useState<GatewayStatusInfo[]>([]);
   const [manualPayment, setManualPayment] = useState<ManualPaymentConfig | null>(null);
+  const [promoCampaign, setPromoCampaign] = useState<PromoCampaignConfig | null>(null);
   const [subscription, setSubscription] = useState<SubscriptionRecord | null>(null);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>(user.billingCycle);
@@ -377,6 +383,7 @@ export function SubscriptionBillingView({
       .then(async (d) => {
         setPlans(d.plans);
         setGateways(d.gateways);
+        setPromoCampaign(d.promoCampaign ?? null);
         let manualCfg = d.manualPayment ?? null;
         if (manualCfg && !manualCfg.bkashNumber.trim() && !manualCfg.nagadNumber.trim()) {
           const cloudBackup = await loadFirestorePaymentConfig();
@@ -434,7 +441,9 @@ export function SubscriptionBillingView({
 
   const handleCheckout = async (plan: SubscriptionPlanRecord) => {
     setNotice(null);
-    const amountUsd = billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+    const pricing = calculatePlanEffectivePricing(plan, promoCampaign);
+    const amountUsd =
+      billingCycle === 'yearly' ? pricing.yearlyEffectiveUsd : pricing.monthlyEffectiveUsd;
 
     if (amountUsd > 0 && !hasAnyPaymentMethod) {
       setNotice({
@@ -776,19 +785,58 @@ export function SubscriptionBillingView({
               )}
             </div>
 
+            {/* Active Promotional Offer Banner */}
+            {isPromoCampaignActive(promoCampaign) && promoCampaign && (
+              <div className="rounded-xl border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 text-white text-[11px] font-mono font-semibold shrink-0">
+                    <Tag className="w-3 h-3" />
+                    {promoCampaign.badgeText || `${promoCampaign.discountPercent}% OFF`}
+                  </span>
+                  <span className="text-xs font-medium text-emerald-950 dark:text-emerald-100 truncate">
+                    {promoCampaign.title}
+                  </span>
+                </div>
+                {promoCampaign.endsAt && (
+                  <span className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300 shrink-0">
+                    Ends {new Date(promoCampaign.endsAt).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
+            )}
+
             {/* Plan Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               {plans.map((plan) => {
                 const isCurrent = plan.id === user.planId;
-                const price =
+                const pricing = calculatePlanEffectivePricing(plan, promoCampaign);
+                const effectiveCycleUsd =
                   billingCycle === 'yearly'
-                    ? Math.round(plan.yearlyPriceUsd / 12)
-                    : plan.monthlyPriceUsd;
-                const totalCycleUsd =
-                  billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+                    ? pricing.yearlyEffectiveUsd
+                    : pricing.monthlyEffectiveUsd;
+                const originalCycleUsd =
+                  billingCycle === 'yearly'
+                    ? pricing.yearlyOriginalUsd
+                    : pricing.monthlyOriginalUsd;
+                const activeDiscountPct =
+                  billingCycle === 'yearly'
+                    ? pricing.yearlyDiscountPercent
+                    : pricing.monthlyDiscountPercent;
+                const effectiveMonthlyEquivalent =
+                  billingCycle === 'yearly'
+                    ? pricing.yearlyEffectiveUsd / 12
+                    : pricing.monthlyEffectiveUsd;
+                const originalMonthlyEquivalent =
+                  billingCycle === 'yearly'
+                    ? pricing.yearlyOriginalUsd / 12
+                    : pricing.monthlyOriginalUsd;
                 const bdtTotal =
-                  totalCycleUsd > 0
-                    ? calculateManualBdtAmount(totalCycleUsd, manualPayment?.bdtRate ?? 120)
+                  effectiveCycleUsd > 0
+                    ? calculateManualBdtAmount(effectiveCycleUsd, manualPayment?.bdtRate ?? 120)
+                    : 0;
+                const originalBdtTotal =
+                  originalCycleUsd > 0
+                    ? calculateManualBdtAmount(originalCycleUsd, manualPayment?.bdtRate ?? 120)
                     : 0;
                 const isManualSelected =
                   selectedGateway === 'manual_bkash' || selectedGateway === 'manual_nagad';
@@ -811,19 +859,43 @@ export function SubscriptionBillingView({
                       isCurrent ? 'border-[#4F6BFF]' : 'border-slate-200 dark:border-[#1E2436]'
                     }`}
                   >
-                    <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
-                      {plan.name}
-                    </h3>
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                        {plan.name}
+                      </h3>
+                      {activeDiscountPct > 0 && pricing.badgeText && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0">
+                          {pricing.badgeText}
+                        </span>
+                      )}
+                    </div>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                       {plan.targetAudience}
                     </p>
-                    <p className="mt-4 font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
-                      ${price}
-                      <span className="text-xs font-normal text-slate-500">/mo</span>
-                    </p>
+                    <div className="mt-4 flex items-baseline gap-2 flex-wrap">
+                      <p className="font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
+                        ${formatUsdPrice(effectiveMonthlyEquivalent)}
+                        <span className="text-xs font-normal text-slate-500">/mo</span>
+                      </p>
+                      {activeDiscountPct > 0 && (
+                        <span className="font-mono text-xs line-through text-slate-400 tabular-nums">
+                          ${formatUsdPrice(originalMonthlyEquivalent)}/mo
+                        </span>
+                      )}
+                    </div>
+                    {billingCycle === 'yearly' && effectiveCycleUsd > 0 && (
+                      <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        Billed ${formatUsdPrice(effectiveCycleUsd)}/yr
+                      </p>
+                    )}
                     {isManualSelected && bdtTotal > 0 && (
                       <p className="mt-0.5 text-xs font-mono font-semibold text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
                         ৳{bdtTotal.toLocaleString()} BDT/{billingCycle === 'yearly' ? 'yr' : 'mo'}
+                        {activeDiscountPct > 0 && originalBdtTotal > bdtTotal && (
+                          <span className="ml-1.5 font-normal line-through text-slate-400">
+                            ৳{originalBdtTotal.toLocaleString()}
+                          </span>
+                        )}
                       </p>
                     )}
                     <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
@@ -866,6 +938,7 @@ export function SubscriptionBillingView({
               plan={manualModalPlan}
               billingCycle={billingCycle}
               config={manualPayment}
+              promoCampaign={promoCampaign}
               initialMethod={manualModalMethod}
               onClose={() => setManualModalPlan(null)}
               onSubmitted={(message) => {

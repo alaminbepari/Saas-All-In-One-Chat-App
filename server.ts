@@ -71,6 +71,44 @@ async function startServer() {
     res.sendFile(apkPath);
   });
 
+  app.get('/api/logo.jpg', (req, res) => {
+    const candidates = [
+      path.resolve(process.cwd(), 'public/downloads/sostaai-logo.jpg'),
+      path.resolve(process.cwd(), 'public/sostaai-logo.jpg'),
+      path.resolve(process.cwd(), 'dist/downloads/sostaai-logo.jpg'),
+      path.resolve(process.cwd(), 'dist/sostaai-logo.jpg'),
+    ];
+    const logoPath = candidates.find((candidate) => fs.existsSync(candidate));
+    if (!logoPath) {
+      res.status(404).json({ error: 'Logo JPG is not available.' });
+      return;
+    }
+    const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Content-Disposition', `${disposition}; filename="sostaai-logo-rounded.jpg"`);
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.sendFile(logoPath);
+  });
+
+  app.get('/api/logo.png', (req, res) => {
+    const candidates = [
+      path.resolve(process.cwd(), 'public/downloads/sostaai-logo.png'),
+      path.resolve(process.cwd(), 'public/sostaai-logo.png'),
+      path.resolve(process.cwd(), 'dist/downloads/sostaai-logo.png'),
+      path.resolve(process.cwd(), 'dist/sostaai-logo.png'),
+    ];
+    const logoPath = candidates.find((candidate) => fs.existsSync(candidate));
+    if (!logoPath) {
+      res.status(404).json({ error: 'Logo PNG is not available.' });
+      return;
+    }
+    const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Content-Disposition', `${disposition}; filename="sostaai-logo-rounded.png"`);
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.sendFile(logoPath);
+  });
+
   app.use('/api/auth', verifySameOriginMutation, authRouter);
   app.use(
     '/api',

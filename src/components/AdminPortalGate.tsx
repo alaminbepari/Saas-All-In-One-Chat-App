@@ -138,6 +138,9 @@ export function AdminPortalGate({
     setGoogleLoading(true);
     beginGoogleSignInFlow();
     try {
+      if (auth.currentUser) {
+        await auth.signOut().catch(() => {});
+      }
       const cred = await signInWithPopup(auth, googleAuthProvider);
       const idToken = await cred.user.getIdToken(true);
       const res = await api.firebaseLogin({
@@ -158,6 +161,8 @@ export function AdminPortalGate({
         onAdminAuthenticated(res.user);
       }
     } catch (err) {
+      await auth.signOut().catch(() => {});
+      setPendingGoogleIdToken(null);
       const code = (err as { code?: string })?.code;
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         setError(null);

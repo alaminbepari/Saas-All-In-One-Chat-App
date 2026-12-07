@@ -473,6 +473,12 @@ export function AuthView({
       {step === 'landing' && (
         <div>
           <div className="text-center mb-6 sm:mb-7 pt-1 sm:pt-0">
+            <img
+              src="/pwa-192x192.png"
+              alt={siteName}
+              referrerPolicy="no-referrer"
+              className="w-12 h-12 mx-auto mb-3 rounded-[20%] shadow-sm object-cover"
+            />
             <h1
               id="auth-dialog-title"
               className="font-display text-[26px] sm:text-[28px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white leading-tight"
@@ -1145,11 +1151,19 @@ export function AuthView({
     <div className="min-h-screen flex flex-col justify-center bg-[#F9F9F9] dark:bg-[#171717] text-[#0D0D0D] dark:text-[#ECECEC] px-6 py-12">
       <div className="w-full max-w-[408px] mx-auto">
         <div className="flex items-center justify-between mb-6">
-          <div>
-            <p className="font-display text-lg font-bold tracking-tight text-[#0D0D0D] dark:text-white">
-              {siteName}
-            </p>
-            <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">{tagline}</p>
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/pwa-192x192.png"
+              alt={siteName}
+              referrerPolicy="no-referrer"
+              className="w-9 h-9 rounded-[20%] shadow-xs object-cover shrink-0"
+            />
+            <div>
+              <p className="font-display text-lg font-bold tracking-tight text-[#0D0D0D] dark:text-white">
+                {siteName}
+              </p>
+              <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">{tagline}</p>
+            </div>
           </div>
           <button
             type="button"

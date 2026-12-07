@@ -102,7 +102,7 @@ export default function App() {
     imageStudioEnabled: true,
     videoStudioEnabled: true,
     fileUploadEnabled: true,
-    defaultNewUserModelId: 'mdl-or-free-router',
+    defaultNewUserModelId: 'mdl-or-gpt6-luna',
   });
 
   const themeRef = useRef(theme);
@@ -444,9 +444,16 @@ export default function App() {
               initial="initial"
               animate="animate"
               exit="exit"
-              className="min-h-screen bg-[#F7F7F8] dark:bg-[#121214]"
+              className="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121]"
               aria-busy="true"
-            />
+            >
+              <img
+                src="/pwa-192x192.png"
+                alt={branding.siteName}
+                referrerPolicy="no-referrer"
+                className="w-24 h-24 rounded-[20%] shadow-[0_8px_30px_rgba(0,0,0,0.08)]"
+              />
+            </motion.div>
           )}
 
           {routeKey === 'admin-dashboard' && user && (

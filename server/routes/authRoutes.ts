@@ -240,7 +240,7 @@ authRouter.post('/firebase', authRateLimit, async (req, res) => {
         details: 'Non-administrator Google account attempted Admin Portal access',
       });
       res.status(403).json({
-        error: 'This Google account does not have administrator privileges.',
+        error: `The Google account (${normalizedEmail}) does not have administrator privileges. Please select the authorized owner Google account.`,
       });
       return;
     }
@@ -369,7 +369,7 @@ authRouter.post('/firebase', authRateLimit, async (req, res) => {
   const nextRenewal = getNextCycleDate('monthly');
   const randomPassword = crypto.randomBytes(32).toString('hex');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -617,7 +617,7 @@ authRouter.post('/otp/verify', authRateLimit, (req, res) => {
     (parsed.data.channel === 'email' ? normalizedTarget.split('@')[0] : 'SostaAI User');
   const randomPassword = crypto.randomBytes(32).toString('hex');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -804,7 +804,7 @@ authRouter.post('/claim-admin', adminAuthRateLimit, (req, res) => {
       INSERT INTO users (
         id, email, name, password_hash, role, status, credits_balance, plan_id,
         billing_cycle, cycle_renews_at, default_model_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, 'monthly', ?, 'mdl-or-free-router', ?, ?)
+      ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, 'monthly', ?, 'mdl-or-gpt6-luna', ?, ?)
     `).run(userId, normalizedEmail, name.trim(), hashPassword(password), initialCredits, planId, nextRenewal, nowIso, nowIso);
 
     db.prepare(`
@@ -892,7 +892,7 @@ authRouter.post('/register', authRateLimit, (req, res) => {
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -1182,7 +1182,7 @@ authRouter.post('/phone-register', authRateLimit, (req, res) => {
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
   const syntheticEmail = `phone_${phoneCheck.normalized.replace(/\D/g, '')}@phone.zelora.local`;
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`

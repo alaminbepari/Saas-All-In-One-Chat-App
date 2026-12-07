@@ -15,8 +15,10 @@ import type {
   BillingCycle,
   ManualPaymentConfig,
   ManualPaymentMethod,
+  PromoCampaignConfig,
   SubscriptionPlanRecord,
 } from '../../shared/types';
+import { calculatePlanEffectivePricing, formatUsdPrice } from '../../shared/billingLogic';
 import {
   calculateManualBdtAmount,
   getManualTransferActionLabel,
@@ -33,6 +35,7 @@ interface ManualPaymentModalProps {
   plan: SubscriptionPlanRecord | null;
   billingCycle: BillingCycle;
   config: ManualPaymentConfig | null;
+  promoCampaign?: PromoCampaignConfig | null;
   initialMethod?: ManualPaymentMethod;
   onClose: () => void;
   onSubmitted: (message: string) => void;
@@ -43,6 +46,7 @@ export function ManualPaymentModal({
   plan,
   billingCycle,
   config,
+  promoCampaign = null,
   initialMethod = 'bkash',
   onClose,
   onSubmitted,
@@ -86,12 +90,24 @@ export function ManualPaymentModal({
 
   if (typeof document === 'undefined') return null;
 
-  const amountUsd = plan
+  const pricing = plan ? calculatePlanEffectivePricing(plan, promoCampaign) : null;
+  const originalUsd = pricing
     ? billingCycle === 'yearly'
-      ? plan.yearlyPriceUsd
-      : plan.monthlyPriceUsd
+      ? pricing.yearlyOriginalUsd
+      : pricing.monthlyOriginalUsd
+    : 0;
+  const amountUsd = pricing
+    ? billingCycle === 'yearly'
+      ? pricing.yearlyEffectiveUsd
+      : pricing.monthlyEffectiveUsd
+    : 0;
+  const appliedDiscountPercent = pricing
+    ? billingCycle === 'yearly'
+      ? pricing.yearlyDiscountPercent
+      : pricing.monthlyDiscountPercent
     : 0;
   const bdtRate = config?.bdtRate ?? 120;
+  const originalBdtAmount = originalUsd > 0 ? calculateManualBdtAmount(originalUsd, bdtRate) : 0;
   const bdtAmount = calculateManualBdtAmount(amountUsd, bdtRate);
 
   const isBkash = method === 'bkash';
@@ -298,14 +314,26 @@ export function ManualPaymentModal({
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <p className="text-[11px] uppercase tracking-wider font-medium text-slate-500 dark:text-slate-400">
-                      Total Payable Amount
-                    </p>
+                    <div className="flex items-center gap-2">
+                      <p className="text-[11px] uppercase tracking-wider font-medium text-slate-500 dark:text-slate-400">
+                        Total Payable Amount
+                      </p>
+                      {appliedDiscountPercent > 0 && pricing?.badgeText && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold">
+                          {pricing.badgeText}
+                        </span>
+                      )}
+                    </div>
                     <p className="mt-0.5 font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
                       ৳{bdtAmount.toLocaleString()}{' '}
                       <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                        BDT (${amountUsd.toFixed(2)})
+                        BDT (${formatUsdPrice(amountUsd)})
                       </span>
+                      {appliedDiscountPercent > 0 && originalBdtAmount > bdtAmount && (
+                        <span className="ml-2 text-xs font-normal line-through text-slate-400">
+                          ৳{originalBdtAmount.toLocaleString()} (${formatUsdPrice(originalUsd)})
+                        </span>
+                      )}
                     </p>
                   </div>
                   <button

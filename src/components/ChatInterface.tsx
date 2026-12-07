@@ -53,6 +53,7 @@ import {
   getProviderFamilyMeta,
   getVisibleProviderFamilies,
   resolveDefaultModelForFamily,
+  resolveEconomicalModelForFamily,
   type AIProviderFamilyId,
   type ProviderFamilyVisibilityMap,
 } from '../lib/providerFamilyUtils';
@@ -189,13 +190,14 @@ export function ChatInterface({
   const chatModels = models.filter((m) => isChatCapableModel(m));
   const activeModel =
     chatModels.find((m) => m.id === selectedModelId) ||
-    chatModels.find((m) => m.id === 'mdl-or-free-router') ||
+    chatModels.find((m) => m.id === 'mdl-or-gpt6-luna') ||
     chatModels[0] ||
     null;
 
   const [selectedProviderFamily, setSelectedProviderFamily] = useState<AIProviderFamilyId>(
     DEFAULT_PROVIDER_FAMILY
   );
+  const [isAutoModelMode, setIsAutoModelMode] = useState(true);
   const lastSyncedModelIdRef = useRef<string | null>(null);
 
   const visibleProviderFamilies =
@@ -231,15 +233,30 @@ export function ChatInterface({
   const familyModels = filterModelsByProviderFamily(chatModels, selectedProviderFamily);
   const activeFamilyMeta = getProviderFamilyMeta(selectedProviderFamily);
   const modelCountsByFamily: Record<AIProviderFamilyId, number> = {
-    free: filterModelsByProviderFamily(chatModels, 'free').length,
     chatgpt: filterModelsByProviderFamily(chatModels, 'chatgpt').length,
     gemini: filterModelsByProviderFamily(chatModels, 'gemini').length,
     claude: filterModelsByProviderFamily(chatModels, 'claude').length,
+    grok: filterModelsByProviderFamily(chatModels, 'grok').length,
   };
 
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<AttachmentPayload[]>([]);
   const [extractingFiles, setExtractingFiles] = useState(false);
+
+  const hasImageAttachment = attachments.some((a) => a.kind === 'image');
+  const autoResolvedModel = resolveEconomicalModelForFamily(chatModels, selectedProviderFamily, {
+    isGuest,
+    requireVision: hasImageAttachment,
+  });
+  const autoResolvedModelId = autoResolvedModel?.id || null;
+
+  useEffect(() => {
+    if (!isAutoModelMode || !autoResolvedModelId) return;
+    if (autoResolvedModelId !== activeModelId) {
+      lastSyncedModelIdRef.current = autoResolvedModelId;
+      onSelectModel(autoResolvedModelId);
+    }
+  }, [isAutoModelMode, autoResolvedModelId, activeModelId, onSelectModel]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [thinkingContext, setThinkingContext] = useState<{
@@ -700,6 +717,7 @@ export function ChatInterface({
   };
 
   const handleModelChange = (nextModelId: string) => {
+    setIsAutoModelMode(false);
     lastSyncedModelIdRef.current = nextModelId;
     const nextModel = chatModels.find((m) => m.id === nextModelId);
     if (nextModel) {
@@ -711,9 +729,27 @@ export function ChatInterface({
     onSelectModel(nextModelId);
   };
 
+  const handleSelectAutoModel = () => {
+    setIsAutoModelMode(true);
+    const economicalModel = resolveEconomicalModelForFamily(chatModels, selectedProviderFamily, {
+      isGuest,
+      requireVision: hasImageAttachment,
+    });
+    if (economicalModel) {
+      lastSyncedModelIdRef.current = economicalModel.id;
+      if (economicalModel.id !== activeModel?.id) {
+        onSelectModel(economicalModel.id);
+      }
+    }
+  };
+
   const handleProviderFamilyChange = (nextFamily: AIProviderFamilyId) => {
     setSelectedProviderFamily(nextFamily);
-    const nextModel = resolveDefaultModelForFamily(chatModels, nextFamily, activeModel?.id);
+    setIsAutoModelMode(true);
+    const nextModel = resolveEconomicalModelForFamily(chatModels, nextFamily, {
+      isGuest,
+      requireVision: hasImageAttachment,
+    });
     if (nextModel) {
       lastSyncedModelIdRef.current = nextModel.id;
       if (nextModel.id !== activeModel?.id) {
@@ -934,7 +970,7 @@ export function ChatInterface({
           conversationId: 'guest',
           role: 'user',
           content: opts.content,
-          modelId: activeModel?.id || 'mdl-or-free-router',
+          modelId: activeModel?.id || 'mdl-or-gpt6-luna',
           attachments: [],
           inputTokens: 0,
           outputTokens: 0,
@@ -969,7 +1005,7 @@ export function ChatInterface({
                 conversationId: 'guest',
                 role: 'assistant',
                 content: accumulated,
-                modelId: activeModel?.id || 'mdl-or-free-router',
+                modelId: activeModel?.id || 'mdl-or-gpt6-luna',
                 attachments: [],
                 inputTokens: summary.inputTokens,
                 outputTokens: summary.outputTokens,
@@ -1023,7 +1059,7 @@ export function ChatInterface({
               conversationId: 'guest',
               role: 'assistant',
               content: accumulated,
-              modelId: activeModel?.id || 'mdl-or-free-router',
+              modelId: activeModel?.id || 'mdl-or-gpt6-luna',
               attachments: [],
               inputTokens: 0,
               outputTokens: 0,
@@ -1570,6 +1606,12 @@ export function ChatInterface({
                       : `No ${activeFamilyMeta.label} models`
                   }
                   testId="composer-model-selector"
+                  autoOption={{
+                    enabled: familyModels.length > 0,
+                    isSelected: isAutoModelMode,
+                    resolvedModel: autoResolvedModel,
+                    onSelectAuto: handleSelectAutoModel,
+                  }}
                 />
               </div>
 

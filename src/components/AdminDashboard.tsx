@@ -8,6 +8,12 @@ import {
 import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { AdminModelsCatalog } from './AdminModelsCatalog';
 import {
+  CREDITS_PER_USD,
+  DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT,
+  MEDIA_RETAIL_MULTIPLIER,
+  getRetailMultiplierForMargin,
+} from '../../shared/billingLogic';
+import {
   DEFAULT_PROVIDER_FAMILY_VISIBILITY,
   getProviderFamilyMeta,
   parseProviderFamilyVisibility,
@@ -35,6 +41,7 @@ import {
   Menu,
   Moon,
   Pencil,
+  Percent,
   Plus,
   RefreshCw,
   Server,
@@ -43,6 +50,7 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sun,
+  Tag,
   Trash2,
   Users,
   Wifi,
@@ -70,6 +78,7 @@ import type {
   ManualPaymentConfig,
   ModelCapability,
   PaymentRecord,
+  PromoCampaignConfig,
   SubscriptionPlanRecord,
   SubscriptionRecord,
   SystemSettingsMap,
@@ -77,13 +86,18 @@ import type {
   UserProfile,
 } from '../../shared/types';
 import {
+  DEFAULT_PROMO_CAMPAIGN,
+  calculatePlanEffectivePricing,
   escapeCsvCell,
+  formatUsdPrice,
   isChatCapableModel,
+  isPromoCampaignActive,
   validateStrongAdminPassword,
 } from '../../shared/billingLogic';
 import {
   DEFAULT_AUTOMATED_GATEWAY_CONFIG,
   DEFAULT_MANUAL_BDT_RATE,
+  calculateManualBdtAmount,
   getManualTransferActionLabel,
 } from '../../shared/manualPaymentLogic';
 import { api } from '../lib/api';
@@ -119,6 +133,14 @@ function downloadCsv(filename: string, headers: string[], rows: unknown[][]): vo
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+function toDatetimeLocalValue(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 type AdminTab =
@@ -216,23 +238,30 @@ export function AdminDashboard({
     minPlanTier: 1,
   });
 
-  // Plans
+  // Plans & Marketing Promo Campaign
   const [plans, setPlans] = useState<SubscriptionPlanRecord[]>([]);
   const [editingPlan, setEditingPlan] = useState<SubscriptionPlanRecord | null>(null);
   const [editingPlanFeaturesText, setEditingPlanFeaturesText] = useState('');
   const [showAddPlan, setShowAddPlan] = useState(false);
+  const [confirmDeletePlanId, setConfirmDeletePlanId] = useState<string | null>(null);
+  const [adminBdtRate, setAdminBdtRate] = useState<number>(DEFAULT_MANUAL_BDT_RATE);
+  const [promoCampaign, setPromoCampaign] = useState<PromoCampaignConfig>({
+    ...DEFAULT_PROMO_CAMPAIGN,
+    targetPlanIds: [...DEFAULT_PROMO_CAMPAIGN.targetPlanIds],
+  });
+  const [savingPromo, setSavingPromo] = useState(false);
   const [newPlan, setNewPlan] = useState({
     slug: '',
     name: '',
     targetAudience: '',
     tierLevel: 1,
     monthlyPriceUsd: 9,
-    yearlyPriceUsd: 90,
-    monthlyCredits: 1500,
+    yearlyPriceUsd: 86,
+    monthlyCredits: 2000000,
     maxInputTokens: 32000,
     maxOutputTokens: 4096,
     maxFileSizeMb: 20,
-    dailyRequestLimit: 200,
+    dailyRequestLimit: 150,
     allowedModelIds: ['*'] as string[],
     featuresText: 'Priority model access\nDocument & image analysis',
     isActive: true,
@@ -323,6 +352,12 @@ export function AdminDashboard({
       } else if (tab === 'plans') {
         const [pRes, mRes] = await Promise.all([api.adminPlans(), api.adminModels()]);
         setPlans(pRes.plans);
+        if (pRes.promoCampaign) {
+          setPromoCampaign(pRes.promoCampaign);
+        }
+        if (typeof pRes.bdtRate === 'number' && Number.isFinite(pRes.bdtRate)) {
+          setAdminBdtRate(pRes.bdtRate);
+        }
         setModels(mRes.models);
       } else if (tab === 'financials') {
         const res = await api.adminFinancials();
@@ -663,7 +698,11 @@ export function AdminDashboard({
     try {
       const res = await api.adminBulkToggleFamilyModels(groupId, isActive);
       const label =
-        groupId === 'media' ? 'Image & Video Studio' : getProviderFamilyMeta(groupId).label;
+        groupId === 'image'
+          ? 'Image'
+          : groupId === 'video'
+            ? 'Video'
+            : getProviderFamilyMeta(groupId).label;
       flashNotice(
         `${isActive ? 'Enabled' : 'Disabled'} ${res.affectedCount} ${label} model${res.affectedCount === 1 ? '' : 's'}.`
       );
@@ -778,12 +817,12 @@ export function AdminDashboard({
         targetAudience: '',
         tierLevel: 1,
         monthlyPriceUsd: 9,
-        yearlyPriceUsd: 90,
-        monthlyCredits: 1500,
+        yearlyPriceUsd: 86,
+        monthlyCredits: 2000000,
         maxInputTokens: 32000,
         maxOutputTokens: 4096,
         maxFileSizeMb: 20,
-        dailyRequestLimit: 200,
+        dailyRequestLimit: 150,
         allowedModelIds: ['*'],
         featuresText: 'Priority model access\nDocument & image analysis',
         isActive: true,
@@ -826,6 +865,54 @@ export function AdminDashboard({
       void loadTabData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update plan.');
+    }
+  };
+
+  const handleDeletePlan = async (plan: SubscriptionPlanRecord) => {
+    if (confirmDeletePlanId !== plan.id) {
+      setConfirmDeletePlanId(plan.id);
+      return;
+    }
+    try {
+      await api.adminDeletePlan(plan.id);
+      setConfirmDeletePlanId(null);
+      if (editingPlan?.id === plan.id) setEditingPlan(null);
+      flashNotice(`Deleted subscription plan ${plan.name}.`);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete plan.');
+    }
+  };
+
+  const handleSavePromoCampaign = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingPromo(true);
+    setError(null);
+    try {
+      const normalizedTargets =
+        promoCampaign.targetPlanIds.length > 0 ? promoCampaign.targetPlanIds : ['*'];
+      const payload: PromoCampaignConfig = {
+        ...promoCampaign,
+        title: promoCampaign.title.trim() || DEFAULT_PROMO_CAMPAIGN.title,
+        badgeText:
+          promoCampaign.badgeText.trim() || `${Math.round(promoCampaign.discountPercent)}% OFF`,
+        discountPercent: Math.max(0, Math.min(90, Number(promoCampaign.discountPercent) || 0)),
+        targetPlanIds: normalizedTargets,
+        endsAt: promoCampaign.endsAt ? promoCampaign.endsAt : null,
+      };
+      const res = await api.adminUpdatePromoCampaign(payload);
+      setPromoCampaign(res.promoCampaign ?? payload);
+      flashNotice(
+        payload.enabled
+          ? `Promotional offer active (${payload.discountPercent}% OFF — ${payload.title}).`
+          : 'Promotional offer paused. Standard plan prices are live.'
+      );
+      onCatalogUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save promotional campaign.');
+    } finally {
+      setSavingPromo(false);
     }
   };
 
@@ -1990,7 +2077,7 @@ export function AdminDashboard({
                           id="nm-1k"
                           type="number"
                           min={0}
-                          step="0.1"
+                          step="any"
                           value={newModel.creditCostPer1kTokens}
                           onChange={(e) =>
                             setNewModel({
@@ -2214,7 +2301,7 @@ export function AdminDashboard({
                           id="em-1k"
                           type="number"
                           min={0}
-                          step="0.1"
+                          step="any"
                           value={editingModel.creditCostPer1kTokens}
                           onChange={(e) =>
                             setEditingModel({
@@ -2384,14 +2471,261 @@ export function AdminDashboard({
             )}
 
             {/* PLANS TAB */}
-            {tab === 'plans' && (
+            {tab === 'plans' && (() => {
+              const promoActive = isPromoCampaignActive(promoCampaign);
+              const paidPlans = plans.filter((pl) => pl.monthlyPriceUsd > 0 || pl.yearlyPriceUsd > 0);
+              const targetAllPaid = promoCampaign.targetPlanIds.includes('*');
+
+              return (
               <div className="space-y-5">
+                {/* Marketing Offer & Discount Campaign Control */}
+                <form
+                  onSubmit={handleSavePromoCampaign}
+                  className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 space-y-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-lg bg-[#4F6BFF]/10 text-[#4F6BFF] flex items-center justify-center shrink-0">
+                        <Percent className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                          Marketing Offer &amp; Discount Campaign
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Run 20%, 50%, or custom promotional discounts across public pricing, billing, and bKash/Nagad/card checkouts.
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold ${
+                        promoActive
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                          : 'bg-slate-100 dark:bg-[#171C2C] text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {promoActive
+                        ? `LIVE · ${promoCampaign.badgeText || `${promoCampaign.discountPercent}% OFF`}`
+                        : promoCampaign.enabled
+                        ? 'Expired / 0%'
+                        : 'Paused'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                      <label htmlFor="promo-title" className="block text-xs mb-1 text-slate-500">
+                        Campaign Title
+                      </label>
+                      <input
+                        id="promo-title"
+                        maxLength={80}
+                        value={promoCampaign.title}
+                        onChange={(e) =>
+                          setPromoCampaign({ ...promoCampaign, title: e.target.value })
+                        }
+                        placeholder="e.g. Eid Mega Offer"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="promo-pct" className="block text-xs mb-1 text-slate-500">
+                        Discount (%) — Max 90%
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          id="promo-pct"
+                          type="number"
+                          min={0}
+                          max={90}
+                          step="any"
+                          value={promoCampaign.discountPercent}
+                          onChange={(e) => {
+                            const pct = Number(e.target.value);
+                            setPromoCampaign((prev) => ({
+                              ...prev,
+                              discountPercent: pct,
+                              badgeText:
+                                !prev.badgeText.trim() || /^\d+(\.\d+)?%\s*OFF$/i.test(prev.badgeText.trim())
+                                  ? `${pct}% OFF`
+                                  : prev.badgeText,
+                            }));
+                          }}
+                          className="w-24 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                        {[20, 30, 50, 70].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() =>
+                              setPromoCampaign((prev) => ({
+                                ...prev,
+                                discountPercent: preset,
+                                badgeText: `${preset}% OFF`,
+                              }))
+                            }
+                            className={`px-2 py-1.5 rounded-lg border text-[11px] font-mono font-medium transition-colors ${
+                              promoCampaign.discountPercent === preset
+                                ? 'border-[#4F6BFF] bg-[#4F6BFF]/10 text-[#4F6BFF]'
+                                : 'border-slate-200 dark:border-[#242B3E] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#171C2C]'
+                            }`}
+                          >
+                            {preset}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="promo-badge" className="block text-xs mb-1 text-slate-500">
+                        Promo Badge Label
+                      </label>
+                      <input
+                        id="promo-badge"
+                        maxLength={32}
+                        value={promoCampaign.badgeText}
+                        onChange={(e) =>
+                          setPromoCampaign({ ...promoCampaign, badgeText: e.target.value })
+                        }
+                        placeholder="e.g. 50% OFF"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="promo-cycle" className="block text-xs mb-1 text-slate-500">
+                        Billing Cycle Scope
+                      </label>
+                      <CustomSelectDropdown
+                        id="promo-cycle"
+                        ariaLabel="Promo Billing Cycle Scope"
+                        value={promoCampaign.appliesToCycle}
+                        onChange={(val) =>
+                          setPromoCampaign({
+                            ...promoCampaign,
+                            appliesToCycle: val as PromoCampaignConfig['appliesToCycle'],
+                          })
+                        }
+                        options={[
+                          { value: 'both', label: 'Both Monthly & Yearly' },
+                          { value: 'monthly', label: 'Monthly Plans Only' },
+                          { value: 'yearly', label: 'Yearly Plans Only' },
+                        ]}
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="promo-ends" className="block text-xs mb-1 text-slate-500">
+                        Campaign Expiry (Optional)
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          id="promo-ends"
+                          type="datetime-local"
+                          value={toDatetimeLocalValue(promoCampaign.endsAt)}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            if (!raw) {
+                              setPromoCampaign({ ...promoCampaign, endsAt: null });
+                              return;
+                            }
+                            const parsed = new Date(raw);
+                            setPromoCampaign({
+                              ...promoCampaign,
+                              endsAt: Number.isNaN(parsed.getTime()) ? null : parsed.toISOString(),
+                            });
+                          }}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                        />
+                        {promoCampaign.endsAt && (
+                          <button
+                            type="button"
+                            onClick={() => setPromoCampaign({ ...promoCampaign, endsAt: null })}
+                            className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-end">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 py-2">
+                        <input
+                          type="checkbox"
+                          checked={promoCampaign.enabled}
+                          onChange={(e) =>
+                            setPromoCampaign({ ...promoCampaign, enabled: e.target.checked })
+                          }
+                        />
+                        <span>Enable Promotional Offer Live</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-200/70 dark:border-[#1E2436] flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={targetAllPaid}
+                          onChange={(e) =>
+                            setPromoCampaign({
+                              ...promoCampaign,
+                              targetPlanIds: e.target.checked
+                                ? ['*']
+                                : paidPlans.map((pl) => pl.id),
+                            })
+                          }
+                        />
+                        <span>Apply to all paid plans (*)</span>
+                      </label>
+                      {!targetAllPaid &&
+                        paidPlans.map((pl) => {
+                          const checked = promoCampaign.targetPlanIds.includes(pl.id);
+                          return (
+                            <label
+                              key={pl.id}
+                              className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const next = e.target.checked
+                                    ? [...promoCampaign.targetPlanIds.filter((id) => id !== '*'), pl.id]
+                                    : promoCampaign.targetPlanIds.filter((id) => id !== pl.id);
+                                  setPromoCampaign({
+                                    ...promoCampaign,
+                                    targetPlanIds: next,
+                                  });
+                                }}
+                              />
+                              <span>{pl.name}</span>
+                            </label>
+                          );
+                        })}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingPromo}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8] disabled:opacity-60"
+                    >
+                      <Tag className="w-3.5 h-3.5" />
+                      <span>{savingPromo ? 'Saving…' : 'Save Offer Campaign'}</span>
+                    </button>
+                  </div>
+                </form>
+
                 <div className="flex justify-end">
                   <button
                     type="button"
                     onClick={() => {
                       setShowAddPlan((v) => !v);
                       setEditingPlan(null);
+                      setConfirmDeletePlanId(null);
                     }}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
                   >
@@ -2482,12 +2816,21 @@ export function AdminDashboard({
                           id="np-mprice"
                           type="number"
                           min={0}
+                          step="any"
                           value={newPlan.monthlyPriceUsd}
                           onChange={(e) =>
                             setNewPlan({ ...newPlan, monthlyPriceUsd: Number(e.target.value) })
                           }
                           className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
                         />
+                        <p className="mt-1 text-[11px] font-mono text-slate-400">
+                          ≈ ৳
+                          {(newPlan.monthlyPriceUsd > 0
+                            ? calculateManualBdtAmount(newPlan.monthlyPriceUsd, adminBdtRate)
+                            : 0
+                          ).toLocaleString()}{' '}
+                          BDT (@ ৳{adminBdtRate}/$)
+                        </p>
                       </div>
                       <div>
                         <label htmlFor="np-yprice" className="block text-xs mb-1 text-slate-500">
@@ -2497,12 +2840,21 @@ export function AdminDashboard({
                           id="np-yprice"
                           type="number"
                           min={0}
+                          step="any"
                           value={newPlan.yearlyPriceUsd}
                           onChange={(e) =>
                             setNewPlan({ ...newPlan, yearlyPriceUsd: Number(e.target.value) })
                           }
                           className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
                         />
+                        <p className="mt-1 text-[11px] font-mono text-slate-400">
+                          ≈ ৳
+                          {(newPlan.yearlyPriceUsd > 0
+                            ? calculateManualBdtAmount(newPlan.yearlyPriceUsd, adminBdtRate)
+                            : 0
+                          ).toLocaleString()}{' '}
+                          BDT/yr
+                        </p>
                       </div>
                       <div>
                         <label htmlFor="np-credits" className="block text-xs mb-1 text-slate-500">
@@ -2512,6 +2864,7 @@ export function AdminDashboard({
                           id="np-credits"
                           type="number"
                           min={0}
+                          max={100000000}
                           value={newPlan.monthlyCredits}
                           onChange={(e) =>
                             setNewPlan({ ...newPlan, monthlyCredits: Number(e.target.value) })
@@ -2596,23 +2949,57 @@ export function AdminDashboard({
                 )}
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {plans.map((p) => (
+                  {plans.map((p) => {
+                    const pricing = calculatePlanEffectivePricing(p, promoCampaign);
+                    const bdtMonthly =
+                      pricing.monthlyEffectiveUsd > 0
+                        ? calculateManualBdtAmount(pricing.monthlyEffectiveUsd, adminBdtRate)
+                        : 0;
+                    const confirmingDelete = confirmDeletePlanId === p.id;
+
+                    return (
                     <div
                       key={p.id}
                       className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 flex flex-col justify-between"
                     >
                       <div>
-                        <div className="flex items-center justify-between">
-                          <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-display text-base font-bold text-slate-950 dark:text-white truncate">
                             {p.name}
                           </h3>
-                          <span className="text-xs font-mono text-slate-500">
-                            {p.isActive ? 'Active' : 'Hidden'}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {pricing.hasAnyDiscount && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold">
+                                {pricing.badgeText}
+                              </span>
+                            )}
+                            <span className="text-xs font-mono text-slate-500">
+                              {p.isActive ? 'Active' : 'Hidden'}
+                            </span>
+                          </div>
                         </div>
-                        <p className="mt-2 font-mono text-xl font-bold tabular-nums">
-                          ${p.monthlyPriceUsd}/mo · ${p.yearlyPriceUsd}/yr
-                        </p>
+
+                        {pricing.hasAnyDiscount ? (
+                          <div className="mt-2">
+                            <p className="font-mono text-lg font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                              ${formatUsdPrice(pricing.monthlyEffectiveUsd)}/mo · $
+                              {formatUsdPrice(pricing.yearlyEffectiveUsd)}/yr
+                            </p>
+                            <p className="font-mono text-xs line-through text-slate-400 tabular-nums">
+                              ${formatUsdPrice(pricing.monthlyOriginalUsd)}/mo · $
+                              {formatUsdPrice(pricing.yearlyOriginalUsd)}/yr
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="mt-2 font-mono text-xl font-bold tabular-nums">
+                            ${formatUsdPrice(p.monthlyPriceUsd)}/mo · ${formatUsdPrice(p.yearlyPriceUsd)}/yr
+                          </p>
+                        )}
+                        {bdtMonthly > 0 && (
+                          <p className="mt-0.5 text-[11px] font-mono text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
+                            ≈ ৳{bdtMonthly.toLocaleString()} BDT/mo
+                          </p>
+                        )}
                         <p className="mt-1 text-xs font-mono text-slate-500 tabular-nums">
                           {p.monthlyCredits.toLocaleString()} credits · {p.maxFileSizeMb} MB ·{' '}
                           {p.dailyRequestLimit} req/day
@@ -2624,23 +3011,42 @@ export function AdminDashboard({
                             : `${p.allowedModelIds.length} allowed model(s)`}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingPlan({
-                            ...p,
-                            allowedModelIds: [...p.allowedModelIds],
-                            features: [...p.features],
-                          });
-                          setEditingPlanFeaturesText(p.features.join('\n'));
-                          setShowAddPlan(false);
-                        }}
-                        className="mt-5 w-full py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
-                      >
-                        Configure Plan
-                      </button>
+                      <div className="mt-5 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPlan({
+                              ...p,
+                              allowedModelIds: [...p.allowedModelIds],
+                              features: [...p.features],
+                            });
+                            setEditingPlanFeaturesText(p.features.join('\n'));
+                            setShowAddPlan(false);
+                            setConfirmDeletePlanId(null);
+                          }}
+                          className="flex-1 py-2 px-3 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                        >
+                          Configure Plan
+                        </button>
+                        {p.id !== 'plan-free' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePlan(p)}
+                            title={confirmingDelete ? 'Click again to delete' : `Delete ${p.name}`}
+                            className={`py-2 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 transition-colors ${
+                              confirmingDelete
+                                ? 'border-red-500 bg-red-600 text-white'
+                                : 'border-slate-300 dark:border-[#242B3E] text-slate-500 hover:text-red-600 hover:border-red-300'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {confirmingDelete && <span>Confirm</span>}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {editingPlan && (
@@ -2711,6 +3117,8 @@ export function AdminDashboard({
                         <input
                           id="ep-mprice"
                           type="number"
+                          min={0}
+                          step="any"
                           value={editingPlan.monthlyPriceUsd}
                           onChange={(e) =>
                             setEditingPlan({
@@ -2720,6 +3128,14 @@ export function AdminDashboard({
                           }
                           className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
                         />
+                        <p className="mt-1 text-[11px] font-mono text-slate-400">
+                          ≈ ৳
+                          {(editingPlan.monthlyPriceUsd > 0
+                            ? calculateManualBdtAmount(editingPlan.monthlyPriceUsd, adminBdtRate)
+                            : 0
+                          ).toLocaleString()}{' '}
+                          BDT (@ ৳{adminBdtRate}/$)
+                        </p>
                       </div>
                       <div>
                         <label htmlFor="ep-yprice" className="block text-xs mb-1 text-slate-500">
@@ -2728,6 +3144,8 @@ export function AdminDashboard({
                         <input
                           id="ep-yprice"
                           type="number"
+                          min={0}
+                          step="any"
                           value={editingPlan.yearlyPriceUsd}
                           onChange={(e) =>
                             setEditingPlan({
@@ -2737,6 +3155,14 @@ export function AdminDashboard({
                           }
                           className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
                         />
+                        <p className="mt-1 text-[11px] font-mono text-slate-400">
+                          ≈ ৳
+                          {(editingPlan.yearlyPriceUsd > 0
+                            ? calculateManualBdtAmount(editingPlan.yearlyPriceUsd, adminBdtRate)
+                            : 0
+                          ).toLocaleString()}{' '}
+                          BDT/yr
+                        </p>
                       </div>
                       <div>
                         <label htmlFor="ep-credits" className="block text-xs mb-1 text-slate-500">
@@ -2745,6 +3171,8 @@ export function AdminDashboard({
                         <input
                           id="ep-credits"
                           type="number"
+                          min={0}
+                          max={100000000}
                           value={editingPlan.monthlyCredits}
                           onChange={(e) =>
                             setEditingPlan({
@@ -2762,6 +3190,7 @@ export function AdminDashboard({
                         <input
                           id="ep-file"
                           type="number"
+                          min={1}
                           value={editingPlan.maxFileSizeMb}
                           onChange={(e) =>
                             setEditingPlan({
@@ -2779,6 +3208,7 @@ export function AdminDashboard({
                         <input
                           id="ep-req"
                           type="number"
+                          min={1}
                           value={editingPlan.dailyRequestLimit}
                           onChange={(e) =>
                             setEditingPlan({
@@ -2796,6 +3226,7 @@ export function AdminDashboard({
                         <input
                           id="ep-maxout"
                           type="number"
+                          min={256}
                           value={editingPlan.maxOutputTokens}
                           onChange={(e) =>
                             setEditingPlan({
@@ -2894,7 +3325,8 @@ export function AdminDashboard({
                   </form>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             {/* FINANCIALS TAB */}
             {tab === 'financials' && (() => {
@@ -3799,6 +4231,44 @@ export function AdminDashboard({
                     </p>
                   </div>
 
+                  {/* App Icon & Logo Downloads */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-slate-50/70 dark:bg-[#0B0E17] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3.5">
+                      <img
+                        src="/pwa-192x192.png"
+                        alt="SostaAI App Icon"
+                        referrerPolicy="no-referrer"
+                        className="w-14 h-14 rounded-[20%] shadow-sm shrink-0 object-cover"
+                      />
+                      <div>
+                        <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                          App Icon &amp; Logo Assets (20% Rounded)
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          PNG has transparent 20% rounded corners; JPG includes a soft card shadow.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <a
+                        href="/api/logo.png?download=1"
+                        download="sostaai-logo-rounded.png"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4F6BFF] hover:bg-[#3F5CF0] text-white text-xs font-medium transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download PNG</span>
+                      </a>
+                      <a
+                        href="/api/logo.jpg?download=1"
+                        download="sostaai-logo-rounded.jpg"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#131826] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A2033] text-xs font-medium transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download JPG</span>
+                      </a>
+                    </div>
+                  </div>
+
                   {/* Branding & Defaults */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
@@ -3852,6 +4322,46 @@ export function AdminDashboard({
                         }
                         className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
                       />
+                    </div>
+                    <div>
+                      <label htmlFor="sys-profit-margin" className="block text-xs mb-1 text-slate-500">
+                        OpenRouter Profit Margin (%)
+                      </label>
+                      <input
+                        id="sys-profit-margin"
+                        type="number"
+                        min={0}
+                        max={85}
+                        step={1}
+                        value={
+                          settings.openrouterProfitMarginPercent ??
+                          DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
+                        }
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            openrouterProfitMarginPercent: Math.max(
+                              0,
+                              Math.min(85, Number(e.target.value))
+                            ),
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
+                      />
+                      {(() => {
+                        const margin =
+                          settings.openrouterProfitMarginPercent ??
+                          DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT;
+                        const mult = getRetailMultiplierForMargin(margin);
+                        const apiSpendPer10 = Number((10 / mult).toFixed(2));
+                        const profitPer10 = Number((10 - apiSpendPer10).toFixed(2));
+                        return (
+                          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                            Chat/Text: {mult}× · Image &amp; Video: {MEDIA_RETAIL_MULTIPLIER}× · {CREDITS_PER_USD.toLocaleString()} cr = $1.00 · Per $10 paid: $
+                            {apiSpendPer10.toFixed(2)} OpenRouter + ${profitPer10.toFixed(2)} profit
+                          </p>
+                        );
+                      })()}
                     </div>
                     <div>
                       <label htmlFor="sys-default-model" className="block text-xs mb-1 text-slate-500">

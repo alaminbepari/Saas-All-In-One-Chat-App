@@ -17,6 +17,7 @@ import type {
   MediaGalleryItem,
   PaymentRecord,
   ProjectRecord,
+  PromoCampaignConfig,
   RuntimeConfigMap,
   SubscriptionPlanRecord,
   SubscriptionRecord,
@@ -206,6 +207,7 @@ export const api = {
       models: AIModelRecord[];
       branding: { siteName: string; tagline: string; supportEmail: string };
       runtimeConfig?: RuntimeConfigMap;
+      bdtRate?: number;
     }>('/api/public/catalog'),
 
   getGuestStatus: () =>
@@ -580,6 +582,7 @@ export const api = {
       plans: SubscriptionPlanRecord[];
       gateways: GatewayStatusInfo[];
       manualPayment?: ManualPaymentConfig;
+      promoCampaign?: PromoCampaignConfig;
       subscription: SubscriptionRecord | null;
       payments: PaymentRecord[];
     }>('/api/billing'),
@@ -737,23 +740,23 @@ export const api = {
   adminModels: () =>
     requestJson<{
       models: AIModelRecord[];
-      providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+      providerFamilyVisibility?: Record<'chatgpt' | 'gemini' | 'claude' | 'grok', boolean>;
     }>('/api/admin/models'),
 
   adminUpdateProviderFamilyVisibility: (
-    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude',
+    familyId: 'chatgpt' | 'gemini' | 'claude' | 'grok',
     enabled: boolean
   ) =>
     requestJson<{
       ok: boolean;
-      providerFamilyVisibility: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+      providerFamilyVisibility: Record<'chatgpt' | 'gemini' | 'claude' | 'grok', boolean>;
     }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
 
   adminBulkToggleFamilyModels: (
-    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude' | 'media',
+    familyId: 'chatgpt' | 'gemini' | 'claude' | 'grok' | 'image' | 'video',
     isActive: boolean
   ) =>
     requestJson<{ ok: boolean; affectedCount: number }>(
@@ -781,7 +784,12 @@ export const api = {
       method: 'DELETE',
     }),
 
-  adminPlans: () => requestJson<{ plans: SubscriptionPlanRecord[] }>('/api/admin/plans'),
+  adminPlans: () =>
+    requestJson<{
+      plans: SubscriptionPlanRecord[];
+      promoCampaign?: PromoCampaignConfig;
+      bdtRate?: number;
+    }>('/api/admin/plans'),
 
   adminCreatePlan: (payload: Omit<SubscriptionPlanRecord, 'id' | 'updatedAt'>) =>
     requestJson<{ id: string }>('/api/admin/plans', {
@@ -792,6 +800,17 @@ export const api = {
   adminUpdatePlan: (id: string, payload: Record<string, unknown>) =>
     requestJson<{ ok: boolean }>(`/api/admin/plans/${encodeURIComponent(id)}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminDeletePlan: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/admin/plans/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminUpdatePromoCampaign: (payload: PromoCampaignConfig) =>
+    requestJson<{ ok: boolean; promoCampaign: PromoCampaignConfig }>('/api/admin/promo-campaign', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 

@@ -30,6 +30,7 @@ import {
   Sparkles,
   SquarePen,
   Sun,
+  Tag,
   Trash2,
   User as UserIcon,
   Wrench,
@@ -37,15 +38,28 @@ import {
 } from 'lucide-react';
 import type {
   AIModelRecord,
+  BillingCycle,
   ChatMessage,
   Conversation,
   ProjectRecord,
+  PromoCampaignConfig,
   RuntimeConfigMap,
   SubscriptionPlanRecord,
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
-import { GUEST_FREE_CHAT_LIMIT, isChatCapableModel, isPremiumSubscription } from '../../shared/billingLogic';
+import {
+  GUEST_FREE_CHAT_LIMIT,
+  calculatePlanEffectivePricing,
+  formatUsdPrice,
+  isChatCapableModel,
+  isPremiumSubscription,
+  isPromoCampaignActive,
+} from '../../shared/billingLogic';
+import {
+  DEFAULT_MANUAL_BDT_RATE,
+  calculateManualBdtAmount,
+} from '../../shared/manualPaymentLogic';
 import {
   parseAndroidLaunchIntent,
   stripAndroidLaunchParams,
@@ -149,8 +163,13 @@ export function UserWorkspace({
   });
   const [models, setModels] = useState<AIModelRecord[]>([]);
   const [publicPlans, setPublicPlans] = useState<SubscriptionPlanRecord[]>([]);
+  const [publicBdtRate, setPublicBdtRate] = useState<number>(DEFAULT_MANUAL_BDT_RATE);
+  const [publicPromoCampaign, setPublicPromoCampaign] = useState<PromoCampaignConfig | null>(
+    runtimeConfig?.promoCampaign ?? null
+  );
+  const [publicBillingCycle, setPublicBillingCycle] = useState<BillingCycle>('monthly');
   const [selectedModelId, setSelectedModelId] = useState(
-    user?.defaultModelId || 'mdl-or-free-router'
+    user?.defaultModelId || 'mdl-or-gpt6-luna'
   );
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -178,24 +197,41 @@ export function UserWorkspace({
   });
 
   const userId = user?.id ?? null;
-  const userDefaultModelId = user?.defaultModelId ?? 'mdl-or-free-router';
+  const userDefaultModelId = user?.defaultModelId ?? 'mdl-or-gpt6-luna';
+
+  useEffect(() => {
+    if (runtimeConfig?.promoCampaign) {
+      setPublicPromoCampaign(runtimeConfig.promoCampaign);
+    }
+  }, [runtimeConfig?.promoCampaign]);
 
   const loadModelsAndCatalog = useCallback(async () => {
     try {
       const catalog = await api.getPublicCatalog();
       setPublicPlans(catalog.plans);
+      if (typeof catalog.bdtRate === 'number' && Number.isFinite(catalog.bdtRate)) {
+        setPublicBdtRate(catalog.bdtRate);
+      }
+      if (catalog.runtimeConfig?.promoCampaign) {
+        setPublicPromoCampaign(catalog.runtimeConfig.promoCampaign);
+      }
       if (userId) {
         const res = await api.getModels();
         setModels(res.models);
         setSelectedModelId((prev) =>
-          res.models.length > 0 && !res.models.some((m) => m.id === prev) ? res.models[0].id : prev
+          res.models.length > 0 && !res.models.some((m) => m.id === prev)
+            ? res.models.find((m) => m.id === 'mdl-or-gpt6-luna')?.id || res.models[0].id
+            : prev
         );
       } else {
         setModels(catalog.models);
+        const preferredId = catalog.runtimeConfig?.defaultNewUserModelId || 'mdl-or-gpt6-luna';
         const guestDefault =
+          catalog.models.find((m) => m.id === preferredId && isChatCapableModel(m))?.id ||
+          catalog.models.find((m) => m.id === 'mdl-or-gpt6-luna' && isChatCapableModel(m))?.id ||
           catalog.models.find((m) => isChatCapableModel(m))?.id ||
           catalog.models[0]?.id ||
-          'mdl-or-free-router';
+          'mdl-or-gpt6-luna';
         setSelectedModelId(guestDefault);
       }
     } catch {
@@ -311,7 +347,7 @@ export function UserWorkspace({
         .then((quota) => setGuestQuota(quota))
         .catch(() => {});
     } else {
-      setSelectedModelId(userDefaultModelId || 'mdl-or-free-router');
+      setSelectedModelId(userDefaultModelId || 'mdl-or-gpt6-luna');
       // Clear ephemeral guest messages so authenticated chats start a fresh persisted conversation
       setMessages((prev) => (prev.some((m) => m.conversationId === 'guest') ? [] : prev));
     }
@@ -715,9 +751,14 @@ export function UserWorkspace({
         <button
           type="button"
           onClick={() => handleNewChat('chat')}
-          className="flex-1 min-h-[40px] flex items-center gap-3 text-[14.5px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
+          className="flex-1 min-h-[40px] flex items-center gap-2.5 text-[14.5px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
         >
-          <SquarePen className="w-[18px] h-[18px] stroke-[1.8] shrink-0" />
+          <img
+            src="/pwa-192x192.png"
+            alt={siteName}
+            referrerPolicy="no-referrer"
+            className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+          />
           <span>New chat</span>
         </button>
 
@@ -811,9 +852,15 @@ export function UserWorkspace({
           <button
             type="button"
             onClick={() => handleNewChat('chat')}
-            className="font-display text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
+            className="inline-flex items-center gap-2 font-display text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
           >
-            {siteName}
+            <img
+              src="/pwa-192x192.png"
+              alt={siteName}
+              referrerPolicy="no-referrer"
+              className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+            />
+            <span className="truncate">{siteName}</span>
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1638,9 +1685,6 @@ export function UserWorkspace({
                               <span className="text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
                                 {m.providerName}
                               </span>
-                              <span className="text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#A1A1AA]">
-                                {m.creditCostBase} cr
-                              </span>
                             </div>
                             <h3 className="mt-1.5 font-display text-base font-semibold text-[#0D0D0D] dark:text-white">
                               {m.displayName}
@@ -1699,22 +1743,91 @@ export function UserWorkspace({
                   />
                 </div>
               </div>
-            ) : (
+            ) : (() => {
+              const activePromo = publicPromoCampaign ?? runtimeConfig?.promoCampaign ?? null;
+              const promoLive = isPromoCampaignActive(activePromo);
+              return (
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader('Plans & Pricing')}
                 <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
                   <div className="max-w-5xl mx-auto">
-                    <div className="text-center max-w-xl mx-auto mb-8">
+                    <div className="text-center max-w-xl mx-auto mb-6">
                       <h1 className="font-display text-[22px] sm:text-[26px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
                         Simple plans for every AI workflow
                       </h1>
                       <p className="mt-2 text-[13.5px] sm:text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
                         Access fast AI chat, writing, coding, and creative studios from one unified workspace.
                       </p>
+                      <div className="mt-4 inline-flex items-center gap-1 p-1 rounded-full border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B]">
+                        <button
+                          type="button"
+                          onClick={() => setPublicBillingCycle('monthly')}
+                          className={`px-3.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                            publicBillingCycle === 'monthly'
+                              ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]'
+                              : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          Monthly
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPublicBillingCycle('yearly')}
+                          className={`px-3.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                            publicBillingCycle === 'yearly'
+                              ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]'
+                              : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          Yearly (Save 20%)
+                        </button>
+                      </div>
                     </div>
 
+                    {promoLive && activePromo && (
+                      <div className="mb-6 rounded-2xl border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-mono font-semibold shrink-0">
+                            <Tag className="w-3 h-3" />
+                            {activePromo.badgeText || `${activePromo.discountPercent}% OFF`}
+                          </span>
+                          <span className="text-xs font-medium text-emerald-950 dark:text-emerald-100 truncate">
+                            {activePromo.title}
+                          </span>
+                        </div>
+                        {activePromo.endsAt && (
+                          <span className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300 shrink-0">
+                            Ends {new Date(activePromo.endsAt).toLocaleDateString()}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-                      {publicPlans.map((plan) => (
+                      {publicPlans.map((plan) => {
+                        const pricing = calculatePlanEffectivePricing(plan, activePromo);
+                        const effectiveCycleUsd =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyEffectiveUsd
+                            : pricing.monthlyEffectiveUsd;
+                        const activeDiscountPct =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyDiscountPercent
+                            : pricing.monthlyDiscountPercent;
+                        const effectiveMonthlyEquivalent =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyEffectiveUsd / 12
+                            : pricing.monthlyEffectiveUsd;
+                        const originalMonthlyEquivalent =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyOriginalUsd / 12
+                            : pricing.monthlyOriginalUsd;
+                        const bdtTotal =
+                          effectiveCycleUsd > 0
+                            ? calculateManualBdtAmount(effectiveCycleUsd, publicBdtRate)
+                            : 0;
+
+                        return (
                         <div
                           key={plan.id}
                           className={`rounded-3xl border p-6 flex flex-col justify-between ${
@@ -1724,20 +1837,39 @@ export function UserWorkspace({
                           }`}
                         >
                           <div>
-                            <h2 className="font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
-                              {plan.name}
-                            </h2>
+                            <div className="flex items-start justify-between gap-2">
+                              <h2 className="font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
+                                {plan.name}
+                              </h2>
+                              {activeDiscountPct > 0 && pricing.badgeText && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0">
+                                  {pricing.badgeText}
+                                </span>
+                              )}
+                            </div>
                             <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
                               {plan.targetAudience}
                             </p>
-                            <div className="mt-5 flex items-baseline gap-1">
+                            <div className="mt-5 flex items-baseline gap-1.5 flex-wrap">
                               <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
-                                ${plan.monthlyPriceUsd}
+                                ${formatUsdPrice(effectiveMonthlyEquivalent)}
                               </span>
                               <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">/mo</span>
+                              {activeDiscountPct > 0 && (
+                                <span className="font-mono text-xs line-through text-[#8E8E93] tabular-nums">
+                                  ${formatUsdPrice(originalMonthlyEquivalent)}/mo
+                                </span>
+                              )}
                             </div>
+                            {bdtTotal > 0 && (
+                              <p className="mt-0.5 text-[11px] font-mono text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
+                                ≈ ৳{bdtTotal.toLocaleString()} BDT/
+                                {publicBillingCycle === 'yearly' ? 'yr' : 'mo'}
+                              </p>
+                            )}
                             <p className="mt-1 text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#B4B4B4]">
-                              {plan.monthlyCredits.toLocaleString()} credits / month
+                              {plan.monthlyCredits.toLocaleString()} credits/mo ·{' '}
+                              {plan.dailyRequestLimit} req/day
                             </p>
                             <ul className="mt-5 space-y-2.5 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]">
                               {plan.features.map((feat, i) => (
@@ -1766,12 +1898,14 @@ export function UserWorkspace({
                             {plan.monthlyPriceUsd === 0 ? 'Start for free' : `Choose ${plan.name}`}
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })())}
 
           {(section === 'settings' || section === 'profile') &&
             (user ? (

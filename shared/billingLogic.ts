@@ -1,4 +1,9 @@
-import type { AIModelRecord, BillingCycle, SubscriptionPlanRecord } from './types';
+import type {
+  AIModelRecord,
+  BillingCycle,
+  PromoCampaignConfig,
+  SubscriptionPlanRecord,
+} from './types';
 
 export function estimateTokenCount(text: string): number {
   if (!text) return 0;
@@ -18,6 +23,203 @@ export function calculateRequestCredits(params: {
   const variableCost = (totalTokens / 1000) * Math.max(0, params.creditCostPer1kTokens);
   const total = Math.max(0, params.creditCostBase) + variableCost;
   return Math.max(1, Math.ceil(total));
+}
+
+export const CREDITS_PER_USD = 500_000;
+export const DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT = 60;
+export const MEDIA_RETAIL_MULTIPLIER = 1.5;
+
+export function clampProfitMarginPercent(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT;
+  return Math.max(0, Math.min(85, Math.round(num * 10) / 10));
+}
+
+/**
+ * Converts a target gross profit margin percentage (e.g. 60% -> 2.5x)
+ * into a retail price multiplier over the underlying OpenRouter USD cost.
+ * At 60% margin: user pays $10.00 -> OpenRouter API cost is $4.00 -> owner keeps $6.00 (60%).
+ */
+export function getRetailMultiplierForMargin(profitMarginPercent: number): number {
+  const safeMargin = clampProfitMarginPercent(profitMarginPercent);
+  return Number((1 / (1 - safeMargin / 100)).toFixed(4));
+}
+
+/**
+ * Calculates user credits directly from real OpenRouter USD cost + owner profit margin.
+ * 500,000 credits = $1.00 retail value (1 credit = $0.000002).
+ */
+export function calculateOpenRouterCredits(params: {
+  actualCostUsd?: number | null;
+  providerInputCostPer1m: number;
+  providerOutputCostPer1m: number;
+  inputTokens: number;
+  outputTokens: number;
+  profitMarginPercent?: number;
+  retailMultiplierOverride?: number;
+  fallbackUnitCostUsd?: number;
+}): {
+  providerCostUsd: number;
+  retailUsd: number;
+  profitUsd: number;
+  creditsUsed: number;
+  retailMultiplier: number;
+} {
+  const tokenCostUsd = estimateProviderCostUsd({
+    providerInputCostPer1m: params.providerInputCostPer1m,
+    providerOutputCostPer1m: params.providerOutputCostPer1m,
+    inputTokens: params.inputTokens,
+    outputTokens: params.outputTokens,
+  });
+
+  const explicitActual =
+    typeof params.actualCostUsd === 'number' &&
+    Number.isFinite(params.actualCostUsd) &&
+    params.actualCostUsd > 0
+      ? Number(params.actualCostUsd.toFixed(6))
+      : null;
+
+  const fallbackUnit =
+    typeof params.fallbackUnitCostUsd === 'number' &&
+    Number.isFinite(params.fallbackUnitCostUsd) &&
+    params.fallbackUnitCostUsd > 0
+      ? Number(params.fallbackUnitCostUsd.toFixed(6))
+      : 0;
+
+  const providerCostUsd = explicitActual ?? (tokenCostUsd > 0 ? tokenCostUsd : fallbackUnit);
+  const retailMultiplier =
+    typeof params.retailMultiplierOverride === 'number' &&
+    Number.isFinite(params.retailMultiplierOverride) &&
+    params.retailMultiplierOverride >= 1
+      ? Number(params.retailMultiplierOverride.toFixed(4))
+      : getRetailMultiplierForMargin(
+          params.profitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
+        );
+  const retailUsd = Number((providerCostUsd * retailMultiplier).toFixed(6));
+  const profitUsd = Number(Math.max(0, retailUsd - providerCostUsd).toFixed(6));
+  const creditsUsed = Math.max(1, Math.ceil(retailUsd * CREDITS_PER_USD));
+
+  return {
+    providerCostUsd,
+    retailUsd,
+    profitUsd,
+    creditsUsed,
+    retailMultiplier,
+  };
+}
+
+/**
+ * Returns true when an OpenRouter model supports explicit ephemeral prompt cache_control breakpoints
+ * (Anthropic Claude & Google Gemini families save up to 75%-90% on cached input prompt tokens).
+ */
+export function shouldUseOpenRouterCacheControl(modelKey: string): boolean {
+  const normalized = (modelKey || '').trim().toLowerCase();
+  return normalized.startsWith('anthropic/') || normalized.startsWith('google/');
+}
+
+export interface TrimmableMessageAttachment {
+  kind: string;
+  name: string;
+  textContent?: string;
+  dataBase64?: string;
+}
+
+export interface TrimmableHistoryMessage<
+  TAttachment extends TrimmableMessageAttachment = TrimmableMessageAttachment,
+> {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  attachments?: TAttachment[];
+}
+
+/**
+ * Trims conversation history to prevent quadratic input-token bloat on multi-turn chats:
+ * - Caps sliding window to the most recent `maxMessages` (default 8)
+ * - Leaves the most recent `preserveRecentCount` (default 2) messages & attachments completely intact
+ * - Condenses older long messages and older text attachments, and strips older inline base64 images
+ */
+export function trimConversationHistoryForCost<
+  TAttachment extends TrimmableMessageAttachment,
+  TMessage extends TrimmableHistoryMessage<TAttachment>,
+>(
+  messages: TMessage[],
+  options?: {
+    maxMessages?: number;
+    maxOlderMessageChars?: number;
+    maxOlderAttachmentChars?: number;
+    preserveRecentCount?: number;
+  }
+): TMessage[] {
+  const maxMessages = Math.max(1, Math.floor(options?.maxMessages ?? 8));
+  const maxOlderMessageChars = Math.max(200, Math.floor(options?.maxOlderMessageChars ?? 1200));
+  const maxOlderAttachmentChars = Math.max(200, Math.floor(options?.maxOlderAttachmentChars ?? 1500));
+  const preserveRecentCount = Math.max(1, Math.floor(options?.preserveRecentCount ?? 2));
+
+  const windowed = messages.slice(-maxMessages);
+  const recentStartIndex = Math.max(0, windowed.length - preserveRecentCount);
+
+  return windowed.map((msg, idx) => {
+    if (idx >= recentStartIndex) {
+      return msg;
+    }
+
+    let content = msg.content;
+    if (content.length > maxOlderMessageChars) {
+      const headChars = Math.floor(maxOlderMessageChars * 0.7);
+      const tailChars = Math.max(80, maxOlderMessageChars - headChars);
+      content = `${content.slice(0, headChars).trimEnd()}\n... [earlier context condensed] ...\n${content
+        .slice(-tailChars)
+        .trimStart()}`;
+    }
+
+    const attachments = msg.attachments
+      ? msg.attachments
+          .filter((a) => a.kind !== 'image')
+          .map((a) => {
+            if (a.kind === 'text' && a.textContent && a.textContent.length > maxOlderAttachmentChars) {
+              return {
+                ...a,
+                textContent: `${a.textContent.slice(0, maxOlderAttachmentChars).trimEnd()}\n... [file excerpt truncated]`,
+              };
+            }
+            return a;
+          })
+      : msg.attachments;
+
+    return {
+      ...msg,
+      content,
+      ...(msg.attachments !== undefined ? { attachments } : {}),
+    };
+  });
+}
+
+export function formatCompactTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 1_000_000) {
+    return `${Number((safe / 1_000_000).toFixed(1))}M`;
+  }
+  if (safe >= 1_000) {
+    return `${Number((safe / 1_000).toFixed(1))}k`;
+  }
+  return safe.toLocaleString();
+}
+
+export function formatPostOutputUsageLabel(params: {
+  creditsUsed?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}): { compact: string; tooltip: string } | null {
+  const inTok = Math.max(0, Math.round(Number(params.inputTokens) || 0));
+  const outTok = Math.max(0, Math.round(Number(params.outputTokens) || 0));
+  const totalTok = inTok + outTok;
+
+  if (totalTok <= 0) return null;
+
+  return {
+    compact: `${formatCompactTokenCount(totalTok)} tok`,
+    tooltip: `Tokens: ${totalTok.toLocaleString()} (${inTok.toLocaleString()} in / ${outTok.toLocaleString()} out)`,
+  };
 }
 
 export function estimateProviderCostUsd(params: {
@@ -297,7 +499,11 @@ export interface ImageModelCapabilities {
 }
 
 export function getImageModelCapabilities(modelKey: string): ImageModelCapabilities {
-  if (modelKey === 'gemini-nano-banana-2.1' || modelKey === 'google/gemini-nano-banana-2.1') {
+  if (
+    modelKey === 'gemini-nano-banana-2.1' ||
+    modelKey === 'google/gemini-nano-banana-2.1' ||
+    modelKey === 'google/gemini-3.1-flash-image'
+  ) {
     return {
       aspectRatios: EXTENDED_IMAGE_ASPECT_RATIOS,
       supportsImageSize: true,
@@ -481,13 +687,20 @@ export function parseOpenRouterAffordableTokens(rawInput: unknown): number | nul
 export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 'image' | 'video' = 'chat'): string {
   const raw = rawInput instanceof Error ? rawInput.message : String(rawInput ?? '');
   let extracted = raw;
+  let errorCode: number | undefined;
 
   try {
     const outer = JSON.parse(raw) as { error?: { message?: string; code?: number; status?: string } };
+    if (typeof outer.error?.code === 'number') {
+      errorCode = outer.error.code;
+    }
     const innerMsg = outer.error?.message;
     if (innerMsg) {
       try {
-        const inner = JSON.parse(innerMsg) as { error?: { message?: string } };
+        const inner = JSON.parse(innerMsg) as { error?: { message?: string; code?: number } };
+        if (typeof inner.error?.code === 'number') {
+          errorCode = inner.error.code;
+        }
         extracted = inner.error?.message || innerMsg;
       } catch {
         extracted = innerMsg;
@@ -498,6 +711,21 @@ export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 
   }
 
   const lower = extracted.toLowerCase();
+  if (
+    errorCode === 401 ||
+    lower === 'user not found.' ||
+    lower === 'user not found' ||
+    lower.includes('no auth credentials') ||
+    lower.includes('invalid credentials') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('unauthorized')
+  ) {
+    return 'OpenRouter API key is invalid, revoked, or expired (401). Please update OPENROUTER_API_KEY in Settings → Secrets with an active key from openrouter.ai/keys, or switch to a Gemini model.';
+  }
+
   if (
     lower.includes('requires more credits') ||
     lower.includes('fewer max_tokens') ||
@@ -519,10 +747,6 @@ export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 
       return 'Google Gemini video models require a billing-enabled (Paid) API key. Enable billing on your Google AI Studio API key to generate videos.';
     }
     return 'This Gemini model requires a billing-enabled (Paid) Google API key. Switch to Gemini 4 Hydrogen, enable billing, or use an OpenRouter model.';
-  }
-
-  if (lower.includes('api key not valid') || lower.includes('api_key_invalid')) {
-    return 'The configured API key is invalid. Check your key in Settings > Secrets.';
   }
 
   if (lower.includes('503') || lower.includes('high demand') || lower.includes('unavailable')) {
@@ -824,4 +1048,151 @@ export function formatPaymentAmount(amountUsd: number, currency: string): string
   return `$${safeAmount.toFixed(2)} ${normCurrency}`;
 }
 
+export const DEFAULT_PROMO_CAMPAIGN: PromoCampaignConfig = {
+  enabled: false,
+  title: 'Limited-Time Launch Offer',
+  badgeText: '20% OFF',
+  discountPercent: 20,
+  appliesToCycle: 'both',
+  targetPlanIds: ['*'],
+  endsAt: null,
+};
 
+export function parsePromoCampaign(raw: unknown): PromoCampaignConfig {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      obj = null;
+    }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+
+  if (!obj) {
+    return { ...DEFAULT_PROMO_CAMPAIGN, targetPlanIds: ['*'] };
+  }
+
+  const rawDiscount = Number(obj.discountPercent);
+  const discountPercent = Number.isFinite(rawDiscount)
+    ? Math.max(0, Math.min(90, Math.round(rawDiscount * 100) / 100))
+    : DEFAULT_PROMO_CAMPAIGN.discountPercent;
+
+  const rawCycle = String(obj.appliesToCycle || 'both');
+  const appliesToCycle: PromoCampaignConfig['appliesToCycle'] =
+    rawCycle === 'monthly' || rawCycle === 'yearly' ? rawCycle : 'both';
+
+  const targetPlanIds = Array.isArray(obj.targetPlanIds)
+    ? obj.targetPlanIds
+        .map((id) => String(id).trim())
+        .filter(Boolean)
+    : ['*'];
+
+  const rawEndsAt = typeof obj.endsAt === 'string' && obj.endsAt.trim() ? obj.endsAt.trim() : null;
+  const endsAt = rawEndsAt && !Number.isNaN(Date.parse(rawEndsAt)) ? rawEndsAt : null;
+
+  const title =
+    typeof obj.title === 'string' ? obj.title.trim().slice(0, 80) : DEFAULT_PROMO_CAMPAIGN.title;
+  const rawBadge = typeof obj.badgeText === 'string' ? obj.badgeText.trim().slice(0, 32) : '';
+  const badgeText = rawBadge || `${discountPercent}% OFF`;
+
+  return {
+    enabled: Boolean(obj.enabled),
+    title,
+    badgeText,
+    discountPercent,
+    appliesToCycle,
+    targetPlanIds: targetPlanIds.length > 0 ? targetPlanIds : ['*'],
+    endsAt,
+  };
+}
+
+export function isPromoCampaignActive(
+  campaign: PromoCampaignConfig | null | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!campaign || !campaign.enabled) return false;
+  if (!Number.isFinite(campaign.discountPercent) || campaign.discountPercent <= 0) return false;
+  if (campaign.endsAt) {
+    const endMs = Date.parse(campaign.endsAt);
+    if (!Number.isNaN(endMs) && endMs <= now.getTime()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface PlanEffectivePricing {
+  monthlyOriginalUsd: number;
+  monthlyEffectiveUsd: number;
+  monthlyDiscountPercent: number;
+  yearlyOriginalUsd: number;
+  yearlyEffectiveUsd: number;
+  yearlyDiscountPercent: number;
+  hasAnyDiscount: boolean;
+  badgeText: string;
+  campaignTitle: string;
+}
+
+function roundUsdCents(val: number): number {
+  return Math.max(0, Math.round(val * 100) / 100);
+}
+
+export function calculatePlanEffectivePricing(
+  plan: Pick<SubscriptionPlanRecord, 'id' | 'monthlyPriceUsd' | 'yearlyPriceUsd'>,
+  campaign: PromoCampaignConfig | null | undefined,
+  now: Date = new Date()
+): PlanEffectivePricing {
+  const monthlyOriginalUsd = Math.max(0, Number(plan.monthlyPriceUsd) || 0);
+  const yearlyOriginalUsd = Math.max(0, Number(plan.yearlyPriceUsd) || 0);
+
+  const active = isPromoCampaignActive(campaign, now);
+  const eligiblePlan =
+    active &&
+    campaign &&
+    (campaign.targetPlanIds.includes('*') || campaign.targetPlanIds.includes(plan.id));
+
+  const pct = eligiblePlan && campaign ? Math.min(90, Math.max(0, campaign.discountPercent)) : 0;
+  const applyMonthly =
+    eligiblePlan &&
+    monthlyOriginalUsd > 0 &&
+    (campaign!.appliesToCycle === 'both' || campaign!.appliesToCycle === 'monthly');
+  const applyYearly =
+    eligiblePlan &&
+    yearlyOriginalUsd > 0 &&
+    (campaign!.appliesToCycle === 'both' || campaign!.appliesToCycle === 'yearly');
+
+  const monthlyDiscountPercent = applyMonthly ? pct : 0;
+  const yearlyDiscountPercent = applyYearly ? pct : 0;
+
+  const monthlyEffectiveUsd = applyMonthly
+    ? roundUsdCents(monthlyOriginalUsd * (1 - monthlyDiscountPercent / 100))
+    : monthlyOriginalUsd;
+  const yearlyEffectiveUsd = applyYearly
+    ? roundUsdCents(yearlyOriginalUsd * (1 - yearlyDiscountPercent / 100))
+    : yearlyOriginalUsd;
+
+  return {
+    monthlyOriginalUsd,
+    monthlyEffectiveUsd,
+    monthlyDiscountPercent,
+    yearlyOriginalUsd,
+    yearlyEffectiveUsd,
+    yearlyDiscountPercent,
+    hasAnyDiscount: monthlyDiscountPercent > 0 || yearlyDiscountPercent > 0,
+    badgeText: campaign?.badgeText?.trim() || (pct > 0 ? `${pct}% OFF` : ''),
+    campaignTitle: campaign?.title?.trim() || '',
+  };
+}
+
+export function formatUsdPrice(amountUsd: number): string {
+  const safe = Math.max(0, Number(amountUsd) || 0);
+  if (Math.abs(safe - Math.round(safe)) < 0.005) {
+    return String(Math.round(safe));
+  }
+  return safe.toFixed(2);
+}

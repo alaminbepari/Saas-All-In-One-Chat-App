@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Clapperboard, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Clapperboard, Image as ImageIcon, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import type { AIModelRecord } from '../../shared/types';
 import {
   groupModelsForAdminCatalog,
@@ -69,13 +69,19 @@ export function AdminModelsCatalog({
   }, [allSections, selectedGroup, normalizedQuery]);
 
   const totalVisibleModelsForUsers = useMemo(() => {
-    return allSections.reduce((sum, section) => {
+    const liveIds = new Set<string>();
+    for (const section of allSections) {
       if (section.isChatProviderFamily) {
         const famId = section.id as AIProviderFamilyId;
-        if (!providerFamilyVisibility[famId]) return sum;
+        if (!providerFamilyVisibility[famId]) continue;
       }
-      return sum + section.models.filter((m) => m.isActive && m.providerActive).length;
-    }, 0);
+      for (const m of section.models) {
+        if (m.isActive && m.providerActive) {
+          liveIds.add(m.id);
+        }
+      }
+    }
+    return liveIds.size;
   }, [allSections, providerFamilyVisibility]);
 
   return (
@@ -161,6 +167,8 @@ export function AdminModelsCatalog({
             >
               {isFamily ? (
                 <ProviderBrandLogo family={section.id as AIProviderFamilyId} size="sm" />
+              ) : section.id === 'image' ? (
+                <ImageIcon className="w-3.5 h-3.5 shrink-0 text-slate-500" aria-hidden="true" />
               ) : (
                 <Clapperboard className="w-3.5 h-3.5 shrink-0 text-slate-500" aria-hidden="true" />
               )}
@@ -218,6 +226,11 @@ export function AdminModelsCatalog({
                     <span className="w-9 h-9 rounded-xl bg-white dark:bg-[#161C2C] border border-slate-200 dark:border-[#242B3E] flex items-center justify-center shrink-0">
                       {familyId ? (
                         <ProviderBrandLogo family={familyId} size="md" />
+                      ) : section.id === 'image' ? (
+                        <ImageIcon
+                          className="w-[18px] h-[18px] text-slate-600 dark:text-slate-300"
+                          aria-hidden="true"
+                        />
                       ) : (
                         <Clapperboard
                           className="w-[18px] h-[18px] text-slate-600 dark:text-slate-300"
@@ -255,8 +268,8 @@ export function AdminModelsCatalog({
                             </span>
                           )
                         ) : (
-                          <span className="font-sans">
-                            {liveForUsersCount} active in studio
+                          <span className="text-emerald-700 dark:text-emerald-400 font-sans font-medium">
+                            {liveForUsersCount} active in {section.id === 'image' ? 'Image Studio' : 'Video Studio'}
                           </span>
                         )}
                       </p>
@@ -344,7 +357,7 @@ export function AdminModelsCatalog({
                         <tr className="border-b border-slate-200/80 dark:border-[#1B2030] text-xs text-slate-500 dark:text-slate-400">
                           <th className="py-2.5 px-5 font-medium">Model</th>
                           <th className="py-2.5 px-4 font-medium">API Route</th>
-                          <th className="py-2.5 px-4 text-right font-medium">Credit Cost</th>
+                          <th className="py-2.5 px-4 text-right font-medium">OpenRouter Cost</th>
                           <th className="py-2.5 px-4 text-right font-medium">Min Tier</th>
                           <th className="py-2.5 px-4 text-right font-medium">User Visibility</th>
                           <th className="py-2.5 px-5 text-right font-medium">Actions</th>
@@ -354,6 +367,14 @@ export function AdminModelsCatalog({
                         {section.models.map((m) => {
                           const isBusyModel = togglingModelId === m.id;
                           const effectivelyLive = providerEnabled && m.isActive && m.providerActive;
+                          const isImageOnly =
+                            m.capabilities.includes('image') && !m.capabilities.includes('chat');
+                          const isVideoOnly =
+                            m.capabilities.includes('video') && !m.capabilities.includes('chat');
+                          const avgPer1m =
+                            (Math.max(0, m.providerInputCostPer1m) +
+                              Math.max(0, m.providerOutputCostPer1m)) /
+                            2;
 
                           return (
                             <tr
@@ -381,9 +402,21 @@ export function AdminModelsCatalog({
                                 {m.providerName}
                               </td>
                               <td className="py-3 px-4 text-right font-mono text-xs tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-200">
-                                {m.creditCostBase === 0 && m.creditCostPer1kTokens === 0
-                                  ? 'Free'
-                                  : `${m.creditCostBase} + ${m.creditCostPer1kTokens}/1k`}
+                                {isImageOnly || isVideoOnly ? (
+                                  <span>
+                                    ${m.providerOutputCostPer1m.toFixed(2)} /{' '}
+                                    {isVideoOnly ? 'clip' : 'image'}
+                                  </span>
+                                ) : (
+                                  <div>
+                                    <div>
+                                      ${m.providerInputCostPer1m} / ${m.providerOutputCostPer1m} per 1M
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                      Avg ${Number(avgPer1m.toFixed(3))} / 1M
+                                    </div>
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3 px-4 text-right font-mono text-xs tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-200">
                                 {m.minPlanTier === 0 ? 'Free (0)' : `Tier ${m.minPlanTier}`}

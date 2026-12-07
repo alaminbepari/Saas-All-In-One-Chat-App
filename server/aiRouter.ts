@@ -14,6 +14,7 @@ import {
   parseFriendlyProviderError,
   parseOpenRouterAffordableTokens,
   resolveEffectiveOpenRouterMaxTokens,
+  shouldUseOpenRouterCacheControl,
 } from '../shared/billingLogic';
 
 export interface RouterMessage {
@@ -39,6 +40,7 @@ export interface StreamCompletionResult {
   fullText: string;
   inputTokens: number;
   outputTokens: number;
+  providerCostUsd?: number;
 }
 
 const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
@@ -63,27 +65,56 @@ const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
   ],
 };
 
+function cleanApiKeyValue(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  // Strip accidental surrounding quotes from .env or Secrets paste
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  // Strip accidental "Bearer " prefix
+  if (/^bearer\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  }
+  if (!cleaned || cleaned.length <= 6 || cleaned.startsWith('MY_')) {
+    return undefined;
+  }
+  return cleaned;
+}
+
 export function resolveProviderApiKey(
   envKeyName: string,
   envSource: Record<string, string | undefined> = process.env
 ): string | undefined {
   const candidates = PROVIDER_ENV_ALIASES[envKeyName] ?? [envKeyName];
+  const matchedValues: string[] = [];
+
   for (const name of candidates) {
-    const val = envSource[name]?.trim();
-    if (val && val.length > 6 && !val.startsWith('MY_')) {
-      return val;
-    }
+    const val = cleanApiKeyValue(envSource[name]);
+    if (val) matchedValues.push(val);
   }
   const lowerCandidates = new Set(candidates.map((c) => c.toLowerCase()));
   for (const [k, rawVal] of Object.entries(envSource)) {
     if (lowerCandidates.has(k.toLowerCase())) {
-      const val = rawVal?.trim();
-      if (val && val.length > 6 && !val.startsWith('MY_')) {
-        return val;
+      const val = cleanApiKeyValue(rawVal);
+      if (val && !matchedValues.includes(val)) {
+        matchedValues.push(val);
       }
     }
   }
-  return undefined;
+
+  if (matchedValues.length === 0) return undefined;
+
+  // For OpenRouter, always prioritize a genuine sk-or- key if multiple aliases exist
+  if (envKeyName === 'OPENROUTER_API_KEY') {
+    const openRouterKey = matchedValues.find((v) => v.startsWith('sk-or-'));
+    if (openRouterKey) return openRouterKey;
+  }
+
+  return matchedValues[0];
 }
 
 export function isProviderEnvConfigured(envKeyName: string): boolean {
@@ -292,15 +323,32 @@ async function streamOpenAICompatible(
   apiKey: string
 ): Promise<StreamCompletionResult> {
   const endpoint = `${params.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const useCacheControl =
+    params.providerSlug === 'openrouter' && shouldUseOpenRouterCacheControl(params.modelKey);
+  const cacheBreakpointIdx =
+    useCacheControl && params.messages.length >= 3 ? params.messages.length - 2 : -1;
+
   const formattedMessages = [
-    { role: 'system', content: params.systemInstruction },
-    ...params.messages.map((m) => {
+    useCacheControl && params.systemInstruction
+      ? {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: params.systemInstruction,
+              cache_control: { type: 'ephemeral' },
+            },
+          ],
+        }
+      : { role: 'system', content: params.systemInstruction },
+    ...params.messages.map((m, idx) => {
       const textAttachments = (m.attachments ?? [])
         .filter((a) => a.kind === 'text' && a.textContent)
         .map((a) => `[Attached file: ${a.name}]\n${a.textContent?.slice(0, 40000)}`)
         .join('\n\n');
       const combinedText = [textAttachments, m.content].filter(Boolean).join('\n\n');
       const imageAttachments = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataBase64);
+      const isBreakpoint = idx === cacheBreakpointIdx && combinedText.length > 0;
 
       if (imageAttachments.length > 0 && (params.providerSlug === 'openai' || params.providerSlug === 'openrouter')) {
         return {
@@ -310,8 +358,16 @@ async function streamOpenAICompatible(
               type: 'image_url',
               image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
             })),
-            { type: 'text', text: combinedText },
+            isBreakpoint
+              ? { type: 'text', text: combinedText, cache_control: { type: 'ephemeral' } }
+              : { type: 'text', text: combinedText },
           ],
+        };
+      }
+      if (isBreakpoint) {
+        return {
+          role: m.role,
+          content: [{ type: 'text', text: combinedText, cache_control: { type: 'ephemeral' } }],
         };
       }
       return { role: m.role, content: combinedText };
@@ -329,7 +385,10 @@ async function streamOpenAICompatible(
 
   const initialMaxTokens =
     params.providerSlug === 'openrouter'
-      ? resolveEffectiveOpenRouterMaxTokens(params.maxOutputTokens)
+      ? resolveEffectiveOpenRouterMaxTokens(
+          params.maxOutputTokens,
+          Math.min(4096, Math.max(1024, params.maxOutputTokens))
+        )
       : params.maxOutputTokens;
 
   const usesCompletionTokensParam =
@@ -347,8 +406,11 @@ async function streamOpenAICompatible(
     } else {
       payload.max_tokens = maxTokens;
     }
-    if (params.providerSlug === 'openai') {
+    if (params.providerSlug === 'openai' || params.providerSlug === 'openrouter') {
       payload.stream_options = { include_usage: true };
+    }
+    if (params.providerSlug === 'openrouter') {
+      payload.usage = { include: true };
     }
     return fetch(endpoint, {
       method: 'POST',
@@ -392,6 +454,7 @@ async function streamOpenAICompatible(
   let fullText = '';
   let inputTokens = 0;
   let outputTokens = 0;
+  let providerCostUsd: number | undefined;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -408,7 +471,7 @@ async function streamOpenAICompatible(
       try {
         const parsed = JSON.parse(dataStr) as {
           choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
+          usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
         };
         const delta = parsed.choices?.[0]?.delta?.content ?? '';
         if (delta) {
@@ -418,6 +481,9 @@ async function streamOpenAICompatible(
         if (parsed.usage) {
           inputTokens = parsed.usage.prompt_tokens ?? inputTokens;
           outputTokens = parsed.usage.completion_tokens ?? outputTokens;
+          if (typeof parsed.usage.cost === 'number' && Number.isFinite(parsed.usage.cost) && parsed.usage.cost > 0) {
+            providerCostUsd = parsed.usage.cost;
+          }
         }
       } catch {
         // Ignore partial keepalive frames
@@ -434,7 +500,7 @@ async function streamOpenAICompatible(
     outputTokens = estimateTokenCount(fullText);
   }
 
-  return { fullText, inputTokens, outputTokens };
+  return { fullText, inputTokens, outputTokens, providerCostUsd };
 }
 
 async function streamAnthropic(
@@ -535,8 +601,20 @@ async function streamAnthropic(
 export async function routeStreamingCompletion(
   params: StreamCompletionParams
 ): Promise<StreamCompletionResult> {
+  const isOpenRouterGeminiModel =
+    params.providerSlug === 'openrouter' &&
+    params.modelKey.trim().toLowerCase().startsWith('google/gemini');
+  const hasDirectGeminiKey = Boolean(resolveProviderApiKey('GEMINI_API_KEY'));
+
   const apiKey = resolveProviderApiKey(params.envKeyName);
   if (!apiKey) {
+    if (isOpenRouterGeminiModel && hasDirectGeminiKey) {
+      return await streamGoogleGemini({
+        ...params,
+        providerSlug: 'google',
+        modelKey: params.modelKey.replace(/^google\//i, ''),
+      });
+    }
     throw new Error(
       `${params.providerSlug.toUpperCase()} provider is not configured on this server (${params.envKeyName} is unset). Switch to an active provider such as Google Gemini or configure ${params.envKeyName} in your server environment.`
     );
@@ -561,6 +639,20 @@ export async function routeStreamingCompletion(
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      const isOpenRouterAuthOrLimit =
+        isOpenRouterGeminiModel &&
+        hasDirectGeminiKey &&
+        (msg.includes('(401)') ||
+          msg.toLowerCase().includes('invalid, revoked, or expired') ||
+          msg.toLowerCase().includes('user not found') ||
+          msg.toLowerCase().includes('credit or monthly spending limit'));
+      if (isOpenRouterAuthOrLimit) {
+        return await streamGoogleGemini({
+          ...params,
+          providerSlug: 'google',
+          modelKey: params.modelKey.replace(/^google\//i, ''),
+        });
+      }
       const isTransient = msg.includes('429') || msg.includes('503') || msg.includes('502');
       attempt += 1;
       if (!isTransient || attempt >= maxAttempts) {
@@ -582,7 +674,7 @@ export async function routeImageGeneration(params: {
   imageSize?: ImageResolution;
   referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
   useGoogleSearch?: boolean;
-}): Promise<{ imageDataUrl: string; revisedPrompt?: string }> {
+}): Promise<{ imageDataUrl: string; revisedPrompt?: string; providerCostUsd?: number }> {
   if (params.providerSlug === 'openrouter') {
     const apiKey = resolveProviderApiKey('OPENROUTER_API_KEY');
     if (!apiKey) {
@@ -614,6 +706,7 @@ export async function routeImageGeneration(params: {
     const body: Record<string, unknown> = {
       model: params.modelKey,
       modalities: ['image', 'text'],
+      usage: { include: true },
       messages: [
         {
           role: 'user',
@@ -642,16 +735,20 @@ export async function routeImageGeneration(params: {
       throw new Error(parseFriendlyProviderError(txt || `OpenRouter Image error (${res.status})`, 'image'));
     }
 
-    const json = (await res.json()) as unknown;
+    const json = (await res.json()) as { usage?: { cost?: number } };
     const extracted = extractOpenRouterImageUrl(json);
     if (!extracted.imageUrl) {
       throw new Error(
         'OpenRouter model did not return image bytes. Verify that your OpenRouter account has credit balance and the selected model supports image output.'
       );
     }
+    const rawCost = json?.usage?.cost;
+    const providerCostUsd =
+      typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : undefined;
     return {
       imageDataUrl: extracted.imageUrl,
       revisedPrompt: extracted.revisedPrompt,
+      providerCostUsd,
     };
   }
 
@@ -774,6 +871,7 @@ export async function routeImageGeneration(params: {
 
 export async function routeVideoGeneration(params: {
   providerSlug: ProviderSlug;
+  baseUrl?: string;
   modelKey: string;
   prompt: string;
   aspectRatio: '16:9' | '9:16';
@@ -783,18 +881,184 @@ export async function routeVideoGeneration(params: {
   endFrameImage?: { dataBase64: string; mimeType: string };
   previousInteractionId?: string;
   signal?: AbortSignal;
-}): Promise<{ videoDataUrl: string; mimeType: string; interactionId: string; duration: '5s' | '8s' | '10s' | '15s' }> {
-  if (params.providerSlug !== 'google') {
+}): Promise<{
+  videoDataUrl: string;
+  mimeType: string;
+  interactionId: string;
+  duration: '5s' | '8s' | '10s' | '15s';
+  providerCostUsd?: number;
+}> {
+  if (params.providerSlug !== 'google' && params.providerSlug !== 'openrouter') {
     throw new Error(`Provider ${params.providerSlug} does not support video generation.`);
   }
-
-  const ai = getGeminiClient();
 
   const hasStart = Boolean(params.referenceImage);
   const hasEnd = Boolean(params.endFrameImage);
   // Keyframe interpolation (start + end frame) supports durations up to 10s
   const effectiveDuration: '5s' | '8s' | '10s' | '15s' =
     hasStart && hasEnd && params.duration === '15s' ? '10s' : params.duration;
+
+  if (params.providerSlug === 'openrouter') {
+    const openRouterKey = resolveProviderApiKey('OPENROUTER_API_KEY');
+    const geminiKey = resolveProviderApiKey('GEMINI_API_KEY');
+    const baseUrl = (params.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
+
+    if (openRouterKey) {
+      const contentParts: Array<
+        { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+      > = [];
+      if (params.referenceImage) {
+        contentParts.push({
+          type: 'image_url',
+          image_url: {
+            url: `data:${params.referenceImage.mimeType};base64,${params.referenceImage.dataBase64}`,
+          },
+        });
+      }
+      if (params.endFrameImage) {
+        contentParts.push({
+          type: 'image_url',
+          image_url: {
+            url: `data:${params.endFrameImage.mimeType};base64,${params.endFrameImage.dataBase64}`,
+          },
+        });
+      }
+      const frameGuidance =
+        hasStart && hasEnd
+          ? 'Use the first image as the opening frame and smoothly transition to the second image as the final frame. '
+          : hasEnd
+          ? 'Build the motion smoothly so the clip finishes on the provided ending frame. '
+          : '';
+      const promptText = `${frameGuidance}${params.prompt}`.trim();
+      contentParts.push({
+        type: 'text',
+        text: promptText,
+      });
+
+      try {
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openRouterKey}`,
+            'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+            'X-Title': 'SostaAI',
+          },
+          body: JSON.stringify({
+            model: params.modelKey,
+            modalities: ['video', 'text'],
+            usage: { include: true },
+            messages: [
+              {
+                role: 'user',
+                content: contentParts.length > 1 ? contentParts : promptText,
+              },
+            ],
+            video_config: {
+              aspect_ratio: params.aspectRatio,
+              duration: effectiveDuration,
+              resolution: params.resolution,
+            },
+          }),
+          signal: params.signal,
+        });
+
+        if (res.ok) {
+          const json = (await res.json()) as {
+            id?: string;
+            usage?: { cost?: number };
+            choices?: Array<{
+              message?: {
+                videos?: Array<{ video_url?: { url?: string } | string; url?: string; data?: string; mime_type?: string }>;
+                content?:
+                  | string
+                  | Array<{
+                      type?: string;
+                      video_url?: { url?: string } | string;
+                      inline_data?: { mime_type?: string; data?: string };
+                    }>;
+              };
+            }>;
+          };
+          const msg = json.choices?.[0]?.message;
+          let videoUrl: string | null = null;
+          let mimeType = 'video/mp4';
+
+          if (Array.isArray(msg?.videos)) {
+            for (const v of msg.videos) {
+              if (v.data) {
+                mimeType = v.mime_type || 'video/mp4';
+                videoUrl = `data:${mimeType};base64,${v.data}`;
+                break;
+              }
+              const rawUrl =
+                typeof v.video_url === 'string' ? v.video_url : v.video_url?.url || v.url;
+              if (rawUrl) {
+                videoUrl = rawUrl;
+                break;
+              }
+            }
+          }
+
+          if (!videoUrl && Array.isArray(msg?.content)) {
+            for (const part of msg.content) {
+              if (part.inline_data?.data) {
+                mimeType = part.inline_data.mime_type || 'video/mp4';
+                videoUrl = `data:${mimeType};base64,${part.inline_data.data}`;
+                break;
+              }
+              const rawUrl =
+                typeof part.video_url === 'string' ? part.video_url : part.video_url?.url;
+              if (rawUrl) {
+                videoUrl = rawUrl;
+                break;
+              }
+            }
+          }
+
+          if (videoUrl) {
+            if (videoUrl.startsWith('http://') || videoUrl.startsWith('https://')) {
+              const dlRes = await fetch(videoUrl, { signal: params.signal });
+              if (dlRes.ok) {
+                const buf = Buffer.from(await dlRes.arrayBuffer());
+                mimeType = dlRes.headers.get('content-type') || 'video/mp4';
+                videoUrl = `data:${mimeType};base64,${buf.toString('base64')}`;
+              }
+            }
+            const rawCost = json?.usage?.cost;
+            const providerCostUsd =
+              typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost > 0
+                ? rawCost
+                : undefined;
+            return {
+              videoDataUrl: videoUrl,
+              mimeType,
+              interactionId: json.id || '',
+              duration: effectiveDuration,
+              providerCostUsd,
+            };
+          }
+        } else if (!geminiKey) {
+          const txt = await res.text().catch(() => '');
+          throw new Error(parseFriendlyProviderError(txt || `OpenRouter Video error (${res.status})`, 'video'));
+        }
+      } catch (err) {
+        if (!geminiKey || params.signal?.aborted) {
+          throw err instanceof Error ? err : new Error(formatProviderError(err));
+        }
+      }
+    }
+
+    if (!geminiKey) {
+      throw new Error(
+        openRouterKey
+          ? 'OpenRouter video model did not return video bytes. Verify your OpenRouter account credits or configure GEMINI_API_KEY as a fallback.'
+          : 'OPENROUTER_API_KEY is not configured on this server. Add your OpenRouter API key in Settings > Secrets.'
+      );
+    }
+  }
+
+  const ai = getGeminiClient();
 
   let inputPayload:
     | string
@@ -833,9 +1097,11 @@ export async function routeVideoGeneration(params: {
     inputPayload = params.prompt;
   }
 
+  const normalizedGeminiModelKey = (params.modelKey || 'gemini-omni-1.2-flash').replace(/^google\//, '');
+
   try {
     const requestParams: Record<string, unknown> = {
-      model: params.modelKey || 'gemini-omni-1.2-flash',
+      model: normalizedGeminiModelKey,
       input: inputPayload,
       background: false,
       store: true,
@@ -906,7 +1172,7 @@ export async function routeVideoGeneration(params: {
     }
 
     throw new Error(
-      'Video model completed without returning video bytes. Ensure a billing-enabled GEMINI_API_KEY is selected in Settings > Secrets.'
+      'Video model completed without returning video bytes. Ensure a billing-enabled API key is configured in Settings > Secrets.'
     );
   } catch (err) {
     throw new Error(formatProviderError(err));
@@ -956,6 +1222,72 @@ export async function enhanceVideoPromptWithGemini(params: {
   } catch (err) {
     throw new Error(formatProviderError(err));
   }
+}
+
+export async function enhanceVideoPromptWithOpenRouter(params: {
+  prompt: string;
+  style?: string;
+  camera?: string;
+  motionIntensity?: 'subtle' | 'normal' | 'dynamic';
+  aspectRatio?: '16:9' | '9:16';
+}): Promise<{ enhancedPrompt: string }> {
+  const apiKey = resolveProviderApiKey('OPENROUTER_API_KEY');
+  if (!apiKey) {
+    throw new Error(
+      'OPENROUTER_API_KEY is not configured on this server. Add your OpenRouter API key to enhance prompts.'
+    );
+  }
+
+  const hints = [
+    params.style ? `Style preference: ${params.style}` : null,
+    params.camera ? `Camera motion preference: ${params.camera}` : null,
+    params.motionIntensity ? `Motion intensity: ${params.motionIntensity}` : null,
+    params.aspectRatio ? `Aspect ratio framing: ${params.aspectRatio}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const instruction = [
+    'You are an award-winning cinematography director specializing in AI video generation prompts.',
+    'Rewrite the user idea (which may be in Bangla, Banglish, or English) into ONE rich, vivid, production-ready English video prompt (2-4 sentences, max 450 characters).',
+    'Include specific subject action, camera movement, lens/framing, lighting, atmosphere, and natural audio mood.',
+    'Output ONLY the final enhanced prompt text with no quotes, markdown, labels, or explanation.',
+    hints ? `\nUser studio controls:\n${hints}` : '',
+    `\nUser idea: ${params.prompt.trim()}`,
+  ].join('\n');
+
+  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      'HTTP-Referer': process.env.APP_URL || 'https://sosta-ai.ai.studio',
+      'X-Title': 'SostaAI',
+    },
+    body: JSON.stringify({
+      model: 'openai/gpt-6-luna',
+      messages: [{ role: 'user', content: instruction }],
+      max_tokens: 300,
+    }),
+  });
+
+  if (!response.ok) {
+    const rawErr = await response.text().catch(() => '');
+    throw new Error(parseFriendlyProviderError(rawErr || `OpenRouter HTTP ${response.status}`, 'chat'));
+  }
+
+  const payload = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const cleaned = (payload.choices?.[0]?.message?.content ?? '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 1200);
+  if (!cleaned) {
+    throw new Error('Could not enhance prompt right now.');
+  }
+  return { enhancedPrompt: cleaned };
 }
 
 

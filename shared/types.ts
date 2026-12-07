@@ -198,6 +198,9 @@ export interface ManualPaymentMeta {
   adminNote?: string;
   reviewedBy?: string;
   reviewedAt?: string;
+  originalAmountUsd?: number;
+  discountPercent?: number;
+  promoTitle?: string;
 }
 
 export interface PaymentRecord {
@@ -216,6 +219,16 @@ export interface PaymentRecord {
   createdAt: string;
 }
 
+export interface PromoCampaignConfig {
+  enabled: boolean;
+  title: string;
+  badgeText: string;
+  discountPercent: number;
+  appliesToCycle: 'both' | 'monthly' | 'yearly';
+  targetPlanIds: string[];
+  endsAt: string | null;
+}
+
 export interface RuntimeConfigMap {
   maintenanceMode: boolean;
   maintenanceMessage: string;
@@ -228,7 +241,9 @@ export interface RuntimeConfigMap {
   videoStudioEnabled: boolean;
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
-  providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+  openrouterProfitMarginPercent?: number;
+  providerFamilyVisibility?: Record<'chatgpt' | 'gemini' | 'claude' | 'grok', boolean>;
+  promoCampaign?: PromoCampaignConfig;
 }
 
 export interface SystemSettingsMap extends RuntimeConfigMap {

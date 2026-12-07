@@ -1,5 +1,4 @@
 import { useId } from 'react';
-import { Sparkles } from 'lucide-react';
 import type { AIProviderFamilyId } from '../lib/providerFamilyUtils';
 
 interface ProviderBrandLogoProps {
@@ -10,7 +9,7 @@ interface ProviderBrandLogoProps {
 
 /**
  * Renders the recognizable official brand mark for ChatGPT (OpenAI),
- * Gemini (Google), Claude (Anthropic), and the Free Model suite.
+ * Gemini (Google), Claude (Anthropic), and Grok (xAI).
  */
 export function ProviderBrandLogo({
   family,
@@ -72,11 +71,32 @@ export function ProviderBrandLogo({
     );
   }
 
-  // Default: Free Model (OpenRouter zero-cost suite)
+  // Official xAI Grok orbital slash mark
   return (
-    <Sparkles
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
       aria-hidden="true"
-      className={`${dim} shrink-0 text-[#10B981] ${className}`}
-    />
+      className={`${dim} shrink-0 text-[#111111] dark:text-[#F5F5F5] ${className}`}
+    >
+      <path
+        d="M18.9 5.1C15.5 2.4 10.4 2.7 7.1 6C3.7 9.4 3.4 14.7 6.3 18.4C9.2 22.1 14.5 22.7 18.2 19.7C20.5 17.8 21.6 15 21.3 12.2"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+      <path
+        d="M8.4 15.6L20.5 3.5"
+        stroke="currentColor"
+        strokeWidth="2.25"
+        strokeLinecap="round"
+      />
+      <path
+        d="M8.8 9.2L15.4 15.8"
+        stroke="currentColor"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+      />
+    </svg>
   );
 }

@@ -34,19 +34,23 @@
         } catch (e) {}
       })();
     </script>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
     <title>SostaAI — One Workspace. Multiple AI Models.</title>
     <meta
       name="description"
-      content="One Workspace. Multiple AI Models. Multi-model AI SaaS platform with streaming chat, AI writing, coding, file assistant, image generation, credit accounting, and admin governance."
+      content="SostaAI — Affordable all-in-one AI workspace uniting GPT, Claude, Gemini, DeepSeek, Image Studio, and Video Studio with transparent credits, flexible plans, and local payment support."
     />
     <meta property="og:title" content="SostaAI — One Workspace. Multiple AI Models." />
     <meta
       property="og:description"
-      content="Access Google Gemini 4 models, Image Studio, and Video Studio from one unified AI workspace with transparent credits and admin controls."
+      content="Access top AI chat models, Image Studio, and Video Studio from one fast, affordable workspace with transparent credits and instant billing."
     />
+    <meta property="og:image" content="/pwa-512x512.png" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -57,7 +61,11 @@
     />
   </head>
   <body class="bg-white text-[#0D0D0D] dark:bg-[#212121] dark:text-[#ECECEC] antialiased selection:bg-[#4F6BFF]/20 selection:text-inherit">
-    <div id="root"></div>
+    <div id="root">
+      <div class="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121]">
+        <img src="/pwa-192x192.png" alt="SostaAI" class="w-24 h-24 rounded-[20%] shadow-[0_8px_30px_rgba(0,0,0,0.08)]" referrerpolicy="no-referrer" />
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

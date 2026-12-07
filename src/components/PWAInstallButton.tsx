@@ -59,7 +59,8 @@ export function PWAInstallButton({ siteName = 'SostaAI', compact = false }: PWAI
                 <img
                   src="/pwa-192x192.png"
                   alt={`${siteName} icon`}
-                  className="w-11 h-11 rounded-xl shrink-0 shadow-sm border border-black/5 dark:border-white/10"
+                  referrerPolicy="no-referrer"
+                  className="w-11 h-11 rounded-[20%] shrink-0 shadow-sm"
                 />
                 <div>
                   <h3

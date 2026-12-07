@@ -1,8 +1,8 @@
 import { isChatCapableModel } from './billingLogic';
 import type { AIModelRecord } from './types';
 
-export type AIProviderFamilyId = 'free' | 'chatgpt' | 'gemini' | 'claude';
-export type AdminModelGroupId = AIProviderFamilyId | 'media';
+export type AIProviderFamilyId = 'chatgpt' | 'gemini' | 'claude' | 'grok';
+export type AdminModelGroupId = AIProviderFamilyId | 'image' | 'video';
 
 export type ProviderFamilyVisibilityMap = Record<AIProviderFamilyId, boolean>;
 
@@ -23,44 +23,48 @@ export interface AdminModelGroupSection {
   totalCount: number;
 }
 
-export const DEFAULT_PROVIDER_FAMILY: AIProviderFamilyId = 'free';
+export const DEFAULT_PROVIDER_FAMILY: AIProviderFamilyId = 'chatgpt';
 
 export const DEFAULT_PROVIDER_FAMILY_VISIBILITY: ProviderFamilyVisibilityMap = {
-  free: true,
   chatgpt: true,
   gemini: true,
   claude: true,
+  grok: true,
 };
 
 export const AI_PROVIDER_FAMILIES: readonly AIProviderFamilyMeta[] = [
   {
-    id: 'free',
-    label: 'Free Model',
-    shortLabel: 'Free Model',
-    subtitle: 'OpenRouter free models',
-  },
-  {
     id: 'chatgpt',
     label: 'ChatGPT',
     shortLabel: 'ChatGPT',
-    subtitle: 'OpenAI GPT lineup',
+    subtitle: 'OpenAI GPT models via OpenRouter',
   },
   {
     id: 'gemini',
     label: 'Gemini',
     shortLabel: 'Gemini',
-    subtitle: 'Google Gemini models',
+    subtitle: 'Google Gemini models via OpenRouter',
   },
   {
     id: 'claude',
     label: 'Claude',
     shortLabel: 'Claude',
-    subtitle: 'Anthropic Claude models',
+    subtitle: 'Anthropic Claude models via OpenRouter',
+  },
+  {
+    id: 'grok',
+    label: 'Grok',
+    shortLabel: 'Grok',
+    subtitle: 'xAI Grok models via OpenRouter',
   },
 ] as const;
 
 export function isProviderFamilyId(value: string): value is AIProviderFamilyId {
-  return value === 'free' || value === 'chatgpt' || value === 'gemini' || value === 'claude';
+  return value === 'chatgpt' || value === 'gemini' || value === 'claude' || value === 'grok';
+}
+
+export function isAdminModelGroupId(value: string): value is AdminModelGroupId {
+  return isProviderFamilyId(value) || value === 'image' || value === 'video';
 }
 
 export function getProviderFamilyMeta(familyId: AIProviderFamilyId): AIProviderFamilyMeta {
@@ -102,11 +106,11 @@ export function parseProviderFamilyVisibility(
 }
 
 /**
- * Classifies a chat model into one of the top-level provider families:
- * - 'free': OpenRouter zero-cost models (openrouter/free or *:free)
- * - 'chatgpt': OpenAI GPT models (direct or via OpenRouter)
- * - 'gemini': Google Gemini models (direct or via OpenRouter)
- * - 'claude': Anthropic Claude models (direct or via OpenRouter)
+ * Classifies a chat model into one of the 4 top-level provider families:
+ * - 'chatgpt': OpenAI GPT models (via OpenRouter or direct)
+ * - 'gemini': Google Gemini models (via OpenRouter or direct)
+ * - 'claude': Anthropic Claude models (via OpenRouter or direct)
+ * - 'grok': xAI Grok models (via OpenRouter)
  */
 export function classifyModelProviderFamily(
   model: Pick<AIModelRecord, 'id' | 'modelKey' | 'displayName' | 'capabilities'> & {
@@ -118,11 +122,6 @@ export function classifyModelProviderFamily(
   const key = (model.modelKey || '').trim().toLowerCase();
   const slug = (model.providerSlug || '').trim().toLowerCase();
   const name = (model.displayName || '').trim().toLowerCase();
-
-  // OpenRouter free models always belong to the default 'free' family
-  if (key === 'openrouter/free' || key.endsWith(':free') || model.id === 'mdl-or-free-router') {
-    return 'free';
-  }
 
   if (
     slug === 'openai' ||
@@ -151,7 +150,43 @@ export function classifyModelProviderFamily(
     return 'claude';
   }
 
+  if (
+    slug === 'xai' ||
+    slug === 'x-ai' ||
+    key.startsWith('x-ai/') ||
+    key.startsWith('grok-') ||
+    /\bgrok\b/.test(name)
+  ) {
+    return 'grok';
+  }
+
   return null;
+}
+
+/**
+ * Returns every admin catalog group a model belongs to.
+ * - Chat models map to their provider family (chatgpt, gemini, claude, grok).
+ * - Image-capable models (including hybrid GPT/Gemini chat+image models) also appear in 'image'.
+ * - Video-capable models (including any hybrid Claude/Gemini chat+video models) also appear in 'video'.
+ */
+export function getModelAdminGroupIds(
+  model: Pick<AIModelRecord, 'id' | 'modelKey' | 'displayName' | 'capabilities'> & {
+    providerSlug?: string;
+  }
+): AdminModelGroupId[] {
+  const groups: AdminModelGroupId[] = [];
+  const family = classifyModelProviderFamily(model);
+  if (family) {
+    groups.push(family);
+  }
+  const caps = Array.isArray(model.capabilities) ? model.capabilities : [];
+  if (caps.includes('image')) {
+    groups.push('image');
+  }
+  if (caps.includes('video')) {
+    groups.push('video');
+  }
+  return groups;
 }
 
 /**
@@ -171,6 +206,19 @@ export function isModelVisibleForFamilySettings(
   return resolved[family] !== false;
 }
 
+function sortFamilyModels(models: AIModelRecord[]): AIModelRecord[] {
+  return [...models].sort((a, b) => {
+    if (a.minPlanTier !== b.minPlanTier) return a.minPlanTier - b.minPlanTier;
+    if (a.creditCostPer1kTokens !== b.creditCostPer1kTokens) {
+      return a.creditCostPer1kTokens - b.creditCostPer1kTokens;
+    }
+    if (a.creditCostBase !== b.creditCostBase) {
+      return a.creditCostBase - b.creditCostBase;
+    }
+    return a.displayName.localeCompare(b.displayName);
+  });
+}
+
 /**
  * Returns only the chat-capable models belonging to the selected top-level provider family.
  */
@@ -179,21 +227,12 @@ export function filterModelsByProviderFamily(
   family: AIProviderFamilyId
 ): AIModelRecord[] {
   const filtered = models.filter((m) => classifyModelProviderFamily(m) === family);
-
-  if (family === 'free') {
-    return [...filtered].sort((a, b) => {
-      if (a.id === 'mdl-or-free-router') return -1;
-      if (b.id === 'mdl-or-free-router') return 1;
-      return a.displayName.localeCompare(b.displayName);
-    });
-  }
-
-  return filtered;
+  return sortFamilyModels(filtered);
 }
 
 /**
  * Returns only provider families that are enabled by the admin AND have at least
- * one active chat model available for users.
+ * one active chat model available for users, in strict ChatGPT -> Gemini -> Claude -> Grok order.
  */
 export function getVisibleProviderFamilies(
   chatModels: AIModelRecord[],
@@ -206,9 +245,51 @@ export function getVisibleProviderFamilies(
   });
 }
 
+export const AUTO_MODEL_OPTION_ID = '__auto__';
+
+/**
+ * Picks the most economical (lowest credit cost) active & accessible model
+ * within the chosen provider family. When `requireVision` is true (e.g. user
+ * attached an image), prefers the lowest-cost model that supports vision.
+ */
+export function resolveEconomicalModelForFamily(
+  models: AIModelRecord[],
+  family: AIProviderFamilyId,
+  options?: {
+    isGuest?: boolean;
+    requireVision?: boolean;
+  }
+): AIModelRecord | null {
+  const familyModels = filterModelsByProviderFamily(models, family);
+  if (familyModels.length === 0) return null;
+
+  const accessiblePool = options?.isGuest
+    ? familyModels.filter((m) => m.minPlanTier === 0)
+    : familyModels.filter((m) => m.accessibleOnCurrentPlan !== false);
+  const basePool = accessiblePool.length > 0 ? accessiblePool : familyModels;
+
+  const capabilityPool = options?.requireVision
+    ? basePool.filter((m) => m.capabilities.includes('vision'))
+    : basePool;
+  const finalPool = capabilityPool.length > 0 ? capabilityPool : basePool;
+
+  const sortedByLowestCost = [...finalPool].sort((a, b) => {
+    const usdA = Math.max(0, a.providerInputCostPer1m) + Math.max(0, a.providerOutputCostPer1m);
+    const usdB = Math.max(0, b.providerInputCostPer1m) + Math.max(0, b.providerOutputCostPer1m);
+    if (usdA !== usdB) return usdA - usdB;
+    const costA = Math.max(0, a.creditCostPer1kTokens) + Math.max(0, a.creditCostBase);
+    const costB = Math.max(0, b.creditCostPer1kTokens) + Math.max(0, b.creditCostBase);
+    if (costA !== costB) return costA - costB;
+    if (a.minPlanTier !== b.minPlanTier) return a.minPlanTier - b.minPlanTier;
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  return sortedByLowestCost[0] || null;
+}
+
 /**
  * Picks the best default model when switching to a provider family (keeps currentModelId if
- * it already belongs to the chosen family, otherwise prefers the first plan-accessible model).
+ * it already belongs to the chosen family, otherwise prefers the lowest-credit accessible model).
  */
 export function resolveDefaultModelForFamily(
   models: AIModelRecord[],
@@ -223,46 +304,34 @@ export function resolveDefaultModelForFamily(
     if (existing) return existing;
   }
 
-  if (family === 'free') {
-    const router = familyModels.find((m) => m.id === 'mdl-or-free-router');
-    if (router) return router;
-  }
-
-  const accessible = familyModels.find((m) => m.accessibleOnCurrentPlan !== false);
-  return accessible || familyModels[0];
+  return resolveEconomicalModelForFamily(models, family) || familyModels[0];
 }
 
 /**
- * Groups the complete admin model catalog into clean provider-family sections
- * (Free Model, ChatGPT, Gemini, Claude) plus a Media & Studio section for image/video models.
+ * Groups the complete admin model catalog into 6 distinct sections:
+ * ChatGPT, Gemini, Claude, Grok, Image Models, and Video Models.
+ * Any chat model that also supports image or video generation is automatically
+ * cross-listed in the Image Models or Video Models section as well.
  */
 export function groupModelsForAdminCatalog(models: AIModelRecord[]): AdminModelGroupSection[] {
   const buckets: Record<AdminModelGroupId, AIModelRecord[]> = {
-    free: [],
     chatgpt: [],
     gemini: [],
     claude: [],
-    media: [],
+    grok: [],
+    image: [],
+    video: [],
   };
 
   for (const model of models) {
-    const family = classifyModelProviderFamily(model);
-    if (family) {
-      buckets[family].push(model);
-    } else {
-      buckets.media.push(model);
+    const groupIds = getModelAdminGroupIds(model);
+    for (const groupId of groupIds) {
+      buckets[groupId].push(model);
     }
   }
 
-  // Pin Free Models Router at top of the Free Model group for admin clarity
-  buckets.free.sort((a, b) => {
-    if (a.id === 'mdl-or-free-router') return -1;
-    if (b.id === 'mdl-or-free-router') return 1;
-    return a.displayName.localeCompare(b.displayName);
-  });
-
   const sections: AdminModelGroupSection[] = AI_PROVIDER_FAMILIES.map((family) => {
-    const list = buckets[family.id];
+    const list = sortFamilyModels(buckets[family.id]);
     return {
       id: family.id,
       label: family.label,
@@ -274,17 +343,27 @@ export function groupModelsForAdminCatalog(models: AIModelRecord[]): AdminModelG
     };
   });
 
-  if (buckets.media.length > 0) {
-    sections.push({
-      id: 'media',
-      label: 'Image & Video Studio',
-      subtitle: 'Visual generation models',
-      isChatProviderFamily: false,
-      models: buckets.media,
-      activeCount: buckets.media.filter((m) => m.isActive).length,
-      totalCount: buckets.media.length,
-    });
-  }
+  const imageList = sortFamilyModels(buckets.image);
+  sections.push({
+    id: 'image',
+    label: 'Image Models',
+    subtitle: 'GPT Image, Gemini Nano Banana & image-capable models',
+    isChatProviderFamily: false,
+    models: imageList,
+    activeCount: imageList.filter((m) => m.isActive).length,
+    totalCount: imageList.length,
+  });
+
+  const videoList = sortFamilyModels(buckets.video);
+  sections.push({
+    id: 'video',
+    label: 'Video Models',
+    subtitle: 'Gemini Omni Video & video-capable generation models',
+    isChatProviderFamily: false,
+    models: videoList,
+    activeCount: videoList.filter((m) => m.isActive).length,
+    totalCount: videoList.length,
+  });
 
   return sections;
 }

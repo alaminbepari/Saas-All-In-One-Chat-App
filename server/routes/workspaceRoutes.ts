@@ -2,14 +2,17 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
+  DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT,
   GUEST_FREE_CHAT_LIMIT,
-  calculateRequestCredits,
+  MEDIA_RETAIL_MULTIPLIER,
+  calculateOpenRouterCredits,
+  calculatePlanEffectivePricing,
   canAccessModel,
   checkDailyRequestQuota,
-  estimateProviderCostUsd,
   estimateTokenCount,
   evaluateGuestChatQuota,
   isGuestEligibleModel,
+  trimConversationHistoryForCost,
   validateAttachmentLimits,
   validateStudioModelAvailability,
   verifySslCommerzValidationPayload,
@@ -37,12 +40,14 @@ import {
   db,
   getAutomatedGatewayConfig,
   getManualPaymentConfig,
+  getPromoCampaignConfig,
   getRuntimeConfig,
   getSystemSettings,
 } from '../db';
 import {
   buildModeSystemInstruction,
   enhanceVideoPromptWithGemini,
+  enhanceVideoPromptWithOpenRouter,
   isProviderEnvConfigured,
   routeImageGeneration,
   routeStreamingCompletion,
@@ -180,8 +185,16 @@ workspaceRouter.get('/public/catalog', (_req, res) => {
       supportEmail: settings.supportEmail || 'support@sostaai.com',
     },
     runtimeConfig: publicRuntimeConfig,
+    bdtRate: getManualPaymentConfig().bdtRate,
   });
 });
+
+function isProviderActiveBySlug(slug: string): boolean {
+  const row = db
+    .prepare('SELECT is_active FROM ai_providers WHERE slug = ?')
+    .get(slug) as { is_active: number } | undefined;
+  return Boolean(row?.is_active);
+}
 
 function enforceMaintenanceGate(
   req: import('express').Request,
@@ -214,8 +227,14 @@ function composeSystemInstruction(
   isVoiceMode = false
 ): string {
   const base = buildModeSystemInstruction(mode, modeOptions, isVoiceMode);
+  const concisenessDirective =
+    'Respond clearly and directly without filler, unnecessary preamble, or repetition unless the user explicitly asks for an in-depth breakdown.';
   const globalPrompt = getRuntimeConfig().globalSystemPrompt;
-  return globalPrompt ? `${base}\n\nGlobal platform instructions:\n${globalPrompt}` : base;
+  const parts = [base, concisenessDirective];
+  if (globalPrompt) {
+    parts.push(`Global platform instructions:\n${globalPrompt}`);
+  }
+  return parts.join('\n\n');
 }
 
 // Guest Trial Chat Helpers (Server-enforced 5 free chats before login/signup; chat-only mode)
@@ -327,7 +346,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   }
 
   const requestedModelId = parsed.data.modelId?.trim();
-  const fallbackModelId = runtime.defaultNewUserModelId || 'mdl-or-free-router';
+  const fallbackModelId = runtime.defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const loadModelForGuest = (id: string) =>
     db
@@ -376,7 +395,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
          FROM ai_models m
          JOIN ai_providers p ON p.id = m.provider_id
          WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0
-         ORDER BY CASE WHEN m.id = 'mdl-or-free-router' THEN 0 ELSE 1 END, m.display_name ASC`
+         ORDER BY CASE WHEN m.id = 'mdl-or-gpt6-luna' THEN 0 ELSE 1 END, m.display_name ASC`
       )
       .all() as Array<Record<string, unknown>>;
     modelRow = freeChatRows.find((r) => {
@@ -419,15 +438,18 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     parsed.data.modeOptions,
     Boolean(parsed.data.isVoiceMode)
   );
-  const historyMessages = (parsed.data.history ?? []).slice(-10).map((m) => ({
+  const historyMessages = (parsed.data.history ?? []).map((m) => ({
     role: m.role,
     content: m.content,
     attachments: [] as AttachmentPayload[],
   }));
-  const routerMessages = [
-    ...historyMessages,
-    { role: 'user' as const, content: parsed.data.content, attachments: [] as AttachmentPayload[] },
-  ];
+  const routerMessages = trimConversationHistoryForCost(
+    [
+      ...historyMessages,
+      { role: 'user' as const, content: parsed.data.content, attachments: [] as AttachmentPayload[] },
+    ],
+    { maxMessages: 6 }
+  );
 
   sendEvent('meta', {
     modelId: model.id,
@@ -444,7 +466,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       modelKey: model.modelKey,
       messages: routerMessages,
       systemInstruction,
-      maxOutputTokens: Math.min(2048, model.maxOutputTokens),
+      maxOutputTokens: Math.min(1024, model.maxOutputTokens),
       maxRetries: Number(modelRow.max_retries ?? 2),
       signal: abortController.signal,
       onChunk: (delta) => {
@@ -620,7 +642,7 @@ workspaceRouter.post('/conversations', requireAuth, (req, res) => {
   const nowIso = new Date().toISOString();
   const id = 'conv-' + crypto.randomUUID();
   const title = parsed.data.title?.trim() || 'New Conversation';
-  const modelId = parsed.data.modelId || req.authUser!.default_model_id || 'mdl-or-free-router';
+  const modelId = parsed.data.modelId || req.authUser!.default_model_id || 'mdl-or-gpt6-luna';
   const projectId = parsed.data.projectId ?? null;
   if (projectId) {
     const ownedProject = db
@@ -940,7 +962,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     }
   }
 
-  const minRequiredCredits = Math.max(1, Math.ceil(model.creditCostBase));
+  const minRequiredCredits = 1;
   const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
   const reservationKey = `reserve:${idempotencyKey}`;
   const reservation = deductCreditsAtomic({
@@ -1032,16 +1054,19 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     );
   }
 
-  // Build context history (last 20 messages)
+  // Build cost-optimized context history (last 8 messages, older context condensed)
   const historyRows = db
     .prepare('SELECT role, content, attachments_json FROM messages WHERE conversation_id = ? ORDER BY created_at ASC')
     .all(conversationId) as Array<{ role: 'user' | 'assistant' | 'system'; content: string; attachments_json: string }>;
 
-  const routerMessages = historyRows.slice(-20).map((m) => ({
-    role: m.role,
-    content: m.content,
-    attachments: JSON.parse(m.attachments_json || '[]') as AttachmentPayload[],
-  }));
+  const routerMessages = trimConversationHistoryForCost(
+    historyRows.map((m) => ({
+      role: m.role,
+      content: m.content,
+      attachments: JSON.parse(m.attachments_json || '[]') as AttachmentPayload[],
+    })),
+    { maxMessages: 8 }
+  );
 
   // Set up SSE headers
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1088,18 +1113,18 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     });
 
     const latencyMs = Date.now() - startedAt;
-    const creditsUsed = calculateRequestCredits({
-      creditCostBase: model.creditCostBase,
-      creditCostPer1kTokens: model.creditCostPer1kTokens,
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
-    });
-    const estimatedCostUsd = estimateProviderCostUsd({
+    const profitMarginPercent =
+      runtimeCfg.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT;
+    const billing = calculateOpenRouterCredits({
+      actualCostUsd: result.providerCostUsd,
       providerInputCostPer1m: model.providerInputCostPer1m,
       providerOutputCostPer1m: model.providerOutputCostPer1m,
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
+      profitMarginPercent,
     });
+    const creditsUsed = billing.creditsUsed;
+    const estimatedCostUsd = billing.providerCostUsd;
 
     const extraCredits = Math.max(0, creditsUsed - minRequiredCredits);
     let finalBalance = reservation.balanceAfter;
@@ -1255,6 +1280,13 @@ workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (r
     return;
   }
 
+  if (!isProviderActiveBySlug('google')) {
+    res.status(503).json({
+      error: 'Voice transcription is paused while the Google Gemini provider is disabled.',
+    });
+    return;
+  }
+
   const normalizedMime = normalizeAudioMimeType(parsed.data.mimeType);
 
   try {
@@ -1300,6 +1332,13 @@ workspaceRouter.post('/voice/speak', optionalAuth, voiceRateLimit, async (req, r
   const cleanText = stripMarkdownForSpeech(parsed.data.text).slice(0, 1800);
   if (!cleanText) {
     res.status(400).json({ error: 'No speakable text provided.' });
+    return;
+  }
+
+  if (!isProviderActiveBySlug('google')) {
+    res.status(503).json({
+      error: 'Voice speech output is paused while the Google Gemini provider is disabled.',
+    });
     return;
   }
 
@@ -1465,7 +1504,15 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
-  const costCredits = Math.max(1, Math.ceil(model.creditCostBase));
+  const estimatedImageBilling = calculateOpenRouterCredits({
+    providerInputCostPer1m: 0,
+    providerOutputCostPer1m: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04,
+    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
+  });
+  const costCredits = estimatedImageBilling.creditsUsed;
   const startedAt = Date.now();
   const idempotencyKey = parsed.data.idempotencyKey || `img:${crypto.randomUUID()}`;
 
@@ -1478,7 +1525,7 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
   });
   if (!deduction.ok) {
     res.status(402).json({
-      error: `Insufficient credits. Image generation requires ${costCredits} credits (${userRow.credits_balance} available).`,
+      error: `Insufficient credits. Image generation requires ${costCredits.toLocaleString()} credits (${userRow.credits_balance.toLocaleString()} available).`,
     });
     return;
   }
@@ -1494,6 +1541,45 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       referenceImage: parsed.data.referenceImage,
       useGoogleSearch: parsed.data.useGoogleSearch,
     });
+
+    const finalImageBilling = calculateOpenRouterCredits({
+      actualCostUsd: generated.providerCostUsd,
+      providerInputCostPer1m: 0,
+      providerOutputCostPer1m: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04,
+      retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
+    });
+    let finalCreditsUsed = costCredits;
+    let finalBalance = deduction.balanceAfter;
+    if (generated.providerCostUsd && finalImageBilling.creditsUsed !== costCredits) {
+      const diff = finalImageBilling.creditsUsed - costCredits;
+      if (diff > 0) {
+        const extra = deductCreditsAtomic({
+          userId,
+          amount: diff,
+          description: `Image Generation reconciliation (${model.displayName})`,
+          idempotencyKey: `img-extra:${idempotencyKey}`,
+        });
+        if (extra.ok) {
+          finalCreditsUsed = finalImageBilling.creditsUsed;
+          finalBalance = extra.balanceAfter;
+        }
+      } else if (diff < 0) {
+        const refunded = adjustCreditsAtomic({
+          userId,
+          delta: Math.abs(diff),
+          type: 'refund',
+          description: `Image Generation price adjustment (${model.displayName})`,
+          idempotencyKey: `img-adj:${idempotencyKey}`,
+        });
+        if (refunded.ok) {
+          finalCreditsUsed = finalImageBilling.creditsUsed;
+          finalBalance = refunded.balanceAfter;
+        }
+      }
+    }
 
     const latencyMs = Date.now() - startedAt;
     const nowIso = new Date().toISOString();
@@ -1518,7 +1604,7 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       parsed.data.imageSize ?? null,
       mimeType,
       generated.imageDataUrl,
-      costCredits,
+      finalCreditsUsed,
       nowIso
     );
     // Keep latest 40 images per user
@@ -1541,8 +1627,8 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       model.id,
       model.providerSlug,
       estimateTokenCount(parsed.data.prompt),
-      costCredits,
-      model.providerOutputCostPer1m,
+      finalCreditsUsed,
+      finalImageBilling.providerCostUsd,
       latencyMs,
       idempotencyKey,
       nowIso
@@ -1554,8 +1640,8 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       modelName: model.displayName,
       imageDataUrl: generated.imageDataUrl,
       revisedPrompt: generated.revisedPrompt,
-      creditsUsed: costCredits,
-      creditsBalance: deduction.balanceAfter,
+      creditsUsed: finalCreditsUsed,
+      creditsBalance: finalBalance,
       latencyMs,
     });
   } catch (err) {
@@ -1611,7 +1697,9 @@ workspaceRouter.post('/videos/enhance-prompt', requireAuth, aiRateLimit, async (
   }
 
   try {
-    const result = await enhanceVideoPromptWithGemini(parsed.data);
+    const result = isProviderActiveBySlug('google')
+      ? await enhanceVideoPromptWithGemini(parsed.data)
+      : await enhanceVideoPromptWithOpenRouter(parsed.data);
     res.json(result);
   } catch (err) {
     res.status(502).json({
@@ -1708,7 +1796,15 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
-  const costCredits = Math.max(1, Math.ceil(model.creditCostBase));
+  const estimatedVideoBilling = calculateOpenRouterCredits({
+    providerInputCostPer1m: 0,
+    providerOutputCostPer1m: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.25,
+    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
+  });
+  const costCredits = estimatedVideoBilling.creditsUsed;
   const startedAt = Date.now();
   const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
 
@@ -1721,7 +1817,7 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
   });
   if (!deduction.ok) {
     res.status(402).json({
-      error: `Insufficient credits. Video generation requires ${costCredits} credits (${userRow.credits_balance} available).`,
+      error: `Insufficient credits. Video generation requires ${costCredits.toLocaleString()} credits (${userRow.credits_balance.toLocaleString()} available).`,
     });
     return;
   }
@@ -1736,6 +1832,7 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
   try {
     const generated = await routeVideoGeneration({
       providerSlug: model.providerSlug,
+      baseUrl: String(modelRow.base_url || ''),
       modelKey: model.modelKey,
       prompt: parsed.data.prompt,
       aspectRatio: parsed.data.aspectRatio,
@@ -1756,6 +1853,45 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
         idempotencyKey: `refund:${idempotencyKey}`,
       });
       return;
+    }
+
+    const finalVideoBilling = calculateOpenRouterCredits({
+      actualCostUsd: generated.providerCostUsd,
+      providerInputCostPer1m: 0,
+      providerOutputCostPer1m: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.25,
+      retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
+    });
+    let finalCreditsUsed = costCredits;
+    let finalBalance = deduction.balanceAfter;
+    if (generated.providerCostUsd && finalVideoBilling.creditsUsed !== costCredits) {
+      const diff = finalVideoBilling.creditsUsed - costCredits;
+      if (diff > 0) {
+        const extra = deductCreditsAtomic({
+          userId,
+          amount: diff,
+          description: `Video Generation reconciliation (${model.displayName})`,
+          idempotencyKey: `vid-extra:${idempotencyKey}`,
+        });
+        if (extra.ok) {
+          finalCreditsUsed = finalVideoBilling.creditsUsed;
+          finalBalance = extra.balanceAfter;
+        }
+      } else if (diff < 0) {
+        const refunded = adjustCreditsAtomic({
+          userId,
+          delta: Math.abs(diff),
+          type: 'refund',
+          description: `Video Generation price adjustment (${model.displayName})`,
+          idempotencyKey: `vid-adj:${idempotencyKey}`,
+        });
+        if (refunded.ok) {
+          finalCreditsUsed = finalVideoBilling.creditsUsed;
+          finalBalance = refunded.balanceAfter;
+        }
+      }
     }
 
     const latencyMs = Date.now() - startedAt;
@@ -1780,7 +1916,7 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       generated.interactionId || null,
       generated.mimeType,
       generated.videoDataUrl,
-      costCredits,
+      finalCreditsUsed,
       nowIso
     );
     // Keep latest 20 videos per user to preserve storage budget
@@ -1803,8 +1939,8 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       model.id,
       model.providerSlug,
       estimateTokenCount(parsed.data.prompt),
-      costCredits,
-      model.providerOutputCostPer1m,
+      finalCreditsUsed,
+      finalVideoBilling.providerCostUsd,
       latencyMs,
       idempotencyKey,
       nowIso
@@ -1818,8 +1954,8 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       videoDataUrl: generated.videoDataUrl,
       mimeType: generated.mimeType,
       interactionId: generated.interactionId,
-      creditsUsed: costCredits,
-      creditsBalance: deduction.balanceAfter,
+      creditsUsed: finalCreditsUsed,
+      creditsBalance: finalBalance,
       latencyMs,
     });
   } catch (err) {
@@ -2091,6 +2227,7 @@ workspaceRouter.get('/billing', requireAuth, (req, res) => {
       getAutomatedGatewayConfig()
     ),
     manualPayment: getManualPaymentConfig(),
+    promoCampaign: getPromoCampaignConfig(),
     subscription: activeSub
       ? {
           id: String(activeSub.id),
@@ -2184,9 +2321,13 @@ workspaceRouter.post(
       return;
     }
     const plan = mapPlanRow(planRow);
-
+    const pricing = calculatePlanEffectivePricing(plan, getPromoCampaignConfig());
     const amountUsd =
-      billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+      billingCycle === 'yearly' ? pricing.yearlyEffectiveUsd : pricing.monthlyEffectiveUsd;
+    const originalAmountUsd =
+      billingCycle === 'yearly' ? pricing.yearlyOriginalUsd : pricing.monthlyOriginalUsd;
+    const discountPercent =
+      billingCycle === 'yearly' ? pricing.yearlyDiscountPercent : pricing.monthlyDiscountPercent;
     if (amountUsd <= 0) {
       res.status(400).json({ error: 'Free plans do not require manual payment.' });
       return;
@@ -2236,6 +2377,13 @@ workspaceRouter.post(
       bdtRate: cfg.bdtRate,
       receiverNumber,
       accountType,
+      ...(discountPercent > 0
+        ? {
+            originalAmountUsd,
+            discountPercent,
+            ...(pricing.campaignTitle ? { promoTitle: pricing.campaignTitle } : {}),
+          }
+        : {}),
       ...(cleanNote ? { note: cleanNote } : {}),
     };
 
@@ -2300,8 +2448,11 @@ workspaceRouter.post('/payments/checkout', requireAuth, async (req, res) => {
   const plan = mapPlanRow(planRow);
 
   // Downgrading to free plan ($0) does not require payment gateway
+  const checkoutPricing = calculatePlanEffectivePricing(plan, getPromoCampaignConfig());
   const amountUsd =
-    parsed.data.billingCycle === 'yearly' ? plan.yearlyPriceUsd : plan.monthlyPriceUsd;
+    parsed.data.billingCycle === 'yearly'
+      ? checkoutPricing.yearlyEffectiveUsd
+      : checkoutPricing.monthlyEffectiveUsd;
   if (amountUsd <= 0) {
     const nowIso = new Date().toISOString();
     db.prepare(

@@ -134,6 +134,15 @@ export function parseManualPaymentMetadata(rawJson: unknown): ManualPaymentMeta 
     adminNote: typeof obj.adminNote === 'string' ? obj.adminNote : undefined,
     reviewedBy: typeof obj.reviewedBy === 'string' ? obj.reviewedBy : undefined,
     reviewedAt: typeof obj.reviewedAt === 'string' ? obj.reviewedAt : undefined,
+    originalAmountUsd:
+      typeof obj.originalAmountUsd === 'number' && Number.isFinite(obj.originalAmountUsd)
+        ? obj.originalAmountUsd
+        : undefined,
+    discountPercent:
+      typeof obj.discountPercent === 'number' && Number.isFinite(obj.discountPercent)
+        ? obj.discountPercent
+        : undefined,
+    promoTitle: typeof obj.promoTitle === 'string' ? obj.promoTitle : undefined,
   };
 }
 

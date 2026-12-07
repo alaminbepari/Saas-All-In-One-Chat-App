@@ -14,6 +14,12 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         useCredentials: true,
         includeAssets: [
+          'favicon.ico',
+          'favicon-16x16.png',
+          'favicon-32x32.png',
+          'sostaai-mark.png',
+          'sostaai-logo.png',
+          'sostaai-logo.jpg',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -24,7 +30,7 @@ export default defineConfig(() => {
           name: 'SostaAI',
           short_name: 'SostaAI',
           description:
-            'One Workspace. Multiple AI Models. Multi-model AI workspace with streaming chat, AI writing, coding, image & video studios.',
+            'SostaAI — Affordable all-in-one AI workspace for multi-model chat, writing, coding, Image Studio, and Video Studio.',
           lang: 'en',
           dir: 'ltr',
           theme_color: '#ffffff',
@@ -99,6 +105,10 @@ export default defineConfig(() => {
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/(firestore|identitytoolkit|securetoken|www)\.googleapis\.com\/.*/i,
               handler: 'NetworkOnly',
             },
             {

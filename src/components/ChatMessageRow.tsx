@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { motion } from 'motion/react';
 import { Check, Copy, FileText, Image as ImageIcon, Pencil, RefreshCw } from 'lucide-react';
+import { formatPostOutputUsageLabel } from '../../shared/billingLogic';
 import type { ChatMessage } from '../../shared/types';
 import { messageItemVariants } from '../lib/motionConfig';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -37,6 +38,13 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onRegenerate,
 }: ChatMessageRowProps) {
   const isUser = msg.role === 'user';
+  const usageSummary = isUser
+    ? null
+    : formatPostOutputUsageLabel({
+        creditsUsed: msg.creditsCharged,
+        inputTokens: msg.inputTokens,
+        outputTokens: msg.outputTokens,
+      });
 
   return (
     <motion.article
@@ -133,7 +141,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             <MarkdownRenderer content={msg.content} />
           </div>
 
-          <div className="mt-2 flex items-center gap-1 text-[#737373] dark:text-[#9A9A9A]">
+          <div className="mt-2 flex flex-wrap items-center gap-1 text-[#737373] dark:text-[#9A9A9A]">
             <button
               type="button"
               onClick={() => onCopy(msg)}
@@ -156,6 +164,16 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
+            )}
+
+            {usageSummary && (
+              <span
+                data-testid="message-usage-meta"
+                title={usageSummary.tooltip}
+                className="ml-1.5 inline-flex items-center text-[11.5px] font-mono tabular-nums text-[#8E8E93] dark:text-[#8E8E93] select-none"
+              >
+                {usageSummary.compact}
+              </span>
             )}
           </div>
         </>

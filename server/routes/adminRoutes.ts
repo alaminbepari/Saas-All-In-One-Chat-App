@@ -5,16 +5,19 @@ import {
   db,
   getAutomatedGatewayConfig,
   getManualPaymentConfig,
+  getPromoCampaignConfig,
   getProviderFamilyVisibility,
   getRuntimeConfig,
   getSystemSettings,
   logAdminActivity,
   saveAutomatedGatewayConfig,
   saveManualPaymentConfig,
+  savePromoCampaignConfig,
   saveProviderFamilyVisibility,
 } from '../db';
 import {
-  classifyModelProviderFamily,
+  getModelAdminGroupIds,
+  isAdminModelGroupId,
   isProviderFamilyId,
 } from '../../shared/providerFamilies';
 import { isProviderEnvConfigured, resolveProviderApiKey } from '../aiRouter';
@@ -36,6 +39,7 @@ import {
   getNextCycleDate,
   isAllowedProviderBaseUrl,
   normalizeAdminPortalPath,
+  parsePromoCampaign,
 } from '../../shared/billingLogic';
 import {
   parseManualPaymentMetadata,
@@ -413,9 +417,11 @@ adminRouter.get('/users/:id/usage', (req, res) => {
 
 // 3. AI Providers (Environment-based server credentials only — no UI secret inputs)
 adminRouter.get('/providers', (_req, res) => {
-  const rows = db.prepare('SELECT * FROM ai_providers ORDER BY name ASC').all() as Array<
-    Record<string, unknown>
-  >;
+  const rows = db
+    .prepare(
+      "SELECT * FROM ai_providers WHERE slug IN ('openrouter', 'google', 'openai') ORDER BY name ASC"
+    )
+    .all() as Array<Record<string, unknown>>;
   res.json({
     providers: rows.map((p) => ({
       id: String(p.id),
@@ -521,14 +527,6 @@ const PROVIDER_HEALTH_PROBES: Record<
   }),
   openrouter: (key) => ({
     url: 'https://openrouter.ai/api/v1/auth/key',
-    headers: { Authorization: `Bearer ${key}` },
-  }),
-  anthropic: (key) => ({
-    url: 'https://api.anthropic.com/v1/models',
-    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-  }),
-  deepseek: (key) => ({
-    url: 'https://api.deepseek.com/models',
     headers: { Authorization: `Bearer ${key}` },
   }),
 };
@@ -675,7 +673,7 @@ const bulkFamilyModelsToggleSchema = z.object({
 
 adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
   const familyId = String(req.params.familyId || '').trim().toLowerCase();
-  if (!isProviderFamilyId(familyId) && familyId !== 'media') {
+  if (!isAdminModelGroupId(familyId)) {
     res.status(400).json({ error: 'Invalid provider group.' });
     return;
   }
@@ -696,14 +694,14 @@ adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
 
   const targetIds: string[] = [];
   for (const r of rows) {
-    const family = classifyModelProviderFamily({
+    const groups = getModelAdminGroupIds({
       id: String(r.id),
       modelKey: String(r.model_key),
       displayName: String(r.display_name),
       providerSlug: String(r.provider_slug),
       capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
     });
-    if ((familyId === 'media' && family === null) || family === familyId) {
+    if (groups.includes(familyId)) {
       targetIds.push(String(r.id));
     }
   }
@@ -736,8 +734,8 @@ const modelPayloadSchema = z.object({
   capabilities: z
     .array(z.enum(['chat', 'writing', 'coding', 'vision', 'image', 'video', 'reasoning']))
     .min(1),
-  creditCostBase: z.number().min(0).max(500),
-  creditCostPer1kTokens: z.number().min(0).max(100),
+  creditCostBase: z.number().min(0).max(1_000_000),
+  creditCostPer1kTokens: z.number().min(0).max(100_000),
   providerInputCostPer1m: z.number().min(0).max(500),
   providerOutputCostPer1m: z.number().min(0).max(500),
   maxInputTokens: z.number().int().min(1000).max(2_000_000),
@@ -863,7 +861,7 @@ adminRouter.delete('/models/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// 5. Subscription Plans CRUD
+// 5. Subscription Plans & Offer Campaigns CRUD
 adminRouter.get('/plans', (_req, res) => {
   const rows = db
     .prepare('SELECT * FROM subscription_plans ORDER BY tier_level ASC')
@@ -887,6 +885,8 @@ adminRouter.get('/plans', (_req, res) => {
       isActive: Boolean(r.is_active),
       updatedAt: String(r.updated_at),
     })),
+    promoCampaign: getPromoCampaignConfig(),
+    bdtRate: getManualPaymentConfig().bdtRate,
   });
 });
 
@@ -896,7 +896,7 @@ const planSchema = z.object({
   targetAudience: z.string().max(140).default(''),
   monthlyPriceUsd: z.number().min(0).max(10000),
   yearlyPriceUsd: z.number().min(0).max(100000),
-  monthlyCredits: z.number().int().min(0).max(10_000_000),
+  monthlyCredits: z.number().int().min(0).max(100_000_000),
   allowedModelIds: z.array(z.string()).default(['*']),
   maxInputTokens: z.number().int().min(1000).max(2_000_000),
   maxOutputTokens: z.number().int().min(256).max(128_000),
@@ -1005,6 +1005,85 @@ adminRouter.patch('/plans/:id', (req, res) => {
   });
   res.json({ ok: true });
 });
+
+adminRouter.delete('/plans/:id', (req, res) => {
+  const planId = String(req.params.id || '').trim();
+  if (planId === 'plan-free') {
+    res.status(400).json({ error: 'The default Free plan cannot be deleted.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, name FROM subscription_plans WHERE id = ?')
+    .get(planId) as { id: string; name: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Plan not found.' });
+    return;
+  }
+  const assignedUsers = (
+    db.prepare('SELECT COUNT(*) as c FROM users WHERE plan_id = ?').get(planId) as { c: number }
+  ).c;
+  if (assignedUsers > 0) {
+    res.status(409).json({
+      error: `Cannot delete ${existing.name} while ${assignedUsers} user(s) are assigned to it. Reassign users or hide the plan instead.`,
+    });
+    return;
+  }
+  const subRefs = (
+    db.prepare('SELECT COUNT(*) as c FROM subscriptions WHERE plan_id = ?').get(planId) as { c: number }
+  ).c;
+  const payRefs = (
+    db.prepare('SELECT COUNT(*) as c FROM payments WHERE plan_id = ?').get(planId) as { c: number }
+  ).c;
+  if (subRefs > 0 || payRefs > 0) {
+    res.status(409).json({
+      error: `Cannot delete ${existing.name} because billing history references it. Uncheck "Plan visible & active" to hide it instead.`,
+    });
+    return;
+  }
+
+  db.prepare('DELETE FROM subscription_plans WHERE id = ?').run(planId);
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'delete_plan',
+    targetType: 'subscription_plan',
+    targetId: planId,
+    details: { name: existing.name },
+  });
+  res.json({ ok: true });
+});
+
+const promoCampaignSchema = z.object({
+  enabled: z.boolean(),
+  title: z.string().max(80).default('Limited-Time Offer'),
+  badgeText: z.string().max(32).default(''),
+  discountPercent: z.number().min(0).max(90),
+  appliesToCycle: z.enum(['both', 'monthly', 'yearly']).default('both'),
+  targetPlanIds: z.array(z.string().min(1).max(80)).min(1).default(['*']),
+  endsAt: z.string().nullable().optional(),
+});
+
+const handleUpdatePromoCampaign: RequestHandler = (req, res) => {
+  const parsed = promoCampaignSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid offer campaign settings.',
+    });
+    return;
+  }
+  const clean = parsePromoCampaign(parsed.data);
+  const saved = savePromoCampaignConfig(clean);
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_promo_campaign',
+    targetType: 'system_settings',
+    targetId: 'promoCampaign',
+    details: { ...saved },
+  });
+  res.json({ ok: true, promoCampaign: saved });
+};
+
+adminRouter.patch('/promo-campaign', handleUpdatePromoCampaign);
+adminRouter.post('/promo-campaign', handleUpdatePromoCampaign);
 
 // 6. Payments, Subscriptions & Usage Logs
 adminRouter.get('/financials', (_req, res) => {
@@ -1401,7 +1480,7 @@ adminRouter.get('/settings', (req, res) => {
       tagline: raw.tagline || 'One Workspace. Multiple AI Models.',
       supportEmail: raw.supportEmail || 'support@sostaai.com',
       allowRegistration: raw.allowRegistration !== 'false',
-      defaultFreeCredits: Number(raw.defaultFreeCredits || 250),
+      defaultFreeCredits: Number(raw.defaultFreeCredits || 100000),
       ...runtime,
       adminGoogleOnly: raw.adminGoogleOnly === 'true',
       adminPortalPath: getActiveAdminPortalPath(),
@@ -1440,7 +1519,7 @@ const settingsSchema = z.object({
   tagline: z.string().min(4).max(160),
   supportEmail: z.string().email(),
   allowRegistration: z.boolean(),
-  defaultFreeCredits: z.number().int().min(0).max(100000),
+  defaultFreeCredits: z.number().int().min(0).max(10_000_000),
   maintenanceMode: z.boolean(),
   maintenanceMessage: z.string().max(400).optional(),
   announcementEnabled: z.boolean().optional(),
@@ -1452,6 +1531,7 @@ const settingsSchema = z.object({
   videoStudioEnabled: z.boolean().optional(),
   fileUploadEnabled: z.boolean().optional(),
   defaultNewUserModelId: z.string().min(1).max(120).optional(),
+  openrouterProfitMarginPercent: z.number().min(0).max(85).optional(),
   globalSystemPrompt: z.string().max(2000).optional(),
   adminGoogleOnly: z.boolean().optional(),
   adminPortalPath: z.string().min(4).max(48).optional(),
@@ -1515,6 +1595,13 @@ adminRouter.patch('/settings', (req, res) => {
     }
     if (d.defaultNewUserModelId !== undefined) {
       upsert.run('defaultNewUserModelId', d.defaultNewUserModelId.trim(), nowIso);
+    }
+    if (typeof d.openrouterProfitMarginPercent === 'number') {
+      upsert.run(
+        'openrouterProfitMarginPercent',
+        String(Math.max(0, Math.min(85, Math.round(d.openrouterProfitMarginPercent * 10) / 10))),
+        nowIso
+      );
     }
     if (d.globalSystemPrompt !== undefined) {
       upsert.run('globalSystemPrompt', d.globalSystemPrompt.trim(), nowIso);
