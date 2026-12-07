@@ -242,6 +242,7 @@ export interface RuntimeConfigMap {
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
   openrouterProfitMarginPercent?: number;
+  smartBrainMode?: 'same_family' | 'cross_provider' | 'off';
   providerFamilyVisibility?: Record<'chatgpt' | 'gemini' | 'claude' | 'grok', boolean>;
   promoCampaign?: PromoCampaignConfig;
 }

@@ -1532,6 +1532,7 @@ const settingsSchema = z.object({
   fileUploadEnabled: z.boolean().optional(),
   defaultNewUserModelId: z.string().min(1).max(120).optional(),
   openrouterProfitMarginPercent: z.number().min(0).max(85).optional(),
+  smartBrainMode: z.enum(['same_family', 'cross_provider', 'off']).optional(),
   globalSystemPrompt: z.string().max(2000).optional(),
   adminGoogleOnly: z.boolean().optional(),
   adminPortalPath: z.string().min(4).max(48).optional(),
@@ -1602,6 +1603,9 @@ adminRouter.patch('/settings', (req, res) => {
         String(Math.max(0, Math.min(85, Math.round(d.openrouterProfitMarginPercent * 10) / 10))),
         nowIso
       );
+    }
+    if (d.smartBrainMode !== undefined) {
+      upsert.run('smartBrainMode', d.smartBrainMode, nowIso);
     }
     if (d.globalSystemPrompt !== undefined) {
       upsert.run('globalSystemPrompt', d.globalSystemPrompt.trim(), nowIso);

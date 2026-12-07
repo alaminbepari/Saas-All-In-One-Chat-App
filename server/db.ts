@@ -18,6 +18,7 @@ import {
   parseProviderFamilyVisibility,
   type ProviderFamilyVisibilityMap,
 } from '../shared/providerFamilies';
+import { parseSmartBrainRoutingMode } from '../shared/smartBrain';
 import { isProviderEnvConfigured } from './aiRouter';
 
 const dbPath = path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/zelora.db');
@@ -1835,6 +1836,30 @@ function seedInitialCatalog(): void {
     applyPlansTx();
   }
 
+  // One-time migration: Align image model fallback unit USD costs with live OpenRouter per-image pricing
+  // so 1.5x media billing never under-reserves credits on 1K/2K/4K generations
+  const imageCostSynced = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'imageFallbackCostSyncV1'")
+    .get() as { value: string } | undefined;
+
+  if (!imageCostSynced) {
+    const updateImgCost = db.prepare(
+      'UPDATE ai_models SET provider_input_cost_per_1m = ?, provider_output_cost_per_1m = ?, updated_at = ? WHERE id = ?'
+    );
+    const imgCostTx = db.transaction(() => {
+      updateImgCost.run(0.04, 0.04, now, 'mdl-or-nano-banana-2-lite'); // ~$0.039/1K
+      updateImgCost.run(0.07, 0.07, now, 'mdl-or-nano-banana-2'); // ~$0.067/1K
+      updateImgCost.run(0.04, 0.04, now, 'mdl-or-nano-banana-21'); // ~$0.039/1K
+      updateImgCost.run(0.05, 0.05, now, 'mdl-or-gpt5-image'); // ~$0.042/medium
+      updateImgCost.run(0.14, 0.14, now, 'mdl-or-nano-banana-pro'); // ~$0.134/1K (4K scaled 1.8x)
+      updateImgCost.run(0.04, 0.04, now, 'mdl-or-gpt54-image-2'); // ~$0.032/medium
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('imageFallbackCostSyncV1', 'true', now);
+    });
+    imgCostTx();
+  }
+
   // Ensure users whose default_model_id pointed to a paused/removed model fall back cleanly to GPT-6 Luna
   db.prepare(
     `UPDATE users SET default_model_id = 'mdl-or-gpt6-luna'
@@ -1965,6 +1990,7 @@ export function getRuntimeConfig() {
     openrouterProfitMarginPercent: clampProfitMarginPercent(
       raw.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
     ),
+    smartBrainMode: parseSmartBrainRoutingMode(raw.smartBrainMode),
     globalSystemPrompt: raw.globalSystemPrompt?.trim() || '',
     providerFamilyVisibility: parseProviderFamilyVisibility(raw.providerFamilyVisibility),
     promoCampaign: getPromoCampaignConfig(),

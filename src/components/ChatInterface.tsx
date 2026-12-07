@@ -987,6 +987,7 @@ export function ChatInterface({
         {
           content: opts.content,
           modelId: activeModel?.id,
+          autoMode: isAutoModelMode,
           mode: mode === 'writing' || mode === 'coding' ? mode : 'chat',
           isVoiceMode: opts.isVoiceMode,
           history: opts.regenerate ? historySnapshot.slice(0, -1) : historySnapshot,
@@ -1172,6 +1173,7 @@ export function ChatInterface({
           conversationId: conversation?.id,
           projectId: conversation ? undefined : activeProjectId,
           modelId: activeModel.id,
+          autoMode: isAutoModelMode,
           mode,
           content: opts.content,
           modeOptions: getModeOptions(),

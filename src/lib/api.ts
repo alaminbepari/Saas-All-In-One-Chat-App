@@ -933,6 +933,7 @@ export async function streamChatRequest(
     modelId: string;
     mode: WorkspaceMode;
     content: string;
+    autoMode?: boolean;
     modeOptions?: Record<string, string>;
     attachments?: AttachmentPayload[];
     idempotencyKey?: string;
@@ -1064,6 +1065,7 @@ export async function streamGuestChatRequest(
   payload: {
     content: string;
     modelId?: string;
+    autoMode?: boolean;
     mode: 'chat' | 'writing' | 'coding';
     modeOptions?: Record<string, string>;
     isVoiceMode?: boolean;

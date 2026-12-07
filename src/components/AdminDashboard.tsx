@@ -4364,6 +4364,39 @@ export function AdminDashboard({
                       })()}
                     </div>
                     <div>
+                      <label htmlFor="sys-smart-brain" className="block text-xs mb-1 text-slate-500">
+                        AI Smart Brain (Cost Optimizer)
+                      </label>
+                      <CustomSelectDropdown
+                        id="sys-smart-brain"
+                        ariaLabel="AI Smart Brain Cost Optimizer Mode"
+                        value={settings.smartBrainMode ?? 'same_family'}
+                        onChange={(val) =>
+                          setSettings({
+                            ...settings,
+                            smartBrainMode: val as 'same_family' | 'cross_provider' | 'off',
+                          })
+                        }
+                        options={[
+                          {
+                            value: 'same_family',
+                            label: 'Same-Family Smart Brain (Recommended)',
+                          },
+                          {
+                            value: 'cross_provider',
+                            label: 'Cross-Provider Ultra-Saver (Max Savings)',
+                          },
+                          {
+                            value: 'off',
+                            label: 'Off (Standard Fixed Limits)',
+                          },
+                        ]}
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        Zero extra API calls: auto-scales output tokens, history window, repeat cache ($0), and Auto-mode model complexity.
+                      </p>
+                    </div>
+                    <div>
                       <label htmlFor="sys-default-model" className="block text-xs mb-1 text-slate-500">
                         Default Model for New Users
                       </label>

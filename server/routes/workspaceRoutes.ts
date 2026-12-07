@@ -36,6 +36,8 @@ import {
   validateTrxId,
 } from '../../shared/manualPaymentLogic';
 import { isModelVisibleForFamilySettings } from '../../shared/providerFamilies';
+import { runSmartBrainDecision } from '../../shared/smartBrain';
+import { getSmartBrainCachedReply, setSmartBrainCachedReply } from '../smartBrainCache';
 import {
   db,
   getAutomatedGatewayConfig,
@@ -295,6 +297,7 @@ workspaceRouter.get('/chat/guest-status', (req, res) => {
 const guestStreamSchema = z.object({
   content: z.string().min(1).max(20_000),
   modelId: z.string().min(1).max(120).optional(),
+  autoMode: z.boolean().optional(),
   mode: z.enum(['chat', 'writing', 'coding']).default('chat'),
   modeOptions: z.record(z.string(), z.string()).optional(),
   isVoiceMode: z.boolean().optional(),
@@ -412,7 +415,54 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     return;
   }
 
-  const model = mapModelRow(modelRow);
+  const requestedModel = mapModelRow(modelRow);
+
+  // Zero-Cost AI Smart Brain: pick economical model, dynamic output budget, history window & cache eligibility
+  let effectiveModelRow = modelRow;
+  let model = requestedModel;
+  const guestCandidateRows =
+    parsed.data.autoMode && runtime.smartBrainMode !== 'off'
+      ? (db
+          .prepare(
+            `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                    p.env_key_name, p.is_active as provider_active, p.max_retries
+             FROM ai_models m
+             JOIN ai_providers p ON p.id = m.provider_id
+             WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0`
+          )
+          .all() as Array<Record<string, unknown>>)
+      : [modelRow];
+
+  const visibleGuestCandidates = guestCandidateRows
+    .map((r) => ({ row: r, model: mapModelRow(r) }))
+    .filter(
+      (item) =>
+        isGuestEligibleModel(item.model) &&
+        isModelVisibleForFamilySettings(item.model, runtime.providerFamilyVisibility)
+    );
+
+  const guestBrain = runSmartBrainDecision({
+    requestedModel,
+    candidateModels:
+      visibleGuestCandidates.length > 0
+        ? visibleGuestCandidates.map((item) => item.model)
+        : [requestedModel],
+    isGuest: true,
+    autoMode: Boolean(parsed.data.autoMode),
+    routingMode: runtime.smartBrainMode,
+    content: parsed.data.content,
+    mode: parsed.data.mode,
+    isVoiceMode: Boolean(parsed.data.isVoiceMode),
+    historyLength: (parsed.data.history ?? []).length,
+  });
+
+  if (guestBrain.switchedModel) {
+    const matched = visibleGuestCandidates.find((c) => c.model.id === guestBrain.selectedModel.id);
+    if (matched) {
+      effectiveModelRow = matched.row;
+      model = matched.model;
+    }
+  }
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -448,7 +498,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       ...historyMessages,
       { role: 'user' as const, content: parsed.data.content, attachments: [] as AttachmentPayload[] },
     ],
-    { maxMessages: 6 }
+    { maxMessages: guestBrain.historyWindowSize }
   );
 
   sendEvent('meta', {
@@ -459,20 +509,55 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   });
 
   try {
+    const cachedGuest = guestBrain.cacheEligible
+      ? getSmartBrainCachedReply({
+          modelId: model.id,
+          mode: parsed.data.mode,
+          prompt: parsed.data.content,
+        })
+      : null;
+
+    if (cachedGuest) {
+      sendEvent('chunk', { text: cachedGuest.fullText });
+      const newUsedCount = incrementGuestChatCount(keys);
+      const updatedQuota = evaluateGuestChatQuota(newUsedCount, activeGuestLimit);
+      sendEvent('done', {
+        assistantMessageId: 'guest-msg-' + crypto.randomUUID(),
+        inputTokens: cachedGuest.inputTokens,
+        outputTokens: cachedGuest.outputTokens,
+        latencyMs: Date.now() - startedAt,
+        ...updatedQuota,
+      });
+      res.end();
+      return;
+    }
+
     const result = await routeStreamingCompletion({
       providerSlug: model.providerSlug,
-      baseUrl: String(modelRow.base_url),
-      envKeyName: String(modelRow.env_key_name),
+      baseUrl: String(effectiveModelRow.base_url),
+      envKeyName: String(effectiveModelRow.env_key_name),
       modelKey: model.modelKey,
       messages: routerMessages,
       systemInstruction,
-      maxOutputTokens: Math.min(1024, model.maxOutputTokens),
-      maxRetries: Number(modelRow.max_retries ?? 2),
+      maxOutputTokens: guestBrain.maxOutputTokens,
+      maxRetries: Number(effectiveModelRow.max_retries ?? 2),
       signal: abortController.signal,
       onChunk: (delta) => {
         sendEvent('chunk', { text: delta });
       },
     });
+
+    if (guestBrain.cacheEligible && result.fullText.trim()) {
+      setSmartBrainCachedReply({
+        modelId: model.id,
+        modelName: model.displayName,
+        mode: parsed.data.mode,
+        prompt: parsed.data.content,
+        fullText: result.fullText,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
+      });
+    }
 
     const newUsedCount = incrementGuestChatCount(keys);
     const updatedQuota = evaluateGuestChatQuota(newUsedCount, activeGuestLimit);
@@ -834,6 +919,7 @@ const streamChatSchema = z.object({
   conversationId: z.string().min(1).optional(),
   projectId: z.string().min(1).max(100).nullable().optional(),
   modelId: z.string().min(1),
+  autoMode: z.boolean().optional(),
   mode: z.enum(['chat', 'writing', 'coding', 'file']).default('chat'),
   content: z.string().min(1).max(120_000),
   modeOptions: z.record(z.string(), z.string()).optional(),
@@ -1054,10 +1140,56 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     );
   }
 
-  // Build cost-optimized context history (last 8 messages, older context condensed)
+  // Build cost-optimized context history & run Zero-Cost AI Smart Brain
   const historyRows = db
     .prepare('SELECT role, content, attachments_json FROM messages WHERE conversation_id = ? ORDER BY created_at ASC')
     .all(conversationId) as Array<{ role: 'user' | 'assistant' | 'system'; content: string; attachments_json: string }>;
+
+  const hasImageAttachment = attachments.some((a) => a.kind === 'image');
+  let effectiveModelRow = modelRow;
+  let effectiveModel = model;
+
+  const candidateModelRows =
+    parsed.data.autoMode && runtimeCfg.smartBrainMode !== 'off'
+      ? (db
+          .prepare(
+            `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                    p.env_key_name, p.is_active as provider_active, p.max_retries
+             FROM ai_models m
+             JOIN ai_providers p ON p.id = m.provider_id
+             WHERE m.is_active = 1 AND p.is_active = 1`
+          )
+          .all() as Array<Record<string, unknown>>)
+      : [modelRow];
+
+  const visibleCandidates = candidateModelRows
+    .map((r) => ({ row: r, model: mapModelRow(r, plan) }))
+    .filter((item) => isModelVisibleForFamilySettings(item.model, runtimeCfg.providerFamilyVisibility));
+
+  const brain = runSmartBrainDecision({
+    requestedModel: model,
+    candidateModels:
+      visibleCandidates.length > 0 ? visibleCandidates.map((c) => c.model) : [model],
+    plan,
+    isGuest: false,
+    autoMode: Boolean(parsed.data.autoMode),
+    routingMode: runtimeCfg.smartBrainMode,
+    content: parsed.data.content,
+    mode: parsed.data.mode,
+    hasAttachments: attachments.length > 0,
+    hasImageAttachment,
+    isVoiceMode: Boolean(parsed.data.isVoiceMode),
+    historyLength: Math.max(0, historyRows.length - 1),
+    regenerate: Boolean(parsed.data.regenerate),
+  });
+
+  if (brain.switchedModel) {
+    const matched = visibleCandidates.find((c) => c.model.id === brain.selectedModel.id);
+    if (matched) {
+      effectiveModelRow = matched.row;
+      effectiveModel = matched.model;
+    }
+  }
 
   const routerMessages = trimConversationHistoryForCost(
     historyRows.map((m) => ({
@@ -1065,7 +1197,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       content: m.content,
       attachments: JSON.parse(m.attachments_json || '[]') as AttachmentPayload[],
     })),
-    { maxMessages: 8 }
+    { maxMessages: brain.historyWindowSize }
   );
 
   // Set up SSE headers
@@ -1094,35 +1226,80 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     Boolean(parsed.data.isVoiceMode)
   );
 
-  sendEvent('meta', { conversationId, userMessageId, modelId: model.id, modelName: model.displayName });
+  sendEvent('meta', {
+    conversationId,
+    userMessageId,
+    modelId: effectiveModel.id,
+    modelName: effectiveModel.displayName,
+  });
 
   try {
-    const result = await routeStreamingCompletion({
-      providerSlug: model.providerSlug,
-      baseUrl: String(modelRow.base_url),
-      envKeyName: String(modelRow.env_key_name),
-      modelKey: model.modelKey,
-      messages: routerMessages,
-      systemInstruction,
-      maxOutputTokens: Math.min(plan.maxOutputTokens, model.maxOutputTokens),
-      maxRetries: Number(modelRow.max_retries ?? 2),
-      signal: abortController.signal,
-      onChunk: (delta) => {
-        sendEvent('chunk', { text: delta });
-      },
-    });
+    const cachedReply = brain.cacheEligible
+      ? getSmartBrainCachedReply({
+          modelId: effectiveModel.id,
+          mode: parsed.data.mode,
+          prompt: parsed.data.content,
+        })
+      : null;
+
+    let result: {
+      fullText: string;
+      inputTokens: number;
+      outputTokens: number;
+      providerCostUsd?: number;
+    };
+    let servedFromCache = false;
+
+    if (cachedReply) {
+      servedFromCache = true;
+      sendEvent('chunk', { text: cachedReply.fullText });
+      result = {
+        fullText: cachedReply.fullText,
+        inputTokens: cachedReply.inputTokens,
+        outputTokens: cachedReply.outputTokens,
+        providerCostUsd: 0,
+      };
+    } else {
+      result = await routeStreamingCompletion({
+        providerSlug: effectiveModel.providerSlug,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        modelKey: effectiveModel.modelKey,
+        messages: routerMessages,
+        systemInstruction,
+        maxOutputTokens: brain.maxOutputTokens,
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        signal: abortController.signal,
+        onChunk: (delta) => {
+          sendEvent('chunk', { text: delta });
+        },
+      });
+      if (brain.cacheEligible && result.fullText.trim()) {
+        setSmartBrainCachedReply({
+          modelId: effectiveModel.id,
+          modelName: effectiveModel.displayName,
+          mode: parsed.data.mode,
+          prompt: parsed.data.content,
+          fullText: result.fullText,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+        });
+      }
+    }
 
     const latencyMs = Date.now() - startedAt;
     const profitMarginPercent =
       runtimeCfg.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT;
-    const billing = calculateOpenRouterCredits({
-      actualCostUsd: result.providerCostUsd,
-      providerInputCostPer1m: model.providerInputCostPer1m,
-      providerOutputCostPer1m: model.providerOutputCostPer1m,
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
-      profitMarginPercent,
-    });
+    const billing = servedFromCache
+      ? { creditsUsed: minRequiredCredits, providerCostUsd: 0 }
+      : calculateOpenRouterCredits({
+          actualCostUsd: result.providerCostUsd,
+          providerInputCostPer1m: effectiveModel.providerInputCostPer1m,
+          providerOutputCostPer1m: effectiveModel.providerOutputCostPer1m,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          profitMarginPercent,
+        });
     const creditsUsed = billing.creditsUsed;
     const estimatedCostUsd = billing.providerCostUsd;
 
@@ -1134,7 +1311,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       const extraDeduction = deductCreditsAtomic({
         userId,
         amount: extraCredits,
-        description: `${model.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
+        description: `${effectiveModel.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
         idempotencyKey,
       });
       if (extraDeduction.ok) {
@@ -1155,7 +1332,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       assistantMsgId,
       conversationId,
       result.fullText || (abortController.signal.aborted ? '[Generation stopped]' : ''),
-      model.id,
+      effectiveModel.id,
       result.inputTokens,
       result.outputTokens,
       totalCharged,
@@ -1174,8 +1351,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       'usg-' + crypto.randomUUID(),
       userId,
       conversationId,
-      model.id,
-      model.providerSlug,
+      effectiveModel.id,
+      effectiveModel.providerSlug,
       parsed.data.mode,
       result.inputTokens,
       result.outputTokens,
@@ -1504,12 +1681,17 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
+  const resolutionMultiplier =
+    parsed.data.imageSize === '4K' ? 1.8 : parsed.data.imageSize === '2K' ? 1.4 : 1;
+  const fallbackImageUnitUsd = Number(
+    ((model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04) * resolutionMultiplier).toFixed(4)
+  );
   const estimatedImageBilling = calculateOpenRouterCredits({
     providerInputCostPer1m: 0,
     providerOutputCostPer1m: 0,
     inputTokens: 0,
     outputTokens: 0,
-    fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04,
+    fallbackUnitCostUsd: fallbackImageUnitUsd,
     retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
   });
   const costCredits = estimatedImageBilling.creditsUsed;
@@ -1548,7 +1730,7 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       providerOutputCostPer1m: 0,
       inputTokens: 0,
       outputTokens: 0,
-      fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04,
+      fallbackUnitCostUsd: fallbackImageUnitUsd,
       retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
     });
     let finalCreditsUsed = costCredits;
