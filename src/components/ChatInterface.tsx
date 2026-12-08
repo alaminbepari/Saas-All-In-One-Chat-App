@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   composerActionVariants,
@@ -58,6 +58,11 @@ import {
   type ProviderFamilyVisibilityMap,
 } from '../lib/providerFamilyUtils';
 import { ChatMessageRow } from './ChatMessageRow';
+import { DesktopArtifactCanvas, MobileArtifactCanvas } from './CodingArtifactCanvas';
+import {
+  extractCodingArtifactFromMarkdown,
+  type CodingArtifact,
+} from '../lib/codingArtifactUtils';
 import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -120,8 +125,8 @@ const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: strin
     placeholder: 'Write or refine...',
   },
   coding: {
-    heading: 'What are we building today?',
-    placeholder: 'Ask or debug code...',
+    heading: 'What would you like to build?',
+    placeholder: 'What do you want to create today?',
   },
   file: {
     heading: 'Upload a file to analyze',
@@ -142,9 +147,26 @@ const QUICK_STARTERS: Record<WorkspaceMode, Array<{ label: string; prompt: strin
     { label: 'Executive memo', prompt: 'Draft a 1-page executive summary proposing a migration to cloud infrastructure.' },
   ],
   coding: [
-    { label: 'Debug an error', prompt: 'Help me find and fix the root cause of this bug:' },
-    { label: 'Build a React hook', prompt: 'Write a reusable TypeScript React hook for debounced search with abort support.' },
-    { label: 'Optimize SQL query', prompt: 'Review and optimize this SQL query with proper indexing recommendations:' },
+    {
+      label: 'Expense tracker app',
+      prompt:
+        'Build a clean interactive monthly expense tracker app with categories, add/delete items, and live total breakdown.',
+    },
+    {
+      label: 'Modern landing page',
+      prompt:
+        'Create a modern responsive SaaS landing page for a fintech product with pricing cards and an interactive monthly/yearly toggle.',
+    },
+    {
+      label: 'Pomodoro focus timer',
+      prompt:
+        'Build a minimal Pomodoro focus timer with work and break modes, visual progress ring, and session counter.',
+    },
+    {
+      label: '2D Snake game',
+      prompt:
+        'Build a smooth playable 2D Snake arcade game with live score tracking, speed selector, and touch + keyboard controls.',
+    },
   ],
   file: [
     { label: 'Key takeaways', prompt: 'Summarize the key takeaways and action items from the attached document.' },
@@ -232,12 +254,10 @@ export function ChatInterface({
 
   const familyModels = filterModelsByProviderFamily(chatModels, selectedProviderFamily);
   const activeFamilyMeta = getProviderFamilyMeta(selectedProviderFamily);
-  const modelCountsByFamily: Record<AIProviderFamilyId, number> = {
-    chatgpt: filterModelsByProviderFamily(chatModels, 'chatgpt').length,
-    gemini: filterModelsByProviderFamily(chatModels, 'gemini').length,
-    claude: filterModelsByProviderFamily(chatModels, 'claude').length,
-    grok: filterModelsByProviderFamily(chatModels, 'grok').length,
-  };
+  const modelCountsByFamily: Record<string, number> = {};
+  for (const fam of visibleProviderFamilies) {
+    modelCountsByFamily[fam.id] = filterModelsByProviderFamily(chatModels, fam.id).length;
+  }
 
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<AttachmentPayload[]>([]);
@@ -278,12 +298,12 @@ export function ChatInterface({
   );
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
-  // Mode-specific controls
+  // Mode-specific controls (Writing mode only — AI Coding Canvas stays 100% clean)
   const [writingTone, setWritingTone] = useState('Executive & Clear');
   const [writingFormat, setWritingFormat] = useState('Article / Memo');
   const [writingAudience, setWritingAudience] = useState('General Readers');
-  const [codingLanguage, setCodingLanguage] = useState('TypeScript');
-  const [codingTask, setCodingTask] = useState('Build & Architect');
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [isArtifactPaneOpen, setIsArtifactPaneOpen] = useState(true);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -710,11 +730,83 @@ export function ChatInterface({
     if (mode === 'writing') {
       return { tone: writingTone, format: writingFormat, audience: writingAudience };
     }
-    if (mode === 'coding') {
-      return { language: codingLanguage, task: codingTask };
-    }
     return undefined;
   };
+
+  // Extract interactive Artifacts across assistant turns (all code in coding mode; runnable HTML/SVG/React in chat mode)
+  const codingArtifacts = useMemo<CodingArtifact[]>(() => {
+    if (mode !== 'coding' && mode !== 'chat') return [];
+    const list: CodingArtifact[] = [];
+    let lastUserPrompt = '';
+    for (const msg of messages) {
+      if (msg.role === 'user') {
+        lastUserPrompt = msg.content;
+        continue;
+      }
+      const parsed = extractCodingArtifactFromMarkdown({
+        content: msg.content,
+        version: list.length + 1,
+        messageId: msg.id,
+        fallbackTitle: lastUserPrompt,
+      });
+      if (parsed && (mode === 'coding' || Boolean(parsed.previewHtml))) {
+        list.push(parsed);
+      }
+    }
+    return list;
+  }, [mode, messages]);
+
+  const artifactsByMessageId = useMemo(() => {
+    const map = new Map<string, CodingArtifact>();
+    for (const art of codingArtifacts) {
+      map.set(art.messageId, art);
+    }
+    return map;
+  }, [codingArtifacts]);
+
+  const latestArtifactId =
+    codingArtifacts.length > 0 ? codingArtifacts[codingArtifacts.length - 1].id : null;
+
+  useEffect(() => {
+    if (latestArtifactId) {
+      setSelectedArtifactId(latestArtifactId);
+      setIsArtifactPaneOpen(true);
+    } else {
+      setSelectedArtifactId(null);
+    }
+  }, [latestArtifactId]);
+
+  useEffect(() => {
+    if (mode === 'coding' && isStreaming) {
+      setIsArtifactPaneOpen(true);
+    }
+  }, [mode, isStreaming]);
+
+  const activeCodingArtifact = useMemo(() => {
+    if (codingArtifacts.length === 0) return null;
+    return (
+      codingArtifacts.find((a) => a.id === selectedArtifactId) ||
+      codingArtifacts[codingArtifacts.length - 1]
+    );
+  }, [codingArtifacts, selectedArtifactId]);
+
+  const hasArtifactWorkspace =
+    mode === 'coding' || (mode === 'chat' && codingArtifacts.length > 0);
+  const showDesktopArtifactPane =
+    hasArtifactWorkspace && isArtifactPaneOpen && (codingArtifacts.length > 0 || isStreaming || mode === 'coding');
+
+  const handleOpenArtifactCard = useCallback((artifactId: string) => {
+    setSelectedArtifactId(artifactId);
+    setIsArtifactPaneOpen(true);
+  }, []);
+
+  const activeCodingPromptHint = useMemo(() => {
+    if (thinkingContext.prompt) return thinkingContext.prompt;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === 'user') return messages[i].content;
+    }
+    return '';
+  }, [thinkingContext.prompt, messages]);
 
   const handleModelChange = (nextModelId: string) => {
     setIsAutoModelMode(false);
@@ -1316,6 +1408,36 @@ export function ChatInterface({
     void executeAuthenticatedStream({ content: promptText, attachmentsToSend: filesToSend });
   };
 
+  const handleFixArtifactError = (errorMessage: string) => {
+    if (isStreaming) return;
+    const fixPrompt = `Fix this runtime error in the live preview and return the complete updated code: ${errorMessage}`;
+    if (isGuest) {
+      if (!guestChatEnabled || !guestQuota.allowed || guestQuota.remaining <= 0) {
+        onOpenAuth('register', 'Log in or sign up for free to continue editing your project.');
+        return;
+      }
+      void executeGuestStream({ content: fixPrompt });
+      return;
+    }
+    void executeAuthenticatedStream({ content: fixPrompt });
+  };
+
+  const handleRequestArtifactEdit = (instruction: string) => {
+    if (isStreaming) return;
+    const trimmed = instruction.trim();
+    if (!trimmed) return;
+    const editPrompt = `Update the current artifact with this change and return the complete updated code: ${trimmed}`;
+    if (isGuest) {
+      if (!guestChatEnabled || !guestQuota.allowed || guestQuota.remaining <= 0) {
+        onOpenAuth('register', 'Log in or sign up for free to continue editing your project.');
+        return;
+      }
+      void executeGuestStream({ content: editPrompt });
+      return;
+    }
+    void executeAuthenticatedStream({ content: editPrompt });
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1870,104 +1992,60 @@ export function ChatInterface({
         </div>
       </header>
 
-      {/* Compact Mode-Specific Controls for Writing / Coding (single-row swipeable on mobile) */}
-      {(mode === 'writing' || mode === 'coding') && (
+      {/* Compact Mode-Specific Controls for Writing mode only (AI Coding Canvas stays 100% clean) */}
+      {mode === 'writing' && (
         <div
           data-testid="mode-controls-bar"
           className="shrink-0 w-full max-w-full overflow-x-auto px-3 sm:px-5 py-2 border-y border-[#EFEFEF] dark:border-[#2E2E2E] bg-[#FAFAFA] dark:bg-[#1B1B1B] flex items-center justify-start sm:justify-center gap-2.5 sm:gap-4 text-xs"
         >
-          {mode === 'writing' ? (
-            <>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <label htmlFor="writing-tone" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-                  Tone
-                </label>
-                <CustomSelectDropdown
-                  id="writing-tone"
-                  variant="compact"
-                  ariaLabel="Writing tone"
-                  value={writingTone}
-                  onChange={setWritingTone}
-                  options={[
-                    { value: 'Executive & Clear', label: 'Executive & Clear' },
-                    { value: 'Technical & Analytical', label: 'Technical & Analytical' },
-                    { value: 'Persuasive & Concise', label: 'Persuasive & Concise' },
-                    { value: 'Academic & Formal', label: 'Academic & Formal' },
-                  ]}
-                />
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <label htmlFor="writing-format" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-                  Format
-                </label>
-                <CustomSelectDropdown
-                  id="writing-format"
-                  variant="compact"
-                  ariaLabel="Writing format"
-                  value={writingFormat}
-                  onChange={setWritingFormat}
-                  options={[
-                    { value: 'Article / Memo', label: 'Article / Memo' },
-                    { value: 'Product Specification', label: 'Product Specification' },
-                    { value: 'Email Sequence', label: 'Email Sequence' },
-                    { value: 'Release Notes', label: 'Release Notes' },
-                  ]}
-                />
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <label htmlFor="writing-audience" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-                  Audience
-                </label>
-                <input
-                  id="writing-audience"
-                  type="text"
-                  value={writingAudience}
-                  onChange={(e) => setWritingAudience(e.target.value)}
-                  className="w-32 sm:w-36 min-h-[32px] rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[13px] sm:text-xs text-[#0D0D0D] dark:text-[#ECECEC]"
-                />
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <label htmlFor="coding-lang" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-                  Language
-                </label>
-                <CustomSelectDropdown
-                  id="coding-lang"
-                  variant="compact"
-                  ariaLabel="Coding language"
-                  value={codingLanguage}
-                  onChange={setCodingLanguage}
-                  options={[
-                    { value: 'TypeScript', label: 'TypeScript' },
-                    { value: 'Python', label: 'Python' },
-                    { value: 'Go', label: 'Go' },
-                    { value: 'Rust', label: 'Rust' },
-                    { value: 'SQL / PostgreSQL', label: 'SQL / PostgreSQL' },
-                  ]}
-                />
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <label htmlFor="coding-task" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-                  Task
-                </label>
-                <CustomSelectDropdown
-                  id="coding-task"
-                  variant="compact"
-                  ariaLabel="Coding task"
-                  value={codingTask}
-                  onChange={setCodingTask}
-                  options={[
-                    { value: 'Build & Architect', label: 'Build & Architect' },
-                    { value: 'Root-Cause Debug', label: 'Root-Cause Debug' },
-                    { value: 'Refactor & Optimize', label: 'Refactor & Optimize' },
-                    { value: 'Security Review', label: 'Security Review' },
-                  ]}
-                />
-              </div>
-            </>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <label htmlFor="writing-tone" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+              Tone
+            </label>
+            <CustomSelectDropdown
+              id="writing-tone"
+              variant="compact"
+              ariaLabel="Writing tone"
+              value={writingTone}
+              onChange={setWritingTone}
+              options={[
+                { value: 'Executive & Clear', label: 'Executive & Clear' },
+                { value: 'Technical & Analytical', label: 'Technical & Analytical' },
+                { value: 'Persuasive & Concise', label: 'Persuasive & Concise' },
+                { value: 'Academic & Formal', label: 'Academic & Formal' },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <label htmlFor="writing-format" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+              Format
+            </label>
+            <CustomSelectDropdown
+              id="writing-format"
+              variant="compact"
+              ariaLabel="Writing format"
+              value={writingFormat}
+              onChange={setWritingFormat}
+              options={[
+                { value: 'Article / Memo', label: 'Article / Memo' },
+                { value: 'Product Specification', label: 'Product Specification' },
+                { value: 'Email Sequence', label: 'Email Sequence' },
+                { value: 'Release Notes', label: 'Release Notes' },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <label htmlFor="writing-audience" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+              Audience
+            </label>
+            <input
+              id="writing-audience"
+              type="text"
+              value={writingAudience}
+              onChange={(e) => setWritingAudience(e.target.value)}
+              className="w-32 sm:w-36 min-h-[32px] rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[13px] sm:text-xs text-[#0D0D0D] dark:text-[#ECECEC]"
+            />
+          </div>
         </div>
       )}
 
@@ -2092,6 +2170,150 @@ export function ChatInterface({
             )}
           </div>
         </motion.div>
+      ) : hasArtifactWorkspace ? (
+        <div
+          data-testid="coding-artifact-workspace"
+          className="flex-1 min-h-0 min-w-0 w-full flex flex-col lg:flex-row overflow-hidden"
+        >
+          {/* Left Pane on Desktop (Conversation + Inline Artifact Card + Composer) & Mobile Visual Canvas */}
+          <div
+            className={`min-h-0 min-w-0 flex flex-col overflow-hidden ${
+              showDesktopArtifactPane
+                ? 'flex-1 lg:flex-none lg:w-[44%] lg:min-w-[380px] lg:max-w-[540px]'
+                : 'flex-1'
+            }`}
+          >
+            {/* Mobile Clean Visual Artifact Canvas (shows visual preview + Preview button + Copy/Download menu, zero raw code clutter) */}
+            {(codingArtifacts.length > 0 || (mode === 'coding' && isStreaming)) ? (
+              <MobileArtifactCanvas
+                artifacts={codingArtifacts}
+                activeArtifactId={activeCodingArtifact?.id ?? null}
+                onSelectArtifactId={setSelectedArtifactId}
+                isStreaming={isStreaming}
+                streamingText={streamingText}
+                activePromptHint={activeCodingPromptHint}
+                latestSummary={activeCodingArtifact?.summaryText}
+                onFixRuntimeError={handleFixArtifactError}
+              />
+            ) : null}
+
+            {/* Desktop Prompt & Instruction Thread (and Mobile fallback only when no artifact exists yet) */}
+            <div
+              ref={scrollContainerRef}
+              data-testid="chat-message-scroller"
+              className={`${
+                codingArtifacts.length > 0 || (mode === 'coding' && isStreaming)
+                  ? 'hidden lg:block'
+                  : 'block'
+              } flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] px-4 sm:px-6 pt-4 pb-6`}
+            >
+              <div
+                ref={messagesContentRef}
+                className={`w-full min-w-0 mx-auto space-y-5 ${
+                  showDesktopArtifactPane ? 'max-w-2xl' : 'max-w-3xl'
+                }`}
+              >
+                {messages.map((msg, idx) => {
+                  const isLastAssistant = msg.role !== 'user' && idx === messages.length - 1;
+                  const isEditingThis = editingMessageId === msg.id;
+                  const msgArtifact =
+                    msg.role !== 'user' ? artifactsByMessageId.get(msg.id) ?? null : null;
+                  return (
+                    <ChatMessageRow
+                      key={msg.id}
+                      msg={msg}
+                      isLastAssistant={isLastAssistant}
+                      isGuest={isGuest}
+                      isStreaming={isStreaming}
+                      isCopied={copiedId === msg.id}
+                      isEditing={isEditingThis}
+                      editDraft={isEditingThis ? editDraft : ''}
+                      onEditDraftChange={setEditDraft}
+                      onStartEdit={handleStartEditMessage}
+                      onCancelEdit={handleCancelEditMessage}
+                      onSaveEdit={stableSaveEdit}
+                      onCopy={handleCopyMessage}
+                      onRegenerate={stableRegenerate}
+                      artifact={msgArtifact}
+                      isActiveArtifact={
+                        Boolean(msgArtifact) &&
+                        showDesktopArtifactPane &&
+                        msgArtifact?.id === activeCodingArtifact?.id
+                      }
+                      onOpenArtifact={handleOpenArtifactCard}
+                    />
+                  );
+                })}
+
+                {isStreaming && (
+                  <article className="w-full min-w-0 max-w-full">
+                    <div className="rounded-2xl border border-[#E5E5E5] dark:border-[#343434] bg-[#FAFAFA] dark:bg-[#1B1B1B] px-4 py-3 space-y-1.5">
+                      <ThinkingStatusIndicator
+                        mode={mode}
+                        prompt={thinkingContext.prompt}
+                        hasAttachments={thinkingContext.hasAttachments}
+                        isRegenerating={thinkingContext.isRegenerating}
+                        isStreamingTokens={Boolean(streamingText)}
+                      />
+                      {showDesktopArtifactPane && (
+                        <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                          Live progress and preview are updating on the canvas to the right.
+                        </p>
+                      )}
+                    </div>
+                  </article>
+                )}
+
+                <div ref={scrollEndRef} />
+              </div>
+            </div>
+
+            {error && (
+              <div className="shrink-0 px-3.5 sm:px-5 pb-2">
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{error}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setError(null)}
+                    aria-label="Dismiss error"
+                    className="p-0.5 hover:opacity-75 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Iterative Changes Composer */}
+            <div
+              data-testid="chat-composer-dock"
+              className="zelora-safe-bottom relative shrink-0 w-full max-w-full px-3 sm:px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 border-t border-[#F0F0F0] dark:border-[#2A2A2A] bg-white dark:bg-[#212121]"
+            >
+              {composerElement}
+            </div>
+          </div>
+
+          {/* Right Split Pane on Desktop: Claude-style Interactive Artifact Canvas */}
+          {showDesktopArtifactPane && (
+            <DesktopArtifactCanvas
+              artifacts={codingArtifacts}
+              activeArtifactId={activeCodingArtifact?.id ?? null}
+              onSelectArtifactId={setSelectedArtifactId}
+              isStreaming={isStreaming}
+              streamingText={streamingText}
+              activePromptHint={activeCodingPromptHint}
+              onFixRuntimeError={handleFixArtifactError}
+              onRequestArtifactEdit={handleRequestArtifactEdit}
+              onCloseCanvas={() => setIsArtifactPaneOpen(false)}
+            />
+          )}
+        </div>
       ) : (
         <>
           <div

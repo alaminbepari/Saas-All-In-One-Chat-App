@@ -114,6 +114,7 @@ export function initDatabase(): void {
       max_output_tokens INTEGER NOT NULL DEFAULT 8192,
       min_plan_tier INTEGER NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
+      assigned_family_id TEXT DEFAULT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -1342,7 +1343,13 @@ function seedInitialCatalog(): void {
     ).run('openrouterOnlyProvidersV1', 'true', now);
   }
 
-  // Keep only OpenRouter, Google Gemini, and OpenAI (GPT) API providers
+  // Ensure assigned_family_id column exists on existing SQLite databases
+  const modelCols = db.prepare('PRAGMA table_info(ai_models)').all() as Array<{ name: string }>;
+  if (!modelCols.some((c) => c.name === 'assigned_family_id')) {
+    db.exec('ALTER TABLE ai_models ADD COLUMN assigned_family_id TEXT DEFAULT NULL');
+  }
+
+  // Ensure built-in OpenRouter, Google Gemini, and OpenAI (GPT) providers exist while preserving any newly connected official/custom providers
   db.prepare(`
     INSERT OR IGNORE INTO ai_providers (
       id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
@@ -1353,9 +1360,6 @@ function seedInitialCatalog(): void {
       id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
     ) VALUES ('prov-openai', 'openai', 'OpenAI', 'https://api.openai.com/v1', 'OPENAI_API_KEY', 0, 60000, 2, 90, ?)
   `).run(now);
-  db.prepare(
-    "DELETE FROM ai_providers WHERE slug NOT IN ('openrouter', 'google', 'openai')"
-  ).run();
 
   // One-time migration: Route all chat families (ChatGPT, Gemini, Claude, Grok) cleanly via OpenRouter and remove Free Model suite
   const fourFamiliesMigrated = db

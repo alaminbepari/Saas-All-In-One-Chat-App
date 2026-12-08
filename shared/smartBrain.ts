@@ -235,7 +235,9 @@ export function runSmartBrainDecision<TModel extends AIModelRecord>(params: {
   });
 
   const smartEnabled = params.routingMode !== 'off';
-  const planMaxOut = params.isGuest ? 1024 : (params.plan?.maxOutputTokens ?? 1024);
+  const basePlanMaxOut = params.isGuest ? 1024 : (params.plan?.maxOutputTokens ?? 1024);
+  const planMaxOut =
+    params.mode === 'coding' ? Math.max(basePlanMaxOut, 4096) : basePlanMaxOut;
 
   let selectedModel = params.requestedModel;
   let reason = 'manual-model';

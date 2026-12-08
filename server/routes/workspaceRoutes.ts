@@ -149,6 +149,7 @@ function mapModelRow(
     maxOutputTokens: Number(r.max_output_tokens),
     minPlanTier: Number(r.min_plan_tier),
     isActive: Boolean(r.is_active),
+    assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
   };
   if (plan) {
     model.accessibleOnCurrentPlan = canAccessModel(plan, model).allowed;

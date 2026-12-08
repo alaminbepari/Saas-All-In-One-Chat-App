@@ -7,6 +7,8 @@ import {
 } from '../lib/motionConfig';
 import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { AdminModelsCatalog } from './AdminModelsCatalog';
+import { AdminModelHub } from './AdminModelHub';
+import { AdminLiveModelPicker, type LiveModelSuggestionItem } from './AdminLiveModelPicker';
 import {
   CREDITS_PER_USD,
   DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT,
@@ -14,6 +16,7 @@ import {
   getRetailMultiplierForMargin,
 } from '../../shared/billingLogic';
 import {
+  classifyModelProviderFamily,
   DEFAULT_PROVIDER_FAMILY_VISIBILITY,
   getProviderFamilyMeta,
   parseProviderFamilyVisibility,
@@ -25,6 +28,7 @@ import {
   Activity,
   ArrowLeft,
   BarChart3,
+  Brain,
   Check,
   CheckCircle2,
   Clock,
@@ -42,6 +46,7 @@ import {
   Moon,
   Pencil,
   Percent,
+  PlugZap,
   Plus,
   RefreshCw,
   Server,
@@ -147,6 +152,7 @@ type AdminTab =
   | 'overview'
   | 'users'
   | 'providers'
+  | 'model-hub'
   | 'models'
   | 'plans'
   | 'financials'
@@ -221,16 +227,17 @@ export function AdminDashboard({
   const [togglingFamilyId, setTogglingFamilyId] = useState<string | null>(null);
   const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
   const [showAddModel, setShowAddModel] = useState(false);
+  const [quickAddingModelKey, setQuickAddingModelKey] = useState<string | null>(null);
   const [editingModel, setEditingModel] = useState<AIModelRecord | null>(null);
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
   const [newModel, setNewModel] = useState({
-    providerId: 'prov-google',
+    providerId: 'prov-openrouter',
     modelKey: '',
     displayName: '',
     description: '',
     capabilities: ['chat', 'writing', 'coding'] as ModelCapability[],
-    creditCostBase: 2,
-    creditCostPer1kTokens: 1,
+    creditCostBase: 0,
+    creditCostPer1kTokens: 450,
     providerInputCostPer1m: 0.3,
     providerOutputCostPer1m: 1.2,
     maxInputTokens: 128000,
@@ -330,10 +337,11 @@ export function AdminDashboard({
     setError(null);
     try {
       if (tab === 'overview') {
-        const res = await api.adminOverview();
+        const [res, sRes] = await Promise.all([api.adminOverview(), api.adminSettings()]);
         setKpis(res.kpis);
         setDailyUsage(res.dailyUsage);
         setModelBreakdown(res.modelBreakdown);
+        setSettings(sRes.settings);
       } else if (tab === 'users') {
         const [uRes, pRes] = await Promise.all([
           api.adminUsers({ q: userSearch, status: userFilter }),
@@ -344,7 +352,7 @@ export function AdminDashboard({
       } else if (tab === 'providers') {
         const res = await api.adminProviders();
         setProviders(res.providers);
-      } else if (tab === 'models') {
+      } else if (tab === 'model-hub' || tab === 'models') {
         const [mRes, pRes] = await Promise.all([api.adminModels(), api.adminProviders()]);
         setModels(mRes.models);
         setProviderFamilyVisibility(parseProviderFamilyVisibility(mRes.providerFamilyVisibility));
@@ -715,15 +723,78 @@ export function AdminDashboard({
     }
   };
 
+  const handleSelectLiveSuggestion = (item: LiveModelSuggestionItem) => {
+    setNewModel({
+      providerId: item.providerId || 'prov-openrouter',
+      modelKey: item.modelKey,
+      displayName: item.displayName,
+      description: item.description,
+      capabilities: item.capabilities.length > 0 ? item.capabilities : (['chat'] as ModelCapability[]),
+      creditCostBase: item.creditCostBase,
+      creditCostPer1kTokens: item.creditCostPer1kTokens,
+      providerInputCostPer1m: item.providerInputCostPer1m,
+      providerOutputCostPer1m: item.providerOutputCostPer1m,
+      maxInputTokens: item.maxInputTokens,
+      maxOutputTokens: item.maxOutputTokens,
+      minPlanTier: item.minPlanTier,
+    });
+  };
+
+  const handleQuickAddLiveModel = async (item: LiveModelSuggestionItem) => {
+    setQuickAddingModelKey(item.modelKey);
+    setError(null);
+    try {
+      const res = await api.adminCreateModel({
+        providerId: item.providerId || 'prov-openrouter',
+        modelKey: item.modelKey,
+        displayName: item.displayName,
+        description: item.description,
+        capabilities:
+          item.capabilities.length > 0 ? item.capabilities : (['chat'] as ModelCapability[]),
+        creditCostBase: item.creditCostBase,
+        creditCostPer1kTokens: item.creditCostPer1kTokens,
+        providerInputCostPer1m: item.providerInputCostPer1m,
+        providerOutputCostPer1m: item.providerOutputCostPer1m,
+        maxInputTokens: item.maxInputTokens,
+        maxOutputTokens: item.maxOutputTokens,
+        minPlanTier: item.minPlanTier,
+        isActive: true,
+      });
+      if (res.providerFamilyVisibility) {
+        setProviderFamilyVisibility(parseProviderFamilyVisibility(res.providerFamilyVisibility));
+      }
+      const fam = res.autoAddedProviderFamily;
+      flashNotice(
+        fam?.isNew
+          ? `Added ${item.displayName} and auto-added ${fam.label} provider to your site.`
+          : fam
+          ? `Added ${item.displayName} under ${fam.label}.`
+          : `Added ${item.displayName} to your site.`
+      );
+      setShowAddModel(false);
+      onCatalogUpdated();
+      void loadTabData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add live model.');
+    } finally {
+      setQuickAddingModelKey(null);
+    }
+  };
+
   const handleCreateModel = async (e: FormEvent) => {
     e.preventDefault();
     try {
-      await api.adminCreateModel({
+      const res = await api.adminCreateModel({
         ...newModel,
         capabilities:
           newModel.capabilities.length > 0 ? newModel.capabilities : (['chat'] as ModelCapability[]),
         isActive: true,
       });
+      if (res.providerFamilyVisibility) {
+        setProviderFamilyVisibility(parseProviderFamilyVisibility(res.providerFamilyVisibility));
+      }
+      const fam = res.autoAddedProviderFamily;
+      const createdName = newModel.displayName.trim() || newModel.modelKey.trim();
       setShowAddModel(false);
       setNewModel({
         ...newModel,
@@ -732,7 +803,13 @@ export function AdminDashboard({
         description: '',
         capabilities: ['chat', 'writing', 'coding'],
       });
-      flashNotice('New AI model registered in router.');
+      flashNotice(
+        fam?.isNew
+          ? `Added ${createdName} and auto-added ${fam.label} provider to your site.`
+          : fam
+          ? `Registered ${createdName} under ${fam.label}.`
+          : 'New AI model registered in router.'
+      );
       onCatalogUpdated();
       void loadTabData();
     } catch (err) {
@@ -947,6 +1024,33 @@ export function AdminDashboard({
     }
   };
 
+  const [savingSmartBrain, setSavingSmartBrain] = useState(false);
+
+  const handleQuickSmartBrainChange = async (
+    nextMode: 'same_family' | 'cross_provider' | 'off'
+  ) => {
+    if (!settings) return;
+    setSavingSmartBrain(true);
+    setError(null);
+    try {
+      const nextSettings = { ...settings, smartBrainMode: nextMode };
+      await api.adminUpdateSettings(nextSettings);
+      setSettings(nextSettings);
+      const modeLabel =
+        nextMode === 'same_family'
+          ? 'Same-Family Smart Brain (Recommended)'
+          : nextMode === 'cross_provider'
+          ? 'Cross-Provider Ultra-Saver'
+          : 'Off';
+      flashNotice(`Zero-Cost AI Smart Brain set to ${modeLabel}.`);
+      onCatalogUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update AI Smart Brain mode.');
+    } finally {
+      setSavingSmartBrain(false);
+    }
+  };
+
   const handleSetAdminPassword = async (e: FormEvent) => {
     e.preventDefault();
     const check = validateStrongAdminPassword(newAdminPassword);
@@ -1054,6 +1158,7 @@ export function AdminDashboard({
     { id: 'overview', group: 'Overview', label: 'Dashboard & Analytics', icon: BarChart3 },
     { id: 'users', group: 'Users', label: 'User Management', icon: Users },
     { id: 'providers', group: 'AI Router', label: 'AI Providers', icon: Server },
+    { id: 'model-hub', group: 'AI Router', label: 'API & Model Hub', icon: PlugZap },
     { id: 'models', group: 'AI Router', label: 'AI Models & Pricing', icon: Cpu },
     { id: 'plans', group: 'Subscriptions', label: 'Subscription Plans', icon: Layers },
     { id: 'financials', group: 'Financials', label: 'Payments & Revenue', icon: DollarSign },
@@ -1258,6 +1363,64 @@ export function AdminDashboard({
                     </p>
                   </div>
                 </div>
+
+                {/* Zero-Cost AI Smart Brain Quick Control */}
+                {settings && (
+                  <div
+                    data-testid="admin-smart-brain-overview-card"
+                    className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-lg bg-[#4F6BFF]/10 text-[#3B5BFF] dark:text-[#8BA1FF] inline-flex items-center justify-center shrink-0">
+                        <Brain className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                            Zero-Cost AI Smart Brain
+                          </h2>
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            ·{' '}
+                            {(settings.smartBrainMode ?? 'same_family') === 'same_family'
+                              ? 'Same-Family Active'
+                              : (settings.smartBrainMode ?? 'same_family') === 'cross_provider'
+                              ? 'Cross-Provider Ultra-Saver Active'
+                              : 'Disabled'}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Reduces OpenRouter token costs with zero extra LLM calls via dynamic output budgets, sliding history trimming, $0 repeat-query cache, and Auto-mode complexity routing.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0E17] border border-slate-200 dark:border-[#1E2436] shrink-0">
+                      {(
+                        [
+                          { id: 'same_family', label: 'Same-Family' },
+                          { id: 'cross_provider', label: 'Ultra-Saver' },
+                          { id: 'off', label: 'Off' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.smartBrainMode ?? 'same_family') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={savingSmartBrain}
+                            onClick={() => void handleQuickSmartBrainChange(opt.id)}
+                            className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                              active
+                                ? 'bg-white dark:bg-[#1B2236] text-slate-950 dark:text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Usage Trend Chart */}
                 <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
@@ -1979,6 +2142,25 @@ export function AdminDashboard({
               </div>
             )}
 
+            {/* API & MODEL HUB TAB */}
+            {tab === 'model-hub' && (
+              <AdminModelHub
+                onCatalogMutated={async (msg) => {
+                  const [mRes, pRes] = await Promise.all([api.adminModels(), api.adminProviders()]);
+                  setModels(mRes.models);
+                  setProviderFamilyVisibility(
+                    parseProviderFamilyVisibility(mRes.providerFamilyVisibility)
+                  );
+                  setProviders(pRes.providers);
+                  await onCatalogUpdated();
+                  if (msg) {
+                    flashNotice(msg);
+                  }
+                }}
+                onNavigateToPricing={() => setTab('models')}
+              />
+            )}
+
             {/* MODELS TAB */}
             {tab === 'models' && (
               <div className="space-y-5">
@@ -2000,6 +2182,16 @@ export function AdminDashboard({
                         <X className="w-4 h-4 text-slate-400" />
                       </button>
                     </div>
+
+                    {/* Live OpenRouter Auto-Suggest & 1-Click Add */}
+                    <AdminLiveModelPicker
+                      externalQuery={newModel.modelKey}
+                      selectedModelKey={newModel.modelKey}
+                      addingModelKey={quickAddingModelKey}
+                      onSelectSuggestion={handleSelectLiveSuggestion}
+                      onQuickAddSuggestion={(item) => void handleQuickAddLiveModel(item)}
+                    />
+
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       <div>
                         <label htmlFor="nm-prov" className="block text-xs mb-1 text-slate-500">
@@ -2025,9 +2217,28 @@ export function AdminDashboard({
                           required
                           value={newModel.modelKey}
                           onChange={(e) => setNewModel({ ...newModel, modelKey: e.target.value })}
-                          placeholder="e.g. gpt-4o-mini"
+                          placeholder="e.g. deepseek/deepseek-r1"
                           className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs font-mono"
                         />
+                        {newModel.modelKey.trim() && (() => {
+                          const provSlug =
+                            providers.find((p) => p.id === newModel.providerId)?.slug || 'openrouter';
+                          const detectedFam = classifyModelProviderFamily({
+                            id: 'preview',
+                            modelKey: newModel.modelKey,
+                            displayName: newModel.displayName || newModel.modelKey,
+                            capabilities:
+                              newModel.capabilities.length > 0 ? newModel.capabilities : ['chat'],
+                            providerSlug: provSlug,
+                          });
+                          if (!detectedFam) return null;
+                          const meta = getProviderFamilyMeta(detectedFam);
+                          return (
+                            <p className="mt-1 text-[11px] text-[#3B5BFF] dark:text-[#8BA1FF]">
+                              Auto-provider: <span className="font-semibold">{meta.label}</span> (added &amp; enabled automatically)
+                            </p>
+                          );
+                        })()}
                       </div>
                       <div>
                         <label htmlFor="nm-name" className="block text-xs mb-1 text-slate-500">
@@ -2038,7 +2249,7 @@ export function AdminDashboard({
                           required
                           value={newModel.displayName}
                           onChange={(e) => setNewModel({ ...newModel, displayName: e.target.value })}
-                          placeholder="e.g. GPT-4o Mini"
+                          placeholder="e.g. DeepSeek R1"
                           className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3 py-2 text-xs"
                         />
                       </div>
@@ -2466,6 +2677,7 @@ export function AdminDashboard({
                     setShowAddModel((v) => !v);
                     setEditingModel(null);
                   }}
+                  onOpenModelHub={() => setTab('model-hub')}
                 />
               </div>
             )}
@@ -4229,6 +4441,52 @@ export function AdminDashboard({
                     <p className="mt-1 text-xs text-slate-500">
                       All switches below take effect immediately across the public app and AI API endpoints.
                     </p>
+                  </div>
+
+                  {/* Zero-Cost AI Smart Brain Highlight Control */}
+                  <div
+                    data-testid="admin-smart-brain-settings-card"
+                    className="rounded-xl border border-[#4F6BFF]/30 bg-[#4F6BFF]/[0.04] dark:bg-[#4F6BFF]/[0.07] p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-lg bg-[#4F6BFF]/15 text-[#3B5BFF] dark:text-[#8BA1FF] inline-flex items-center justify-center shrink-0">
+                        <Brain className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-950 dark:text-white">
+                          Zero-Cost AI Smart Brain (Cost Optimizer)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                          Runs locally in &lt;1ms with zero extra API calls. Auto-adjusts output tokens, history window, repeat cache ($0), and Auto-mode model tier. Manual model picks are never overridden.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-white dark:bg-[#0B0E17] border border-slate-200 dark:border-[#242B3E] shrink-0">
+                      {(
+                        [
+                          { id: 'same_family', label: 'Same-Family (Rec.)' },
+                          { id: 'cross_provider', label: 'Cross-Provider Saver' },
+                          { id: 'off', label: 'Off' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.smartBrainMode ?? 'same_family') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={savingSmartBrain}
+                            onClick={() => void handleQuickSmartBrainChange(opt.id)}
+                            className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                              active
+                                ? 'bg-[#4F6BFF] text-white'
+                                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#171C2C]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {/* App Icon & Logo Downloads */}

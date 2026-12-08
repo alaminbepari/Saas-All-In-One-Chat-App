@@ -131,3 +131,51 @@ test('resolveDefaultModelForFamily keeps valid selection or falls back to first 
     'mdl-or-gpt6-luna'
   );
 });
+
+test('dynamic vendor prefixes auto-create provider families and appear in visible families and admin catalog', async () => {
+  const {
+    getProviderFamilyMeta,
+    getVisibleProviderFamilies,
+    groupModelsForAdminCatalog,
+    parseProviderFamilyVisibility,
+  } = await import('./providerFamilyUtils');
+
+  const deepseekModel = makeModel({
+    id: 'mdl-or-deepseek-r1',
+    modelKey: 'deepseek/deepseek-r1',
+    displayName: 'DeepSeek R1',
+  });
+  const llamaModel = makeModel({
+    id: 'mdl-or-llama-4',
+    modelKey: 'meta-llama/llama-4-maverick',
+    displayName: 'Llama 4 Maverick',
+  });
+  const customVendorModel = makeModel({
+    id: 'mdl-or-acme-1',
+    modelKey: 'acme-labs/nova-1',
+    displayName: 'Nova 1',
+  });
+
+  assert.equal(classifyModelProviderFamily(deepseekModel), 'deepseek');
+  assert.equal(classifyModelProviderFamily(llamaModel), 'meta-llama');
+  assert.equal(classifyModelProviderFamily(customVendorModel), 'acme-labs');
+  assert.equal(getProviderFamilyMeta('deepseek').label, 'DeepSeek');
+  assert.equal(getProviderFamilyMeta('meta-llama').label, 'Meta Llama');
+  assert.equal(getProviderFamilyMeta('acme-labs').label, 'Acme Labs');
+
+  const extended = [...sampleModels, deepseekModel, llamaModel, customVendorModel];
+  const visible = getVisibleProviderFamilies(extended);
+  assert.ok(visible.some((f) => f.id === 'deepseek'));
+  assert.ok(visible.some((f) => f.id === 'meta-llama'));
+  assert.ok(visible.some((f) => f.id === 'acme-labs'));
+
+  // Admin can also disable a dynamic provider family via visibility map
+  const visHidden = parseProviderFamilyVisibility({ deepseek: false });
+  assert.equal(visHidden.deepseek, false);
+  const visibleAfterHide = getVisibleProviderFamilies(extended, visHidden);
+  assert.ok(!visibleAfterHide.some((f) => f.id === 'deepseek'));
+
+  const sections = groupModelsForAdminCatalog(extended);
+  assert.ok(sections.some((s) => s.id === 'deepseek' && s.totalCount === 1));
+  assert.ok(sections.some((s) => s.id === 'meta-llama' && s.totalCount === 1));
+});

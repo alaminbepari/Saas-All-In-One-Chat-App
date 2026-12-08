@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Clapperboard, Image as ImageIcon, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Clapperboard, Image as ImageIcon, Pencil, PlugZap, Plus, Search, Trash2 } from 'lucide-react';
 import type { AIModelRecord } from '../../shared/types';
 import {
   groupModelsForAdminCatalog,
@@ -21,6 +21,7 @@ interface AdminModelsCatalogProps {
   onEditModel: (model: AIModelRecord) => void;
   onDeleteModel: (model: AIModelRecord) => void;
   onOpenAddModel: () => void;
+  onOpenModelHub?: () => void;
 }
 
 export function AdminModelsCatalog({
@@ -35,6 +36,7 @@ export function AdminModelsCatalog({
   onEditModel,
   onDeleteModel,
   onOpenAddModel,
+  onOpenModelHub,
 }: AdminModelsCatalogProps) {
   const [selectedGroup, setSelectedGroup] = useState<'all' | AdminModelGroupId>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -112,6 +114,17 @@ export function AdminModelsCatalog({
               className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#4F6BFF]/30"
             />
           </div>
+
+          {onOpenModelHub && (
+            <button
+              type="button"
+              onClick={onOpenModelHub}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#10131C] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#161B29] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <PlugZap className="w-3.5 h-3.5 shrink-0" />
+              <span>Browse API Hub</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -357,7 +370,7 @@ export function AdminModelsCatalog({
                         <tr className="border-b border-slate-200/80 dark:border-[#1B2030] text-xs text-slate-500 dark:text-slate-400">
                           <th className="py-2.5 px-5 font-medium">Model</th>
                           <th className="py-2.5 px-4 font-medium">API Route</th>
-                          <th className="py-2.5 px-4 text-right font-medium">OpenRouter Cost</th>
+                          <th className="py-2.5 px-4 text-right font-medium">API Cost</th>
                           <th className="py-2.5 px-4 text-right font-medium">Min Tier</th>
                           <th className="py-2.5 px-4 text-right font-medium">User Visibility</th>
                           <th className="py-2.5 px-5 text-right font-medium">Actions</th>

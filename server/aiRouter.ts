@@ -52,6 +52,14 @@ const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
     'OPENROUTER_KEY',
     'OPENROUTER',
   ],
+  GEMINI_API_KEY: [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GEMINI_API_KEY',
+    'GEMINI_KEY',
+    'Gemini_Api',
+    'GEMINI_API',
+  ],
   OPENAI_API_KEY: [
     'OPENAI_API_KEY',
     'GPT_Api',
@@ -63,6 +71,20 @@ const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
     'Open_AI',
     'OPENAI',
   ],
+  ANTHROPIC_API_KEY: [
+    'ANTHROPIC_API_KEY',
+    'CLAUDE_API_KEY',
+    'ANTHROPIC_KEY',
+    'CLAUDE_KEY',
+    'Claude_Api',
+    'ANTHROPIC',
+  ],
+  DEEPSEEK_API_KEY: ['DEEPSEEK_API_KEY', 'DEEPSEEK_KEY', 'DEEPSEEK'],
+  XAI_API_KEY: ['XAI_API_KEY', 'GROK_API_KEY', 'X_AI_API_KEY', 'XAI_KEY'],
+  MISTRAL_API_KEY: ['MISTRAL_API_KEY', 'MISTRAL_KEY'],
+  GROQ_API_KEY: ['GROQ_API_KEY', 'GROQ_KEY'],
+  TOGETHER_API_KEY: ['TOGETHER_API_KEY', 'TOGETHER_KEY'],
+  PERPLEXITY_API_KEY: ['PERPLEXITY_API_KEY', 'PPLX_API_KEY'],
 };
 
 function cleanApiKeyValue(raw: string | undefined): string | undefined {
@@ -146,9 +168,13 @@ export function buildModeSystemInstruction(
     return `${base} You are operating in AI Writing mode. Adopt a "${tone}" tone, structure the output as a "${format}", and tailor clarity and vocabulary for "${audience}".`;
   }
   if (mode === 'coding') {
-    const language = modeOptions?.language || 'TypeScript';
-    const task = modeOptions?.task || 'Build & Architect';
-    return `${base} You are operating in AI Coding mode. Primary language/stack: ${language}. Focus task: ${task}. Write clean, production-grade code with concise architectural explanations and edge-case handling.`;
+    return `${base} You are operating in SostaAI Interactive Artifact Studio (AI Coding mode).
+When the user asks to build, design, prototype, or modify any app, website, dashboard, calculator, tool, portfolio, form, visualization, chart, or interactive game:
+1. Begin with a brief, clear 1-3 line summary (in the user's language) describing what you built or changed.
+2. Output ONE complete, self-contained, immediately runnable \`\`\`html code block starting with \`<!DOCTYPE html>\` that includes clean semantic HTML5, polished responsive CSS inside \`<style>\` (mobile + desktop ready, strong contrast, crisp typography, smooth micro-interactions), and working JavaScript inside \`<script>\`.
+3. Never use external image URLs that can fail (use clean inline SVG, CSS gradients, or Canvas graphics instead). Never use alert()/prompt() popups—use clean in-app UI states.
+4. When the user asks for edits or improvements in a follow-up message, ALWAYS return the COMPLETE updated \`\`\`html code block from \`<!DOCTYPE html>\` to \`</html>\`—never omit sections with placeholders like "// rest of code".
+5. Only output a non-HTML language block (such as Python, SQL, or a backend snippet) if the user explicitly asks for a backend script, algorithm, or database query with no visual UI.`;
   }
   if (mode === 'file') {
     return `${base} You are operating in File Assistant mode. Analyze attached documents, source code, CSV/JSON datasets, and images with high factual precision, citing specific lines, fields, or observations from the uploaded content.`;
@@ -161,8 +187,8 @@ async function sleep(ms: number): Promise<void> {
 }
 
 function getGeminiClient(apiVersion?: 'v1' | 'v1beta'): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.startsWith('MY_')) {
+  const apiKey = resolveProviderApiKey('GEMINI_API_KEY');
+  if (!apiKey) {
     throw new Error(
       'Google Gemini API key is not configured on the server. Configure GEMINI_API_KEY in Settings > Secrets.'
     );

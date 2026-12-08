@@ -236,4 +236,15 @@ test('computeSmartOutputTokenBudget and computeSmartHistoryWindow enforce cost-s
   assert.equal(computeSmartHistoryWindow({ complexity: 'simple' }), 4);
   assert.equal(computeSmartHistoryWindow({ complexity: 'complex', isGuest: false }), 8);
   assert.equal(normalizePromptForCache('  Hello   World!!! '), 'hello world');
+
+  const guestCoding = runSmartBrainDecision({
+    requestedModel: CATALOG[0],
+    candidateModels: CATALOG,
+    isGuest: true,
+    autoMode: true,
+    routingMode: 'same_family',
+    content: 'Build an interactive Pomodoro timer web app',
+    mode: 'coding',
+  });
+  assert.ok(guestCoding.maxOutputTokens >= 4096);
 });

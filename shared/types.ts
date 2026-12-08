@@ -8,7 +8,18 @@ export type ManualAccountType = 'personal' | 'merchant' | 'agent';
 export type ModelCapability = 'chat' | 'writing' | 'coding' | 'vision' | 'image' | 'video' | 'reasoning';
 export type ImageAspectRatio = '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1';
 export type ImageResolution = '1K' | '2K' | '4K';
-export type ProviderSlug = 'google' | 'openrouter' | 'openai' | 'anthropic' | 'deepseek';
+export type ProviderSlug =
+  | 'google'
+  | 'openrouter'
+  | 'openai'
+  | 'anthropic'
+  | 'deepseek'
+  | 'xai'
+  | 'mistral'
+  | 'groq'
+  | 'together'
+  | 'perplexity'
+  | (string & {});
 
 export interface UserProfile {
   id: string;
@@ -107,6 +118,7 @@ export interface AIModelRecord {
   maxOutputTokens: number;
   minPlanTier: number;
   isActive: boolean;
+  assignedFamilyId?: string | null;
   accessibleOnCurrentPlan?: boolean;
 }
 
@@ -243,7 +255,7 @@ export interface RuntimeConfigMap {
   defaultNewUserModelId: string;
   openrouterProfitMarginPercent?: number;
   smartBrainMode?: 'same_family' | 'cross_provider' | 'off';
-  providerFamilyVisibility?: Record<'chatgpt' | 'gemini' | 'claude' | 'grok', boolean>;
+  providerFamilyVisibility?: Record<string, boolean>;
   promoCampaign?: PromoCampaignConfig;
 }
 

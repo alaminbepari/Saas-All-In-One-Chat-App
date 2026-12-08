@@ -1,9 +1,27 @@
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import { motion } from 'motion/react';
-import { Check, Copy, FileText, Image as ImageIcon, Pencil, RefreshCw } from 'lucide-react';
+import {
+  Check,
+  Code2,
+  Copy,
+  Download,
+  FileText,
+  Globe,
+  Image as ImageIcon,
+  Link2,
+  Pencil,
+  RefreshCw,
+} from 'lucide-react';
 import { formatPostOutputUsageLabel } from '../../shared/billingLogic';
 import type { ChatMessage } from '../../shared/types';
+import {
+  downloadArtifactCode,
+  getArtifactCardSubtitle,
+  shareArtifactCode,
+  type CodingArtifact,
+} from '../lib/codingArtifactUtils';
 import { messageItemVariants } from '../lib/motionConfig';
+import { ArtifactCopySplitButton } from './CodingArtifactCanvas';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface ChatMessageRowProps {
@@ -20,6 +38,9 @@ interface ChatMessageRowProps {
   onSaveEdit: (msg: ChatMessage) => void;
   onCopy: (msg: ChatMessage) => void;
   onRegenerate: () => void;
+  artifact?: CodingArtifact | null;
+  isActiveArtifact?: boolean;
+  onOpenArtifact?: (artifactId: string) => void;
 }
 
 export const ChatMessageRow = memo(function ChatMessageRow({
@@ -36,7 +57,12 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onSaveEdit,
   onCopy,
   onRegenerate,
+  artifact,
+  isActiveArtifact = false,
+  onOpenArtifact,
 }: ChatMessageRowProps) {
+  const [artifactShareDone, setArtifactShareDone] = useState(false);
+  const [artifactDownloadDone, setArtifactDownloadDone] = useState(false);
   const isUser = msg.role === 'user';
   const usageSummary = isUser
     ? null
@@ -45,6 +71,22 @@ export const ChatMessageRow = memo(function ChatMessageRow({
         inputTokens: msg.inputTokens,
         outputTokens: msg.outputTokens,
       });
+
+  const handleShareArtifactQuick = async () => {
+    if (!artifact) return;
+    const res = await shareArtifactCode(artifact);
+    if (res !== 'failed') {
+      setArtifactShareDone(true);
+      setTimeout(() => setArtifactShareDone(false), 1600);
+    }
+  };
+
+  const handleDownloadArtifactQuick = () => {
+    if (!artifact) return;
+    downloadArtifactCode(artifact);
+    setArtifactDownloadDone(true);
+    setTimeout(() => setArtifactDownloadDone(false), 1600);
+  };
 
   return (
     <motion.article
@@ -137,15 +179,76 @@ export const ChatMessageRow = memo(function ChatMessageRow({
         </>
       ) : (
         <>
-          <div className="w-full min-w-0 max-w-full text-[14.5px] sm:text-[15px] leading-[1.65] text-[#0D0D0D] dark:text-[#ECECEC]">
-            <MarkdownRenderer content={msg.content} />
-          </div>
+          {artifact ? (
+            <div className="w-full min-w-0 max-w-full space-y-3">
+              {artifact.summaryText && (
+                <div className="w-full min-w-0 max-w-full text-[14px] sm:text-[14.5px] leading-[1.65] text-[#0D0D0D] dark:text-[#ECECEC]">
+                  <MarkdownRenderer content={artifact.summaryText} />
+                </div>
+              )}
+
+              {/* Claude-style Inline Artifact Card */}
+              <div
+                role="button"
+                tabIndex={0}
+                data-testid={`artifact-version-card-v${artifact.version}`}
+                onClick={() => onOpenArtifact?.(artifact.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onOpenArtifact?.(artifact.id);
+                  }
+                }}
+                className={`w-full max-w-[420px] text-left rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer transition-all ${
+                  isActiveArtifact
+                    ? 'border-[#D4D4D8] dark:border-[#4A4A4A] bg-white dark:bg-[#1E1E1E] shadow-[0_2px_10px_rgba(0,0,0,0.05)]'
+                    : 'border-[#E6E6E6] dark:border-[#323232] bg-white dark:bg-[#1A1A1A] hover:border-[#CFCFCF] dark:hover:border-[#4A4A4A]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className={`w-10 h-10 rounded-lg border inline-flex items-center justify-center shrink-0 ${
+                      artifact.kind === 'html'
+                        ? 'bg-[#FDF2F4] dark:bg-rose-500/15 border-[#F5D0D8] dark:border-rose-500/25 text-[#B43D56] dark:text-rose-300'
+                        : 'bg-[#F4F5FF] dark:bg-indigo-500/15 border-[#DCE0FF] dark:border-indigo-500/25 text-[#4F6BFF] dark:text-indigo-300'
+                    }`}
+                  >
+                    {artifact.previewHtml ? (
+                      <Globe className="w-4 h-4" />
+                    ) : (
+                      <Code2 className="w-4 h-4" />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-semibold text-[#0D0D0D] dark:text-white truncate">
+                      {artifact.title}
+                    </p>
+                    <p className="mt-0.5 text-[11.5px] text-[#737373] dark:text-[#9A9A9A] truncate">
+                      {getArtifactCardSubtitle(artifact)}
+                    </p>
+                  </div>
+                </div>
+
+                <ArtifactCopySplitButton
+                  artifact={artifact}
+                  compact
+                  align="right"
+                  testIdPrefix={`card-artifact-v${artifact.version}`}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="w-full min-w-0 max-w-full text-[14.5px] sm:text-[15px] leading-[1.65] text-[#0D0D0D] dark:text-[#ECECEC]">
+              <MarkdownRenderer content={msg.content} />
+            </div>
+          )}
 
           <div className="mt-2 flex flex-wrap items-center gap-1 text-[#737373] dark:text-[#9A9A9A]">
             <button
               type="button"
               onClick={() => onCopy(msg)}
               aria-label="Copy response"
+              title="Copy"
               className="p-1.5 rounded-lg hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] active:scale-95 transition-all duration-150"
             >
               {isCopied ? (
@@ -155,11 +258,43 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               )}
             </button>
 
+            {artifact && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleShareArtifactQuick()}
+                  aria-label="Share artifact"
+                  title="Share"
+                  className="p-1.5 rounded-lg hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] active:scale-95 transition-all duration-150"
+                >
+                  {artifactShareDone ? (
+                    <Check className="w-4 h-4 text-emerald-600" />
+                  ) : (
+                    <Link2 className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadArtifactQuick}
+                  aria-label="Download artifact file"
+                  title="Download file"
+                  className="p-1.5 rounded-lg hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] active:scale-95 transition-all duration-150"
+                >
+                  {artifactDownloadDone ? (
+                    <Check className="w-4 h-4 text-emerald-600" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                </button>
+              </>
+            )}
+
             {isLastAssistant && !isStreaming && (
               <button
                 type="button"
                 onClick={onRegenerate}
                 aria-label="Regenerate response"
+                title="Regenerate"
                 className="p-1.5 rounded-lg hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#2F2F2F] active:scale-95 transition-all duration-150"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -181,3 +316,4 @@ export const ChatMessageRow = memo(function ChatMessageRow({
     </motion.article>
   );
 });
+
