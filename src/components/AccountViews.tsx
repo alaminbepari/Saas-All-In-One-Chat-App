@@ -65,6 +65,68 @@ import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { BkashBrandIcon, NagadBrandIcon } from './PaymentBrandIcons';
 import { PWAInstallButton } from './PWAInstallButton';
 
+/* ===================== CIRCULAR QUOTA RING ===================== */
+function QuotaProgressCircle({
+  percent,
+  label,
+  strokeClass,
+  trackClass = 'text-slate-200 dark:text-[#1A2033]',
+  subLabel = 'Remaining',
+}: {
+  percent: number;
+  label: string;
+  strokeClass: string;
+  trackClass?: string;
+  subLabel?: string;
+}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const radius = 29;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference - (clamped / 100) * circumference;
+
+  return (
+    <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3.5 flex items-center gap-3.5">
+      <div className="relative w-[72px] h-[72px] shrink-0 flex items-center justify-center">
+        <svg className="w-[72px] h-[72px] -rotate-90" viewBox="0 0 72 72" aria-hidden="true">
+          <circle
+            cx="36"
+            cy="36"
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="6"
+            className={trackClass}
+          />
+          <circle
+            cx="36"
+            cy="36"
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="6"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={dashOffset}
+            className={`${strokeClass} transition-[stroke-dashoffset] duration-500 ease-out`}
+          />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center leading-none">
+          <span className="font-mono text-[13px] font-bold text-slate-950 dark:text-white tabular-nums">
+            {clamped}%
+          </span>
+        </div>
+      </div>
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{label}</p>
+        <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+          {clamped}% left
+        </p>
+        <p className="mt-0.5 text-[10.5px] text-slate-400 dark:text-slate-500">{subLabel}</p>
+      </div>
+    </div>
+  );
+}
+
 /* ===================== USAGE & QUOTAS VIEW ===================== */
 export function UsageCreditsView({
   user,
@@ -117,18 +179,61 @@ export function UsageCreditsView({
   ).sort((a, b) => a.day.localeCompare(b.day));
 
   const qs = user.quotaStatus;
-  const dailyChatPct = qs
-    ? Math.min(100, Math.round((qs.dailyChatRemaining / Math.max(1, qs.dailyChatLimit)) * 100))
-    : 100;
-  const weeklyChatPct = qs
-    ? Math.min(100, Math.round((qs.weeklyChatRemaining / Math.max(1, qs.weeklyChatLimit)) * 100))
-    : 100;
-  const monthlyImgPct = qs
-    ? Math.min(
-        100,
-        Math.round((qs.monthlyImagesRemaining / Math.max(1, qs.monthlyImagesLimit)) * 100)
-      )
-    : 100;
+  const toPct = (remaining: number, limit: number) =>
+    Math.max(0, Math.min(100, Math.round((remaining / Math.max(1, limit)) * 100)));
+
+  const dailyChatPct = qs ? toPct(qs.dailyChatRemaining, qs.dailyChatLimit) : 100;
+  const weeklyChatPct = qs ? toPct(qs.weeklyChatRemaining, qs.weeklyChatLimit) : 100;
+  const monthlyImgPct = qs ? toPct(qs.monthlyImagesRemaining, qs.monthlyImagesLimit) : 100;
+
+  const extraRings: Array<{
+    key: string;
+    percent: number;
+    label: string;
+    strokeClass: string;
+    subLabel: string;
+  }> = [];
+
+  if (qs) {
+    if (qs.limits.dailySmartChat > 0) {
+      const rem = Math.max(0, qs.limits.dailySmartChat - qs.usage.dailySmartChatUsed);
+      extraRings.push({
+        key: 'smart',
+        percent: toPct(rem, qs.limits.dailySmartChat),
+        label: 'Smart Models',
+        strokeClass: 'text-sky-500',
+        subLabel: 'Daily tier',
+      });
+    }
+    if (qs.limits.dailyFlagshipChat > 0) {
+      const rem = Math.max(0, qs.limits.dailyFlagshipChat - qs.usage.dailyFlagshipChatUsed);
+      extraRings.push({
+        key: 'flagship',
+        percent: toPct(rem, qs.limits.dailyFlagshipChat),
+        label: 'Flagship Models',
+        strokeClass: 'text-amber-500',
+        subLabel: 'Daily tier',
+      });
+    }
+    if (qs.monthlyVideosLimit > 0) {
+      extraRings.push({
+        key: 'videos',
+        percent: toPct(qs.monthlyVideosRemaining, qs.monthlyVideosLimit),
+        label: 'Monthly Videos',
+        strokeClass: 'text-violet-500',
+        subLabel: 'Video Studio',
+      });
+    }
+    if (qs.monthlyTrioLimit > 0) {
+      extraRings.push({
+        key: 'trio',
+        percent: toPct(qs.monthlyTrioRemaining, qs.monthlyTrioLimit),
+        label: '3-AI Trio Agent',
+        strokeClass: 'text-rose-500',
+        subLabel: 'Monthly pool',
+      });
+    }
+  }
 
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-6 py-5 sm:py-8">
@@ -138,8 +243,8 @@ export function UsageCreditsView({
             Usage &amp; Quotas
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Track your daily burst, weekly auto-reset pool, monthly image &amp; video allowances, and
-            recent AI activity.
+            Track your daily allowance, weekly auto-reset pool, monthly studio quotas, and recent AI
+            activity.
           </p>
         </div>
 
@@ -153,144 +258,83 @@ export function UsageCreditsView({
           </div>
         )}
 
-        {/* Live 3-Layer Quota Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Daily Chat Allowance</p>
-            <p className="mt-2 font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
-              {qs ? qs.dailyChatRemaining.toLocaleString() : '—'}
-              <span className="text-xs font-normal text-slate-400">
-                {' '}
-                / {qs ? qs.dailyChatLimit.toLocaleString() : '—'}
+        {/* Active Plan & Circular Quota Rings */}
+        <div className="rounded-2xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 space-y-4 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <span className="font-medium text-slate-500 dark:text-slate-400">
+                Active Workspace Plan
               </span>
-            </p>
-            <div className="mt-3 h-1.5 rounded-full bg-slate-200 dark:bg-[#1B2234] overflow-hidden">
-              <div
-                className="h-full bg-[#4F6BFF] rounded-full transition-all"
-                style={{ width: `${dailyChatPct}%` }}
-              />
+              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                · {user.planName} ({user.billingCycle})
+              </span>
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                · Renews {new Date(user.cycleRenewsAt).toLocaleDateString()}
+              </span>
             </div>
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              {qs ? `Resets in ${formatResetCountdown(qs.windows.dailyResetsAtIso)}` : 'Daily reset'}
-            </p>
+
+            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 tabular-nums">
+              <span>{totals.totalRequests.toLocaleString()} requests</span>
+              <span aria-hidden="true">·</span>
+              <span>4K / Pro images count as 2×</span>
+            </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Weekly Auto-Reset Pool</p>
-            <p className="mt-2 font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
-              {qs ? qs.weeklyChatRemaining.toLocaleString() : '—'}
-              <span className="text-xs font-normal text-slate-400">
-                {' '}
-                / {qs ? qs.weeklyChatLimit.toLocaleString() : '—'}
-              </span>
-            </p>
-            <div className="mt-3 h-1.5 rounded-full bg-slate-200 dark:bg-[#1B2234] overflow-hidden">
-              <div
-                className="h-full bg-emerald-500 rounded-full transition-all"
-                style={{ width: `${weeklyChatPct}%` }}
-              />
-            </div>
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              {qs ? `Resets in ${formatResetCountdown(qs.windows.weeklyResetsAtIso)}` : '7-day cycle'}
-            </p>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <QuotaProgressCircle
+              percent={dailyChatPct}
+              label="Today's Chat"
+              strokeClass="text-[#4F6BFF]"
+              subLabel={
+                qs
+                  ? `Resets in ${formatResetCountdown(qs.windows.dailyResetsAtIso)}`
+                  : 'Daily allowance'
+              }
+            />
+            <QuotaProgressCircle
+              percent={weeklyChatPct}
+              label="Weekly Auto-Reset"
+              strokeClass="text-emerald-500"
+              subLabel={
+                qs
+                  ? `Resets in ${formatResetCountdown(qs.windows.weeklyResetsAtIso)}`
+                  : 'Weekly pool'
+              }
+            />
+            <QuotaProgressCircle
+              percent={monthlyImgPct}
+              label="Monthly Images"
+              strokeClass="text-indigo-500"
+              subLabel="Studio allowance"
+            />
           </div>
 
-          <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Monthly Images</p>
-            <p className="mt-2 font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
-              {qs ? qs.monthlyImagesRemaining.toLocaleString() : '—'}
-              <span className="text-xs font-normal text-slate-400">
-                {' '}
-                / {qs ? qs.monthlyImagesLimit.toLocaleString() : '—'}
-              </span>
-            </p>
-            <div className="mt-3 h-1.5 rounded-full bg-slate-200 dark:bg-[#1B2234] overflow-hidden">
-              <div
-                className="h-full bg-indigo-500 rounded-full transition-all"
-                style={{ width: `${monthlyImgPct}%` }}
-              />
+          {extraRings.length > 0 && (
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 ${
+                extraRings.length >= 4
+                  ? 'lg:grid-cols-4'
+                  : extraRings.length === 3
+                    ? 'lg:grid-cols-3'
+                    : 'lg:grid-cols-2'
+              } gap-3 pt-1`}
+            >
+              {extraRings.map((ring) => (
+                <QuotaProgressCircle
+                  key={ring.key}
+                  percent={ring.percent}
+                  label={ring.label}
+                  strokeClass={ring.strokeClass}
+                  subLabel={ring.subLabel}
+                />
+              ))}
             </div>
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              {qs
-                ? `Today: ${qs.dailyImagesRemaining}/${qs.dailyImagesLimit} · Week: ${qs.weeklyImagesRemaining}/${qs.weeklyImagesLimit}`
-                : 'Image Studio'}
-            </p>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Active Plan &amp; Activity</p>
-            <p className="mt-2 font-mono text-lg font-bold text-slate-950 dark:text-white tabular-nums">
-              {user.planName}
-            </p>
-            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              {totals.totalRequests.toLocaleString()} total requests
-            </p>
-            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              Renews {new Date(user.cycleRenewsAt).toLocaleDateString()}
-            </p>
-          </div>
+          )}
         </div>
-
-        {/* Tier Breakdown Strip (when Smart / Flagship / Videos / Trio are included) */}
-        {qs && (
-          <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-              <span>
-                Fast Chat:{' '}
-                <strong className="text-slate-950 dark:text-white">
-                  {Math.max(0, qs.limits.dailyFastChat - qs.usage.dailyFastChatUsed)}/
-                  {qs.limits.dailyFastChat}
-                </strong>{' '}
-                today
-              </span>
-              {qs.limits.dailySmartChat > 0 && (
-                <span>
-                  Smart Models:{' '}
-                  <strong className="text-slate-950 dark:text-white">
-                    {Math.max(0, qs.limits.dailySmartChat - qs.usage.dailySmartChatUsed)}/
-                    {qs.limits.dailySmartChat}
-                  </strong>{' '}
-                  today
-                </span>
-              )}
-              {qs.limits.dailyFlagshipChat > 0 && (
-                <span>
-                  Flagship:{' '}
-                  <strong className="text-slate-950 dark:text-white">
-                    {Math.max(0, qs.limits.dailyFlagshipChat - qs.usage.dailyFlagshipChatUsed)}/
-                    {qs.limits.dailyFlagshipChat}
-                  </strong>{' '}
-                  today
-                </span>
-              )}
-              {qs.monthlyVideosLimit > 0 && (
-                <span>
-                  Videos:{' '}
-                  <strong className="text-slate-950 dark:text-white">
-                    {qs.monthlyVideosRemaining}/{qs.monthlyVideosLimit}
-                  </strong>{' '}
-                  mo
-                </span>
-              )}
-              {qs.monthlyTrioLimit > 0 && (
-                <span>
-                  Trio Agent:{' '}
-                  <strong className="text-slate-950 dark:text-white">
-                    {qs.monthlyTrioRemaining}/{qs.monthlyTrioLimit}
-                  </strong>{' '}
-                  mo
-                </span>
-              )}
-            </div>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-              4K / Pro images count as 2×
-            </span>
-          </div>
-        )}
 
         {/* Daily AI Activity Chart */}
         {chartData.length > 0 && (
-          <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5">
+          <div className="rounded-2xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 shadow-sm">
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white mb-4">
               Daily AI Requests
             </h2>
@@ -317,7 +361,7 @@ export function UsageCreditsView({
         )}
 
         {/* AI Request History */}
-        <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C]">
+        <div className="rounded-2xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] shadow-sm">
           <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#1B2030] flex items-center justify-between gap-4">
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
               Recent AI Activity ({logs.length})
@@ -328,7 +372,11 @@ export function UsageCreditsView({
           </div>
 
           {loading ? (
-            <div className="p-8 text-center text-sm text-slate-500">Loading usage records...</div>
+            <div className="p-5 space-y-2.5 animate-pulse">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="h-9 rounded-lg bg-slate-100 dark:bg-[#161B2B]" />
+              ))}
+            </div>
           ) : logs.length === 0 ? (
             <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
               No AI requests logged yet. Send a message in AI Chat to record live usage here.
@@ -707,66 +755,24 @@ export function SubscriptionBillingView({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Today&apos;s Chat</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      {qs ? formatResetCountdown(qs.windows.dailyResetsAtIso) : '24h'}
-                    </span>
-                  </div>
-                  <p className="font-mono text-sm font-bold text-slate-950 dark:text-white tabular-nums">
-                    {qs ? `${qs.dailyChatRemaining.toLocaleString()} / ${qs.dailyChatLimit.toLocaleString()}` : 'Ready'}{' '}
-                    <span className="text-[11px] font-normal text-slate-500">left</span>
-                  </p>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#1A2033] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-[#4F6BFF] transition-all"
-                      style={{ width: `${dailyChatPct}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Weekly Auto-Reset</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      {qs ? formatResetCountdown(qs.windows.weeklyResetsAtIso) : '7d'}
-                    </span>
-                  </div>
-                  <p className="font-mono text-sm font-bold text-slate-950 dark:text-white tabular-nums">
-                    {qs ? `${qs.weeklyChatRemaining.toLocaleString()} / ${qs.weeklyChatLimit.toLocaleString()}` : 'Ready'}{' '}
-                    <span className="text-[11px] font-normal text-slate-500">left</span>
-                  </p>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#1A2033] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-emerald-500 transition-all"
-                      style={{ width: `${weeklyChatPct}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Monthly Images</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      {qs && qs.monthlyVideosLimit > 0
-                        ? `${qs.monthlyVideosRemaining}/${qs.monthlyVideosLimit} vid`
-                        : qs
-                          ? `${qs.dailyImagesRemaining}/${qs.dailyImagesLimit} today`
-                          : 'Monthly'}
-                    </span>
-                  </div>
-                  <p className="font-mono text-sm font-bold text-slate-950 dark:text-white tabular-nums">
-                    {qs ? `${qs.monthlyImagesRemaining.toLocaleString()} / ${qs.monthlyImagesLimit.toLocaleString()}` : 'Ready'}{' '}
-                    <span className="text-[11px] font-normal text-slate-500">left</span>
-                  </p>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#1A2033] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-indigo-500 transition-all"
-                      style={{ width: `${monthlyImgPct}%` }}
-                    />
-                  </div>
-                </div>
+                <QuotaProgressCircle
+                  percent={dailyChatPct}
+                  label="Today's Chat"
+                  strokeClass="text-[#4F6BFF]"
+                  subLabel="Daily allowance"
+                />
+                <QuotaProgressCircle
+                  percent={weeklyChatPct}
+                  label="Weekly Auto-Reset"
+                  strokeClass="text-emerald-500"
+                  subLabel="Weekly pool"
+                />
+                <QuotaProgressCircle
+                  percent={monthlyImgPct}
+                  label="Monthly Images"
+                  strokeClass="text-indigo-500"
+                  subLabel="Studio allowance"
+                />
               </div>
             </div>
 
@@ -875,12 +881,12 @@ export function SubscriptionBillingView({
                   plan.tierLevel === 0
                     ? 'Free Tier'
                     : plan.tierLevel === 1
-                      ? 'Student #1'
+                      ? 'Starter · Everyday AI'
                       : plan.tierLevel === 2
-                        ? 'Student #2 · Most Popular'
+                        ? 'Pro · Most Popular'
                         : plan.tierLevel === 3
-                          ? 'Developer · Pro Trio AI'
-                          : 'Business · Flagship Trio AI';
+                          ? 'Business · Pro Trio AI'
+                          : 'Agency · Flagship Trio';
 
                 const ctaLabel = isCurrent
                   ? 'Current Plan'
@@ -1000,24 +1006,30 @@ export function SubscriptionBillingView({
                       )}
                     </div>
 
-                    {/* 3-Layer Quota Specs (No Credits) */}
-                    <div className="mt-4 grid grid-cols-3 gap-1.5 rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-2.5 text-center">
+                    {/* 3-Layer Quota Specs (Chat, Images & Videos) */}
+                    <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-2.5 text-center">
                       <div>
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Daily Chat</p>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Daily</p>
                         <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
                           {dailyChatTotal.toLocaleString()}/d
                         </p>
                       </div>
-                      <div className="border-x border-slate-200/80 dark:border-[#1B2030]">
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Weekly Reset</p>
+                      <div className="sm:border-x border-slate-200/80 dark:border-[#1B2030]">
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Weekly</p>
                         <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
                           {weeklyChatTotal.toLocaleString()}/w
                         </p>
                       </div>
-                      <div>
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Images/Mo</p>
+                      <div className="sm:border-r border-slate-200/80 dark:border-[#1B2030]">
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Images</p>
                         <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
                           {quotas.monthlyImages.toLocaleString()}/mo
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Videos</p>
+                        <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                          {quotas.monthlyVideos > 0 ? `${quotas.monthlyVideos.toLocaleString()}/mo` : '—'}
                         </p>
                       </div>
                     </div>
@@ -1074,10 +1086,10 @@ export function SubscriptionBillingView({
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
                       <div>
                         <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                          Free &amp; Student Plans
+                          Personal &amp; Creator Plans
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Pocket-friendly plans built for everyday learning, study notes, thesis &amp; coding.
+                          Affordable plans built for daily chat, study, research, coding &amp; creative media.
                         </p>
                       </div>
                       <span className="text-[11px] font-mono text-slate-400">
@@ -1099,7 +1111,7 @@ export function SubscriptionBillingView({
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
                       <div>
                         <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                          Developer &amp; Business Plans
+                          Business &amp; Agency Plans
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
                           High-volume weekly pools, flagship reasoning models &amp; full 3-AI Trio Agent power.
@@ -1485,15 +1497,18 @@ export function SettingsProfileView({
               className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-4"
             >
               <div>
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Default Model for New Chats
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Default &amp; Background AI Model
                 </span>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+                  Used automatically for new chats, background Auto routing, Writing Agent, and built-in workspace tasks.
+                </p>
                 <ModelSelectorDropdown
                   models={models.filter((m) => isChatCapableModel(m))}
                   selectedModelId={defaultModelId}
                   onSelectModel={setDefaultModelId}
                   variant="field"
-                  label="Default Model for New Chats"
+                  label="Default & Background AI Model"
                   emptyText="No active chat models"
                 />
               </div>

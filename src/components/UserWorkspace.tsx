@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   Library,
+  Loader2,
   Lock,
   LogOut,
   Megaphone,
@@ -72,6 +73,10 @@ import {
   stripAndroidLaunchParams,
 } from '../../shared/twaUtils';
 import { api } from '../lib/api';
+import {
+  reconcileConversations,
+  reconcileProjects,
+} from '../lib/conversationHistoryUtils';
 import {
   expandCollapseVariants,
   pageRouteVariants,
@@ -222,11 +227,20 @@ export function UserWorkspace({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [deletingConvId, setDeletingConvId] = useState<string | null>(null);
+  const [confirmDeleteConv, setConfirmDeleteConv] = useState<Conversation | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'saved'>('all');
   const workspaceRootRef = useRef<HTMLDivElement | null>(null);
+  const serverConversationsRef = useRef<Conversation[]>([]);
+  const cloudConversationsRef = useRef<Conversation[]>([]);
+  const deletedConvIdsRef = useRef<Set<string>>(new Set());
+  const serverProjectsRef = useRef<ProjectRecord[]>([]);
+  const cloudProjectsRef = useRef<ProjectRecord[]>([]);
+  const deletedProjectIdsRef = useRef<Set<string>>(new Set());
 
   const [guestQuota, setGuestQuota] = useState<GuestQuotaState>({
     used: 0,
@@ -278,44 +292,6 @@ export function UserWorkspace({
     }
   }, [userId]);
 
-  const loadConversations = useCallback(
-    async (q = '', projId: string | null = activeProjectId) => {
-      if (!userId) {
-        setConversations([]);
-        return;
-      }
-      try {
-        const res = await api.getConversations({
-          q: q || undefined,
-          projectId: projId || undefined,
-        });
-        setConversations(res.conversations);
-      } catch {
-        // ignore
-      }
-    },
-    [userId, activeProjectId]
-  );
-
-  const loadProjects = useCallback(async () => {
-    if (!userId) {
-      setProjects([]);
-      return;
-    }
-    try {
-      const res = await api.getProjects();
-      setProjects(res.projects);
-    } catch {
-      // ignore
-    }
-  }, [userId]);
-
-  useEffect(() => {
-    void loadModelsAndCatalog();
-    void loadConversations();
-    void loadProjects();
-  }, [loadModelsAndCatalog, loadConversations, loadProjects]);
-
   const searchQueryRef = useRef(searchQuery);
   const activeProjectIdRef = useRef(activeProjectId);
   useEffect(() => {
@@ -325,53 +301,121 @@ export function UserWorkspace({
     activeProjectIdRef.current = activeProjectId;
   }, [activeProjectId]);
 
+  const syncMergedConversations = useCallback(
+    (qOverride?: string, projOverride?: string | null) => {
+      const qVal = qOverride !== undefined ? qOverride : searchQueryRef.current;
+      const projVal = projOverride !== undefined ? projOverride : activeProjectIdRef.current;
+      setConversations(
+        reconcileConversations({
+          serverConversations: serverConversationsRef.current,
+          cloudConversations: cloudConversationsRef.current,
+          deletedIds: deletedConvIdsRef.current,
+          searchQuery: qVal,
+          activeProjectId: projVal,
+        })
+      );
+    },
+    []
+  );
+
+  const syncMergedProjects = useCallback(() => {
+    setProjects(
+      reconcileProjects({
+        serverProjects: serverProjectsRef.current,
+        cloudProjects: cloudProjectsRef.current,
+        deletedIds: deletedProjectIdsRef.current,
+      })
+    );
+  }, []);
+
+  const loadConversations = useCallback(
+    async (q = '', projId: string | null = activeProjectId) => {
+      if (!userId) {
+        serverConversationsRef.current = [];
+        cloudConversationsRef.current = [];
+        deletedConvIdsRef.current.clear();
+        setConversations([]);
+        return;
+      }
+      try {
+        const res = await api.getConversations({
+          q: q || undefined,
+          projectId: projId || undefined,
+        });
+        serverConversationsRef.current = res.conversations.filter(
+          (c) => !deletedConvIdsRef.current.has(c.id)
+        );
+        syncMergedConversations(q, projId);
+      } catch {
+        syncMergedConversations(q, projId);
+      }
+    },
+    [userId, activeProjectId, syncMergedConversations]
+  );
+
+  const loadProjects = useCallback(async () => {
+    if (!userId) {
+      serverProjectsRef.current = [];
+      cloudProjectsRef.current = [];
+      deletedProjectIdsRef.current.clear();
+      setProjects([]);
+      return;
+    }
+    try {
+      const res = await api.getProjects();
+      serverProjectsRef.current = res.projects.filter(
+        (p) => !deletedProjectIdsRef.current.has(p.id)
+      );
+      syncMergedProjects();
+    } catch {
+      syncMergedProjects();
+    }
+  }, [userId, syncMergedProjects]);
+
+  useEffect(() => {
+    deletedConvIdsRef.current.clear();
+    deletedProjectIdsRef.current.clear();
+    serverConversationsRef.current = [];
+    cloudConversationsRef.current = [];
+    serverProjectsRef.current = [];
+    cloudProjectsRef.current = [];
+    setHistoryError(null);
+  }, [userId]);
+
+  useEffect(() => {
+    void loadModelsAndCatalog();
+    void loadConversations();
+    void loadProjects();
+  }, [loadModelsAndCatalog, loadConversations, loadProjects]);
+
   // Real-time Firebase Firestore cloud sync for verified Google-authenticated users
   useEffect(() => {
     if (!firebaseUid || !userId) return;
     const unsubProjects = subscribeFirestoreProjects(firebaseUid, (cloudProjects) => {
-      if (cloudProjects.length === 0) return;
-      setProjects((prev) => {
-        const merged = new Map<string, ProjectRecord>();
-        for (const p of prev) merged.set(p.id, p);
-        for (const cp of cloudProjects) {
-          if (!merged.has(cp.id)) merged.set(cp.id, cp);
-        }
-        return Array.from(merged.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      });
+      cloudProjectsRef.current = cloudProjects;
+      syncMergedProjects();
     });
 
     const unsubConversations = subscribeFirestoreConversations(firebaseUid, (cloudConvs) => {
-      if (cloudConvs.length === 0) return;
-      const activeQ = searchQueryRef.current.trim().toLowerCase();
-      const activeProj = activeProjectIdRef.current;
-      const filteredCloud = cloudConvs.filter((cc) => {
-        if (activeProj && cc.projectId !== activeProj) return false;
-        if (activeQ && !cc.title.toLowerCase().includes(activeQ)) return false;
-        return true;
-      });
-      if (filteredCloud.length === 0) return;
-
-      setConversations((prev) => {
-        const merged = new Map<string, Conversation>();
-        for (const c of prev) merged.set(c.id, c);
-        for (const cc of filteredCloud) {
-          const existing = merged.get(cc.id);
-          if (!existing || cc.updatedAt > existing.updatedAt) {
-            merged.set(cc.id, existing ? { ...existing, ...cc } : cc);
-          }
+      cloudConversationsRef.current = cloudConvs;
+      // Clear tombstones once Firestore confirms the conversation is gone from cloud
+      const cloudIdSet = new Set(cloudConvs.map((c) => c.id));
+      for (const deletedId of Array.from(deletedConvIdsRef.current)) {
+        if (
+          !cloudIdSet.has(deletedId) &&
+          !serverConversationsRef.current.some((c) => c.id === deletedId)
+        ) {
+          deletedConvIdsRef.current.delete(deletedId);
         }
-        return Array.from(merged.values()).sort((a, b) => {
-          if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-          return b.updatedAt.localeCompare(a.updatedAt);
-        });
-      });
+      }
+      syncMergedConversations();
     });
 
     return () => {
       unsubProjects();
       unsubConversations();
     };
-  }, [firebaseUid, userId]);
+  }, [firebaseUid, userId, syncMergedConversations, syncMergedProjects]);
 
   useEffect(() => {
     if (!userId) {
@@ -419,6 +463,7 @@ export function UserWorkspace({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        setConfirmDeleteConv(null);
         setAccountMenuOpen(false);
         setMobileMenuOpen(false);
         setCreatingProject(false);
@@ -522,68 +567,138 @@ export function UserWorkspace({
     }
   };
 
+  const applyOptimisticConversationPatch = useCallback(
+    (id: string, patch: Partial<Conversation>) => {
+      const nowIso = new Date().toISOString();
+      serverConversationsRef.current = serverConversationsRef.current.map((c) =>
+        c.id === id ? { ...c, ...patch, updatedAt: nowIso } : c
+      );
+      cloudConversationsRef.current = cloudConversationsRef.current.map((c) =>
+        c.id === id ? { ...c, ...patch, updatedAt: nowIso } : c
+      );
+      syncMergedConversations();
+      setActiveConversation((prev) =>
+        prev && prev.id === id ? { ...prev, ...patch, updatedAt: nowIso } : prev
+      );
+    },
+    [syncMergedConversations]
+  );
+
   const handleRenameSubmit = async (id: string) => {
     const trimmed = renameDraft.trim();
     setRenamingId(null);
     if (!trimmed) return;
+    setHistoryError(null);
+    const existingConv = conversations.find((c) => c.id === id);
+    applyOptimisticConversationPatch(id, { title: trimmed });
+
+    let serverConv: Conversation | null = null;
     try {
       const res = await api.updateConversation(id, { title: trimmed });
-      await loadConversations(searchQuery, activeProjectId);
-      if (activeConversation?.id === id) {
-        setActiveConversation((prev) => (prev ? { ...prev, title: trimmed } : null));
-      }
-      if (firebaseUid && res.conversation) {
-        void upsertFirestoreConversation(firebaseUid, res.conversation).catch(() => {});
-      }
+      serverConv = res.conversation;
     } catch {
-      // Handled globally if 401; ignore transient mutation error
+      // Conversation may exist only in Firestore cloud sync; still persist there
     }
+
+    if (firebaseUid) {
+      const targetConv = serverConv || (existingConv ? { ...existingConv, title: trimmed } : null);
+      if (targetConv) {
+        void upsertFirestoreConversation(firebaseUid, targetConv).catch(() => {});
+      }
+    }
+    await loadConversations(searchQuery, activeProjectId);
   };
 
   const handleToggleSave = async (conv: Conversation) => {
+    setHistoryError(null);
+    const nextSaved = !conv.isSaved;
+    applyOptimisticConversationPatch(conv.id, { isSaved: nextSaved });
+
+    let serverConv: Conversation | null = null;
     try {
-      const updated = await api.updateConversation(conv.id, { isSaved: !conv.isSaved });
-      await loadConversations(searchQuery, activeProjectId);
-      if (activeConversation?.id === conv.id) {
-        setActiveConversation(updated.conversation);
-      }
-      if (firebaseUid && updated.conversation) {
-        void upsertFirestoreConversation(firebaseUid, updated.conversation).catch(() => {});
-      }
+      const updated = await api.updateConversation(conv.id, { isSaved: nextSaved });
+      serverConv = updated.conversation;
     } catch {
-      // Handled globally if 401
+      // Cloud-only conversation fallback
     }
+
+    if (firebaseUid) {
+      void upsertFirestoreConversation(
+        firebaseUid,
+        serverConv || { ...conv, isSaved: nextSaved }
+      ).catch(() => {});
+    }
+    await loadConversations(searchQuery, activeProjectId);
   };
 
   const handleTogglePin = async (conv: Conversation) => {
+    setHistoryError(null);
+    const nextPinned = !conv.isPinned;
+    applyOptimisticConversationPatch(conv.id, { isPinned: nextPinned });
+
+    let serverConv: Conversation | null = null;
     try {
-      const updated = await api.updateConversation(conv.id, { isPinned: !conv.isPinned });
-      await loadConversations(searchQuery, activeProjectId);
-      if (activeConversation?.id === conv.id) {
-        setActiveConversation(updated.conversation);
-      }
-      if (firebaseUid && updated.conversation) {
-        void upsertFirestoreConversation(firebaseUid, updated.conversation).catch(() => {});
-      }
+      const updated = await api.updateConversation(conv.id, { isPinned: nextPinned });
+      serverConv = updated.conversation;
     } catch {
-      // Handled globally if 401
+      // Cloud-only conversation fallback
     }
+
+    if (firebaseUid) {
+      void upsertFirestoreConversation(
+        firebaseUid,
+        serverConv || { ...conv, isPinned: nextPinned }
+      ).catch(() => {});
+    }
+    await loadConversations(searchQuery, activeProjectId);
   };
 
   const handleDeleteConversation = async (id: string) => {
+    if (deletingConvId === id) return;
+    setHistoryError(null);
+    setDeletingConvId(id);
+
+    // Tombstone & remove optimistically so neither SQLite reload nor Firestore snapshot resurrects it
+    deletedConvIdsRef.current.add(id);
+    serverConversationsRef.current = serverConversationsRef.current.filter((c) => c.id !== id);
+    cloudConversationsRef.current = cloudConversationsRef.current.filter((c) => c.id !== id);
+    syncMergedConversations();
+
+    if (activeConversation?.id === id) {
+      setActiveConversation(null);
+      setMessages([]);
+    }
+
     try {
-      await api.deleteConversation(id);
-      if (activeConversation?.id === id) {
-        setActiveConversation(null);
-        setMessages([]);
-      }
+      const tasks: Promise<unknown>[] = [api.deleteConversation(id)];
       if (firebaseUid) {
-        void deleteFirestoreConversation(firebaseUid, id).catch(() => {});
+        tasks.push(deleteFirestoreConversation(firebaseUid, id));
       }
+      const results = await Promise.allSettled(tasks);
+      const serverOk = results[0]?.status === 'fulfilled';
+      const cloudOk = !firebaseUid || (results[1]?.status === 'fulfilled' && results[1].value !== false);
+
+      if (!serverOk && !cloudOk) {
+        const reason =
+          results[0]?.status === 'rejected' && results[0].reason instanceof Error
+            ? results[0].reason.message
+            : 'Unable to delete chat history right now. Please try again.';
+        deletedConvIdsRef.current.delete(id);
+        setHistoryError(reason);
+        await loadConversations(searchQuery, activeProjectId);
+        return;
+      }
+
       await loadConversations(searchQuery, activeProjectId);
       await loadProjects();
-    } catch {
-      // Handled globally if 401
+    } catch (err) {
+      deletedConvIdsRef.current.delete(id);
+      setHistoryError(
+        err instanceof Error ? err.message : 'Unable to delete chat history right now.'
+      );
+      await loadConversations(searchQuery, activeProjectId);
+    } finally {
+      setDeletingConvId((curr) => (curr === id ? null : curr));
     }
   };
 
@@ -611,18 +726,26 @@ export function UserWorkspace({
   };
 
   const handleDeleteProject = async (id: string) => {
+    setHistoryError(null);
+    deletedProjectIdsRef.current.add(id);
+    serverProjectsRef.current = serverProjectsRef.current.filter((p) => p.id !== id);
+    cloudProjectsRef.current = cloudProjectsRef.current.filter((p) => p.id !== id);
+    syncMergedProjects();
+    if (activeProjectId === id) {
+      setActiveProjectId(null);
+    }
+
     try {
-      await api.deleteProject(id);
+      const tasks: Promise<unknown>[] = [api.deleteProject(id)];
       if (firebaseUid) {
-        void deleteFirestoreProject(firebaseUid, id).catch(() => {});
+        tasks.push(deleteFirestoreProject(firebaseUid, id));
       }
-      if (activeProjectId === id) {
-        setActiveProjectId(null);
-      }
+      await Promise.allSettled(tasks);
       await loadProjects();
       await loadConversations(searchQuery, activeProjectId === id ? null : activeProjectId);
     } catch {
-      // Handled globally if 401
+      deletedProjectIdsRef.current.delete(id);
+      await loadProjects();
     }
   };
 
@@ -714,14 +837,17 @@ export function UserWorkspace({
             </button>
             <div
               className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
-                isSelected
+                isSelected || deletingConvId === conv.id
                   ? 'opacity-100'
-                  : 'opacity-40 active:opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100'
+                  : 'opacity-75 active:opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100'
               }`}
             >
               <button
                 type="button"
-                onClick={() => void handleTogglePin(conv)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleTogglePin(conv);
+                }}
                 aria-label={conv.isPinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
                 className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white"
               >
@@ -729,7 +855,8 @@ export function UserWorkspace({
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   setRenamingId(conv.id);
                   setRenameDraft(conv.title);
                 }}
@@ -740,11 +867,19 @@ export function UserWorkspace({
               </button>
               <button
                 type="button"
-                onClick={() => void handleDeleteConversation(conv.id)}
+                disabled={deletingConvId === conv.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmDeleteConv(conv);
+                }}
                 aria-label={`Delete ${conv.title}`}
-                className="p-1.5 rounded-lg text-[#737373] hover:text-red-500"
+                className="p-1.5 rounded-lg text-[#737373] hover:text-red-500 disabled:opacity-50"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                {deletingConvId === conv.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
               </button>
             </div>
           </>
@@ -1202,6 +1337,23 @@ export function UserWorkspace({
               </button>
             )}
           </div>
+
+          {historyError && (
+            <div
+              role="alert"
+              className="mx-2 mb-2 px-2.5 py-2 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 text-[11.5px] text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
+            >
+              <span className="leading-snug">{historyError}</span>
+              <button
+                type="button"
+                onClick={() => setHistoryError(null)}
+                aria-label="Dismiss error"
+                className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-500/20 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {recentConversations.length > 0 ? (
             <div className="space-y-0.5">
@@ -1697,11 +1849,19 @@ export function UserWorkspace({
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleDeleteConversation(c.id)}
+                              disabled={deletingConvId === c.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeleteConv(c);
+                              }}
                               aria-label={`Delete ${c.title}`}
-                              className="p-2 rounded-lg border border-[#E5E5E5] dark:border-[#383838] text-[#737373] hover:text-red-500 transition-colors"
+                              className="p-2 rounded-lg border border-[#E5E5E5] dark:border-[#383838] text-[#737373] hover:text-red-500 transition-colors disabled:opacity-50"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              {deletingConvId === c.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
                             </button>
                           </div>
                         </div>
@@ -1948,12 +2108,12 @@ export function UserWorkspace({
                           plan.tierLevel === 0
                             ? 'Free Tier'
                             : plan.tierLevel === 1
-                              ? 'Student #1'
+                              ? 'Starter · Everyday AI'
                               : plan.tierLevel === 2
-                                ? 'Student #2 · Popular'
+                                ? 'Pro · Most Popular'
                                 : plan.tierLevel === 3
-                                  ? 'Developer · Pro Trio'
-                                  : 'Business · Flagship Trio';
+                                  ? 'Business · Pro Trio AI'
+                                  : 'Agency · Flagship Trio';
 
                         return (
                           <motion.div
@@ -2027,6 +2187,7 @@ export function UserWorkspace({
                                     {getPlanTotalDailyChat(q).toLocaleString()} chats/day ·{' '}
                                     {getPlanTotalWeeklyChat(q).toLocaleString()}/wk reset ·{' '}
                                     {q.monthlyImages.toLocaleString()} images/mo
+                                    {q.monthlyVideos > 0 ? ` · ${q.monthlyVideos.toLocaleString()} videos/mo` : ''}
                                   </p>
                                 );
                               })()}
@@ -2089,7 +2250,7 @@ export function UserWorkspace({
                           </motion.div>
                           <div className="space-y-3">
                             <p className="text-xs font-semibold uppercase tracking-wide text-[#6B6B6B] dark:text-[#A1A1AA]">
-                              Developer &amp; Business Plans · Full 3-AI Trio Agent
+                              Business &amp; Agency Plans · Full 3-AI Trio Agent
                             </p>
                             <motion.div
                               variants={staggerContainerVariants}
@@ -2258,6 +2419,75 @@ export function UserWorkspace({
           </AnimatePresence>
         </main>
       </div>
+
+      {/* Chat History Delete Confirmation Modal */}
+      <AnimatePresence>
+        {confirmDeleteConv && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={() => {
+              if (!deletingConvId) setConfirmDeleteConv(null);
+            }}
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="delete-chat-dialog-title"
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-2xl border border-[#E5E5E5] dark:border-[#2E2E32] bg-white dark:bg-[#1B1B1E] p-5 shadow-xl space-y-4"
+            >
+              <div className="space-y-1.5">
+                <h2
+                  id="delete-chat-dialog-title"
+                  className="font-display text-base font-semibold text-[#0D0D0D] dark:text-white"
+                >
+                  Delete chat?
+                </h2>
+                <p className="text-xs leading-relaxed text-[#5C5C5C] dark:text-[#A1A1AA]">
+                  This will permanently delete{' '}
+                  <span className="font-medium text-[#0D0D0D] dark:text-white break-words">
+                    &ldquo;{confirmDeleteConv.title}&rdquo;
+                  </span>{' '}
+                  from your chat history. This action cannot be undone.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={Boolean(deletingConvId)}
+                  onClick={() => setConfirmDeleteConv(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-[#E5E5E5] dark:border-[#343438] text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#27272B] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-delete-chat-btn"
+                  disabled={Boolean(deletingConvId)}
+                  onClick={async () => {
+                    const targetId = confirmDeleteConv.id;
+                    setConfirmDeleteConv(null);
+                    await handleDeleteConversation(targetId);
+                  }}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Delete</span>
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

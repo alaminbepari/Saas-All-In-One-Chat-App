@@ -8,6 +8,7 @@ import { authRouter } from './server/routes/authRoutes';
 import { workspaceRouter } from './server/routes/workspaceRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
+import { httpCompressionMiddleware } from './server/httpCompression';
 import { SOSTAAI_WEB_MANIFEST } from './shared/pwaManifest';
 import { buildAssetLinksPayload } from './shared/twaUtils';
 import { isMethodDowngradedApiPath } from './src/lib/apiRetryUtils';
@@ -43,6 +44,9 @@ async function startServer() {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
+
+  // Zero-dependency Brotli/Gzip compression for compressible GET responses
+  app.use(httpCompressionMiddleware);
 
   // Android Trusted Web Activity (TWA) Digital Asset Links verification
   app.get('/.well-known/assetlinks.json', (_req, res) => {
@@ -159,8 +163,31 @@ async function startServer() {
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (isProd && fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
+    const assetsDir = path.join(distDir, 'assets') + path.sep;
+    app.use(
+      express.static(distDir, {
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          const normalized = path.resolve(filePath);
+          const baseName = path.basename(normalized).toLowerCase();
+          if (normalized.startsWith(assetsDir)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            baseName === 'index.html' ||
+            baseName === 'sw.js' ||
+            baseName === 'registersw.js' ||
+            baseName === 'manifest.webmanifest'
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   canvasSplitVariants,
@@ -64,7 +64,7 @@ import { AgentTimelineCard } from './AgentTimelineCard';
 import {
   triggerProjectZipDownload,
   triggerSingleFileDownload,
-} from './CodingArtifactCanvas';
+} from '../lib/artifactExportUtils';
 import {
   computeAutoScrollStateAfterScroll,
   computeScrollTopOnContainerResize,
@@ -85,16 +85,22 @@ import {
   type ProviderFamilyBrandingMap,
   type ProviderFamilyVisibilityMap,
 } from '../lib/providerFamilyUtils';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { ChatMessageRow } from './ChatMessageRow';
-import { CodingArtifactCanvas } from './CodingArtifactCanvas';
 import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { ProviderBrandLogo } from './ProviderBrandLogo';
 import { ProviderSelectorDropdown } from './ProviderSelectorDropdown';
 import { ThinkingStatusIndicator } from './ThinkingStatusIndicator';
-import { VoiceChatOverlay } from './VoiceChatOverlay';
 import type { UserQuotaStatus } from '../../shared/quotaPolicy';
+
+const CodingArtifactCanvas = lazyWithRetry(() =>
+  import('./CodingArtifactCanvas').then((m) => ({ default: m.CodingArtifactCanvas }))
+);
+const VoiceChatOverlay = lazyWithRetry(() =>
+  import('./VoiceChatOverlay').then((m) => ({ default: m.VoiceChatOverlay }))
+);
 
 export interface GuestQuotaState {
   used: number;
@@ -1465,6 +1471,19 @@ export function ChatInterface({
     setEditingMessageId(null);
   }, []);
 
+  const handleMessageFeedback = useCallback(
+    (msg: ChatMessage, rating: 'like' | 'dislike') => {
+      const nextRating: 'like' | 'dislike' | null = msg.feedback === rating ? null : rating;
+      onMessagesChange((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, feedback: nextRating } : m))
+      );
+      if (!isGuest && msg.id && !msg.id.startsWith('guest-') && !msg.id.startsWith('aborted-')) {
+        void api.submitMessageFeedback(msg.id, nextRating).catch(() => {});
+      }
+    },
+    [isGuest, onMessagesChange]
+  );
+
   const handleRegenerate = () => {
     const lastUser = [...messages].reverse().find((m) => m.role === 'user');
     if (!lastUser) return;
@@ -1614,7 +1633,7 @@ export function ChatInterface({
         </div>
       )}
 
-      <div className="relative rounded-[24px] border border-[#E6E6E8] dark:border-[#3D3D3D] bg-white dark:bg-[#2B2B2B] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] hover:border-[#D4D4D8] dark:hover:border-[#4F4F4F] px-2.5 sm:px-3 pt-2 pb-2 transition-all duration-200 focus-within:border-[#C7C7CC] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.09)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.34)]">
+      <div className="@container relative z-20 rounded-[24px] border border-[#E6E6E8] dark:border-[#3D3D3D] bg-white dark:bg-[#2B2B2B] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] hover:border-[#D4D4D8] dark:hover:border-[#4F4F4F] px-2.5 sm:px-3 pt-2 pb-2 transition-all duration-200 focus-within:border-[#C7C7CC] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.09)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.34)]">
         <input
           ref={fileInputRef}
           type="file"
@@ -1658,9 +1677,49 @@ export function ChatInterface({
               }`}
             />
 
-            {/* Bottom Composer Toolbar: Attach (+) + Filtered Model Switcher (left) | Mic + Primary Action (right) */}
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <div className="flex items-center gap-1 min-w-0 flex-1">
+            {/* Bottom Composer Toolbar: Responsive 2-row stack on mobile/narrow Code Studio, clean single-row on >=480px */}
+            <div className="flex flex-wrap @[480px]:flex-nowrap items-center justify-between gap-2 pt-0.5">
+              {mode === 'coding' && (
+                <div
+                  role="group"
+                  aria-label="Coding AI mode"
+                  data-testid="coding-agent-trio-toggle"
+                  className="order-1 @[480px]:order-2 w-full @[480px]:w-auto @[480px]:mr-auto grid grid-cols-2 @[480px]:inline-flex items-center p-1 @[480px]:p-0.5 rounded-2xl @[480px]:rounded-full border border-[#E2E2E2] dark:border-[#3A3A3A] bg-[#F5F5F7] dark:bg-[#222222] shrink-0"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={codingAgentMode === 'single'}
+                    onClick={() => setCodingAgentMode('single')}
+                    className={`min-h-[38px] @[480px]:min-h-0 px-3 @[480px]:px-2.5 py-1.5 @[480px]:py-1 rounded-xl @[480px]:rounded-full text-[12.5px] @[480px]:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                      codingAgentMode === 'single'
+                        ? 'bg-white dark:bg-[#383838] text-[#0D0D0D] dark:text-white shadow-xs'
+                        : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+                    }`}
+                  >
+                    <span>Single AI</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={codingAgentMode === 'trio'}
+                    onClick={() => setCodingAgentMode('trio')}
+                    title="Gemini (Architect) + Claude (Builder) + GPT (Reviewer)"
+                    className={`min-h-[38px] @[480px]:min-h-0 px-3 @[480px]:px-2.5 py-1.5 @[480px]:py-1 rounded-xl @[480px]:rounded-full text-[12.5px] @[480px]:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                      codingAgentMode === 'trio'
+                        ? 'bg-[#2563EB] text-white shadow-xs'
+                        : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+                    }`}
+                  >
+                    <Bot className="w-3.5 h-3.5 @[480px]:w-3 @[480px]:h-3 shrink-0" />
+                    <span>Trio Agent</span>
+                  </button>
+                </div>
+              )}
+
+              <div
+                className={`order-2 @[480px]:order-1 flex items-center gap-1.5 min-w-0 flex-1 ${
+                  mode === 'coding' ? '@[480px]:flex-initial' : ''
+                }`}
+              >
                 {/* ChatGPT-style Multi-Option Attach (+) Menu */}
                 <div ref={attachMenuRef} className="relative shrink-0">
                   <button
@@ -1777,71 +1836,39 @@ export function ChatInterface({
                 </div>
 
                 {/* Inline Model Switcher (filtered strictly by top-bar AI provider selection) */}
-                <ModelSelectorDropdown
-                  models={familyModels}
-                  selectedModelId={activeModel?.id || ''}
-                  onSelectModel={handleModelChange}
-                  isGuest={isGuest}
-                  variant="composer"
-                  placement="top"
-                  leadingIcon={
-                    <ProviderBrandLogo
-                      family={selectedProviderFamily}
-                      logoUrl={!isAutoModelMode ? activeModel?.logoUrl : undefined}
-                      size="sm"
-                    />
-                  }
-                  label={`Select ${activeFamilyMeta.label} model`}
-                  emptyText={
-                    chatModels.length === 0
-                      ? 'Loading models...'
-                      : `No ${activeFamilyMeta.label} models`
-                  }
-                  testId="composer-model-selector"
-                  autoOption={{
-                    enabled: familyModels.length > 0,
-                    isSelected: isAutoModelMode,
-                    resolvedModel: autoResolvedModel,
-                    onSelectAuto: handleSelectAutoModel,
-                  }}
-                />
-
-                {mode === 'coding' && (
-                  <div
-                    role="group"
-                    aria-label="Coding AI mode"
-                    data-testid="coding-agent-trio-toggle"
-                    className="inline-flex items-center p-0.5 rounded-full border border-[#E2E2E2] dark:border-[#3A3A3A] bg-[#F7F7F8] dark:bg-[#222222] shrink-0"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setCodingAgentMode('single')}
-                      className={`px-2 py-1 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                        codingAgentMode === 'single'
-                          ? 'bg-white dark:bg-[#383838] text-[#0D0D0D] dark:text-white shadow-xs'
-                          : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
-                      }`}
-                    >
-                      Single AI
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCodingAgentMode('trio')}
-                      title="Gemini (Architect) + Claude (Builder) + GPT (Reviewer)"
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                        codingAgentMode === 'trio'
-                          ? 'bg-[#2563EB] text-white shadow-xs'
-                          : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
-                      }`}
-                    >
-                      <Bot className="w-3 h-3 shrink-0" />
-                      <span>Trio Agent</span>
-                    </button>
-                  </div>
-                )}
+                <div className="min-w-0 flex-1 @[480px]:flex-initial">
+                  <ModelSelectorDropdown
+                    models={familyModels}
+                    selectedModelId={activeModel?.id || ''}
+                    onSelectModel={handleModelChange}
+                    isGuest={isGuest}
+                    variant="composer"
+                    placement="top"
+                    leadingIcon={
+                      <ProviderBrandLogo
+                        family={selectedProviderFamily}
+                        logoUrl={!isAutoModelMode ? activeModel?.logoUrl : undefined}
+                        size="sm"
+                      />
+                    }
+                    label={`Select ${activeFamilyMeta.label} model`}
+                    emptyText={
+                      chatModels.length === 0
+                        ? 'Loading models...'
+                        : `No ${activeFamilyMeta.label} models`
+                    }
+                    testId="composer-model-selector"
+                    autoOption={{
+                      enabled: familyModels.length > 0,
+                      isSelected: isAutoModelMode,
+                      resolvedModel: autoResolvedModel,
+                      onSelectAuto: handleSelectAutoModel,
+                    }}
+                  />
+                </div>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="order-3 flex items-center gap-1.5 shrink-0">
                 {/* ChatGPT-style Voice Dictation Mic Button (Auto-detects any spoken language) */}
                 {voiceChatEnabled && (
                   <button
@@ -1961,11 +1988,7 @@ export function ChatInterface({
             </span>
           )
         ) : (
-          <span className="tabular-nums hidden sm:inline">
-            {user.quotaStatus
-              ? `${user.planName} · ${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} chats left today`
-              : user.planName}
-          </span>
+          <span className="hidden sm:inline">{user.planName} Plan</span>
         )}
       </p>
     </div>
@@ -2075,11 +2098,6 @@ export function ChatInterface({
             </>
           ) : (
             <>
-              <span className="hidden md:inline text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA] px-2">
-                {user.quotaStatus
-                  ? `${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} today`
-                  : user.planName}
-              </span>
               {conversation && (
                 <button
                   type="button"
@@ -2343,6 +2361,7 @@ export function ChatInterface({
                       onSaveEdit={stableSaveEdit}
                       onCopy={handleCopyMessage}
                       onRegenerate={stableRegenerate}
+                      onFeedback={handleMessageFeedback}
                     />
                     {msgArtifacts.length > 0 && (
                       <div className="flex flex-wrap gap-2 pl-1">
@@ -2681,41 +2700,53 @@ export function ChatInterface({
                   isResizingCanvas ? '' : 'transition-[width] duration-200 ease-out'
                 }`}
               >
-                <CodingArtifactCanvas
-                  artifacts={codingArtifacts}
-                  activeArtifactId={selectedArtifactId}
-                  onSelectArtifact={setSelectedArtifactId}
-                  requestedCodeFocus={requestedCodeFocus}
-                  isStreaming={isStreaming}
-                  isResizing={isResizingCanvas}
-                  isExpanded={canvasExpanded}
-                  onToggleExpand={() => setCanvasExpanded((prev) => !prev)}
-                  onClose={() => {
-                    setCanvasExpanded(false);
-                    setCanvasOpen(false);
-                  }}
-                  onQuickAction={handleCanvasQuickAction}
-                />
+                <Suspense
+                  fallback={
+                    <div className="flex-1 flex items-center justify-center bg-[#FAFAFB] dark:bg-[#19191B] text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
+                      Loading Code Studio Canvas…
+                    </div>
+                  }
+                >
+                  <CodingArtifactCanvas
+                    artifacts={codingArtifacts}
+                    activeArtifactId={selectedArtifactId}
+                    onSelectArtifact={setSelectedArtifactId}
+                    requestedCodeFocus={requestedCodeFocus}
+                    isStreaming={isStreaming}
+                    isResizing={isResizingCanvas}
+                    isExpanded={canvasExpanded}
+                    onToggleExpand={() => setCanvasExpanded((prev) => !prev)}
+                    onClose={() => {
+                      setCanvasExpanded(false);
+                      setCanvasOpen(false);
+                    }}
+                    onQuickAction={handleCanvasQuickAction}
+                  />
+                </Suspense>
               </motion.div>
             )}
           </AnimatePresence>
         </div>
       )}
 
-      {/* Full-Screen ChatGPT-Style Live Voice Listener */}
-      <VoiceChatOverlay
-        open={voiceChatOpen}
-        modelName={activeModel?.displayName || siteName}
-        siteName={siteName}
-        isStreaming={isStreaming}
-        streamingText={streamingText}
-        latestReply={latestVoiceReply}
-        voiceServerAvailable={voiceServerAvailable}
-        onSendVoicePrompt={submitVoicePrompt}
-        onStopStreaming={handleStop}
-        onNewChat={onNewChat}
-        onClose={handleCloseVoiceChat}
-      />
+      {/* Full-Screen ChatGPT-Style Live Voice Listener (loaded on demand) */}
+      {voiceChatOpen && (
+        <Suspense fallback={null}>
+          <VoiceChatOverlay
+            open={voiceChatOpen}
+            modelName={activeModel?.displayName || siteName}
+            siteName={siteName}
+            isStreaming={isStreaming}
+            streamingText={streamingText}
+            latestReply={latestVoiceReply}
+            voiceServerAvailable={voiceServerAvailable}
+            onSendVoicePrompt={submitVoicePrompt}
+            onStopStreaming={handleStop}
+            onNewChat={onNewChat}
+            onClose={handleCloseVoiceChat}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

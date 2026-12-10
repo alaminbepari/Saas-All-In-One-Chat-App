@@ -390,6 +390,9 @@ export function initDatabase(): void {
   if (!msgColNames.has('generated_media_json')) {
     db.exec("ALTER TABLE messages ADD COLUMN generated_media_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!msgColNames.has('feedback')) {
+    db.exec('ALTER TABLE messages ADD COLUMN feedback TEXT;');
+  }
 
   seedInitialCatalog();
 }
@@ -811,10 +814,38 @@ function seedInitialCatalog(): void {
       1,
     ],
     [
+      'mdl-or-gpt61-terra-pro',
+      'openai/gpt-6.1-terra-pro',
+      'GPT-6.1 Terra Pro',
+      'Pro-tuned OpenAI GPT-6.1 model for fast production coding, technical writing, and vision via OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      0,
+      3000,
+      1.0,
+      5.0,
+      1050000,
+      16384,
+      1,
+    ],
+    [
       'mdl-or-gpt62-sol',
       'openai/gpt-6.2-sol',
       'GPT-6.2 Sol',
       'High-speed frontier OpenAI GPT-6.2 model for complex software engineering and reasoning.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      6000,
+      2.0,
+      10.0,
+      1050000,
+      32768,
+      2,
+    ],
+    [
+      'mdl-or-gpt62-sol-pro',
+      'openai/gpt-6.2-sol-pro',
+      'GPT-6.2 Sol Pro',
+      'Enhanced OpenAI GPT-6.2 Sol Pro for deep engineering, structured outputs, and reasoning via OpenRouter.',
       JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
       0,
       6000,
@@ -922,7 +953,21 @@ function seedInitialCatalog(): void {
       20.0,
       1048576,
       32768,
-      2,
+      3,
+    ],
+    [
+      'mdl-or-gemini-4-argon',
+      'google/gemini-4-argon',
+      'Gemini 4 Argon',
+      'High-precision Google Gemini 4 Argon model via OpenRouter for multi-file software architecture and complex analysis.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      10000,
+      4.0,
+      20.0,
+      1048576,
+      32768,
+      3,
     ],
 
     // --- 3. Claude (Anthropic via OpenRouter) — 5 Latest Models ---
@@ -1097,6 +1142,20 @@ function seedInitialCatalog(): void {
       8000,
       1024,
       1,
+    ],
+    [
+      'mdl-or-nano-banana-3',
+      'google/gemini-nano-banana-3',
+      'Nano Banana 3',
+      'Next-gen Google Gemini Nano Banana 3 studio image synthesis and visual editing via OpenRouter.',
+      JSON.stringify(['image']),
+      28000,
+      0,
+      0.06,
+      0.06,
+      8000,
+      1024,
+      2,
     ],
     [
       'mdl-or-nano-banana-pro',
@@ -2416,6 +2475,236 @@ function seedInitialCatalog(): void {
     quotaTx();
   }
 
+  // One-time migration: SostaAI 5-Package BDT Catalog (Free ৳0, Starter ৳490, Pro ৳1,190,
+  // Business ৳2,990, Agency ৳9,990) + all 31 live verified 4-brand OpenRouter models
+  const sostaV2Migrated = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'sostaPackagesBdtV2'")
+    .get() as { value: string } | undefined;
+
+  if (!sostaV2Migrated) {
+    const sostaV2Tx = db.transaction(() => {
+      const curatedModelTiers: Array<[string, number]> = [
+        // Tier 0 — Free (৳0)
+        ['mdl-or-gpt6-luna', 0],
+        ['mdl-or-gemini-31-flash-lite', 0],
+        ['mdl-or-claude-haiku', 0],
+        ['mdl-or-grok-420', 0],
+        ['mdl-or-nano-banana-2-lite', 0],
+        // Tier 1 — Starter (৳490)
+        ['mdl-or-gpt61-terra', 1],
+        ['mdl-or-gpt61-terra-pro', 1],
+        ['mdl-or-gemini-38-flash', 1],
+        ['mdl-or-gemini-4-hydrogen', 1],
+        ['mdl-or-grok-43', 1],
+        ['mdl-or-grok-420-multi', 1],
+        ['mdl-or-nano-banana-2', 1],
+        ['mdl-or-nano-banana-21', 1],
+        // Tier 2 — Pro (৳1,190)
+        ['mdl-or-gpt62-sol', 2],
+        ['mdl-or-gpt62-sol-pro', 2],
+        ['mdl-or-gemini-4-neon', 2],
+        ['mdl-or-claude-sonnet', 2],
+        ['mdl-or-grok-47', 2],
+        ['mdl-or-gpt5-image', 2],
+        ['mdl-or-nano-banana-3', 2],
+        ['mdl-or-gemini-omni-11-video', 2],
+        // Tier 3 — Business (৳2,990)
+        ['mdl-or-gpt62-astra', 3],
+        ['mdl-or-gemini-4-carbon', 3],
+        ['mdl-or-gemini-4-argon', 3],
+        ['mdl-or-claude-opus', 3],
+        ['mdl-or-claude-fable', 3],
+        ['mdl-or-nano-banana-pro', 3],
+        ['mdl-or-gpt54-image-2', 3],
+        ['mdl-or-gemini-omni-12-video', 3],
+        // Tier 4 — Agency (৳9,990)
+        ['mdl-or-gpt62-astra-pro', 4],
+        ['mdl-or-claude-mythos', 4],
+      ];
+
+      // Keep every selected package model live (is_active = 1) and disable dormant extras
+      db.prepare('UPDATE ai_models SET is_active = 0, updated_at = ?').run(now);
+      const enableModelStmt = db.prepare(
+        'UPDATE ai_models SET is_active = 1, min_plan_tier = ?, updated_at = ? WHERE id = ?'
+      );
+      for (const [modelId, tier] of curatedModelTiers) {
+        enableModelStmt.run(tier, now, modelId);
+      }
+
+      const idsUpToTier = (maxTier: number) =>
+        curatedModelTiers.filter(([, t]) => t <= maxTier).map(([id]) => id);
+
+      const upsertSostaPlan = db.prepare(`
+        INSERT INTO subscription_plans (
+          id, slug, name, target_audience, monthly_price_usd, yearly_price_usd,
+          monthly_credits, allowed_model_ids_json, max_input_tokens, max_output_tokens,
+          max_file_size_mb, daily_request_limit, quota_limits_json, features_json, tier_level, is_active, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          slug = excluded.slug,
+          name = excluded.name,
+          target_audience = excluded.target_audience,
+          monthly_price_usd = excluded.monthly_price_usd,
+          yearly_price_usd = excluded.yearly_price_usd,
+          monthly_credits = excluded.monthly_credits,
+          allowed_model_ids_json = excluded.allowed_model_ids_json,
+          max_input_tokens = excluded.max_input_tokens,
+          max_output_tokens = excluded.max_output_tokens,
+          max_file_size_mb = excluded.max_file_size_mb,
+          daily_request_limit = excluded.daily_request_limit,
+          quota_limits_json = excluded.quota_limits_json,
+          features_json = excluded.features_json,
+          tier_level = excluded.tier_level,
+          is_active = 1,
+          updated_at = excluded.updated_at
+      `);
+
+      const sostaPlans: Array<{
+        id: string;
+        slug: string;
+        name: string;
+        targetAudience: string;
+        monthlyUsd: number;
+        yearlyUsd: number;
+        monthlyCredits: number;
+        allowedIds: string[];
+        maxIn: number;
+        maxOut: number;
+        maxFileMb: number;
+        tier: number;
+        features: string[];
+      }> = [
+        {
+          id: 'plan-free',
+          slug: 'free',
+          name: 'Free',
+          targetAudience: 'For everyone · Try GPT, Gemini, Claude & Grok free',
+          monthlyUsd: 0,
+          yearlyUsd: 0,
+          monthlyCredits: 150_000,
+          allowedIds: idsUpToTier(0),
+          maxIn: 32_000,
+          maxOut: 2048,
+          maxFileMb: 5,
+          tier: 0,
+          features: [
+            '15 Fast chats/day · 60/week (auto-resets weekly)',
+            'Images: 2/day · 3/week · 5/mo (Nano Banana 2 Lite)',
+            'GPT-6 Luna, Gemini 3.1 Flash Lite, Claude Haiku 5.5 & Grok 4.20',
+            'Auto AI Router + Writing Agent · 5 MB uploads',
+          ],
+        },
+        {
+          id: 'plan-starter',
+          slug: 'starter',
+          name: 'Starter',
+          targetAudience: '৳490/mo · Students, daily chat, coding & study notes',
+          monthlyUsd: 4.08,
+          yearlyUsd: 40.83,
+          monthlyCredits: 2_000_000,
+          allowedIds: idsUpToTier(1),
+          maxIn: 64_000,
+          maxOut: 4096,
+          maxFileMb: 15,
+          tier: 1,
+          features: [
+            '110 chats/day (80 Fast + 30 Smart) · 390/week reset',
+            'Images: 10/day · 12/week · 25/mo (Nano Banana 2 & 2.1)',
+            'GPT-6.1 Terra & Terra Pro, Gemini 4 Hydrogen, Gemini 3.8 Flash & Grok 4.3',
+            'Media Studio (Images) + Code Studio Preview · 15 MB uploads',
+          ],
+        },
+        {
+          id: 'plan-pro',
+          slug: 'pro',
+          name: 'Pro',
+          targetAudience: '৳1,190/mo · Freelancers, CSE devs, research & creators',
+          monthlyUsd: 9.92,
+          yearlyUsd: 99.17,
+          monthlyCredits: 6_000_000,
+          allowedIds: idsUpToTier(2),
+          maxIn: 128_000,
+          maxOut: 8192,
+          maxFileMb: 30,
+          tier: 2,
+          features: [
+            '180 chats/day (150 Fast + 30 Pro) · 800/week reset',
+            'Images: 60/mo (Nano Banana 3 & GPT-5 Image) · Videos: 5/mo (Omni 1.1)',
+            'GPT-6.2 Sol & Sol Pro, Claude Sonnet 5.5, Gemini 4 Neon & Grok 4.7',
+            '3-AI Trio Agent (5/wk · 15/mo) + Video Studio unlocked · 30 MB uploads',
+          ],
+        },
+        {
+          id: 'plan-business',
+          slug: 'business',
+          name: 'Business',
+          targetAudience: '৳2,990/mo · Full-stack engineers & indie SaaS builders',
+          monthlyUsd: 24.92,
+          yearlyUsd: 249.17,
+          monthlyCredits: 16_000_000,
+          allowedIds: idsUpToTier(3),
+          maxIn: 256_000,
+          maxOut: 16384,
+          maxFileMb: 50,
+          tier: 3,
+          features: [
+            '510 chats/day (400 Fast + 80 Pro + 30 Flagship) · 2,450/week reset',
+            'Images: 150/mo (Nano Banana Pro & GPT-5.4 Image 2) · Videos: 12/mo (Omni 1.2)',
+            'GPT-6.2 Astra, Claude Opus 5.5 & Fable 5.2, Gemini 4 Carbon & Argon',
+            'Full Pro 3-AI Trio Agent (15/wk · 50/mo) · 50 MB uploads',
+          ],
+        },
+        {
+          id: 'plan-business-ultra',
+          slug: 'agency',
+          name: 'Agency',
+          targetAudience: '৳9,990/mo · Agencies, startups & commercial AI teams',
+          monthlyUsd: 83.25,
+          yearlyUsd: 832.5,
+          monthlyCredits: 55_000_000,
+          allowedIds: ['*'],
+          maxIn: 256_000,
+          maxOut: 32768,
+          maxFileMb: 100,
+          tier: 4,
+          features: [
+            '1,480 chats/day (1,000 Fast + 400 Pro + 80 Flagship) · 8,300/week reset',
+            'Images: 400/mo (4K Pro unlocked) · Videos: 30/mo (Omni 1.1 & 1.2)',
+            'All 31 Live Models: GPT-6.2 Astra Pro, Claude Mythos 5.2, Opus 5.5, Argon & Carbon',
+            'Unrestricted Flagship 3-AI Trio Agent (40/wk · 140/mo) · 100 MB uploads',
+          ],
+        },
+      ];
+
+      for (const p of sostaPlans) {
+        const limits = DEFAULT_PLAN_QUOTAS[p.id];
+        upsertSostaPlan.run(
+          p.id,
+          p.slug,
+          p.name,
+          p.targetAudience,
+          p.monthlyUsd,
+          p.yearlyUsd,
+          p.monthlyCredits,
+          JSON.stringify(p.allowedIds),
+          p.maxIn,
+          p.maxOut,
+          p.maxFileMb,
+          getPlanTotalDailyChat(limits),
+          JSON.stringify(limits),
+          JSON.stringify(p.features),
+          p.tier,
+          now
+        );
+      }
+
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('sostaPackagesBdtV2', 'true', now);
+    });
+    sostaV2Tx();
+  }
+
   // Ensure users whose default_model_id pointed to a paused/removed model fall back cleanly to GPT-6 Luna
   db.prepare(
     `UPDATE users SET default_model_id = 'mdl-or-gpt6-luna'
@@ -2580,6 +2869,7 @@ export function getRuntimeConfig() {
     videoStudioEnabled: raw.videoStudioEnabled !== 'false',
     fileUploadEnabled: raw.fileUploadEnabled !== 'false',
     defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-or-gpt6-luna',
+    backgroundModelId: raw.backgroundModelId?.trim() || 'auto',
     openrouterProfitMarginPercent: clampProfitMarginPercent(
       raw.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
     ),

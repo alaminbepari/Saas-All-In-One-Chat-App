@@ -112,10 +112,10 @@ export const DEFAULT_PLAN_QUOTAS: Record<string, PlanQuotaLimits> = {
     weeklySmartChat: 100,
     weeklyFlagshipChat: 0,
     dailyImages: 15,
-    weeklyImages: 20,
-    monthlyImages: 50,
-    weeklyVideos: 1,
-    monthlyVideos: 3,
+    weeklyImages: 25,
+    monthlyImages: 60,
+    weeklyVideos: 2,
+    monthlyVideos: 5,
     weeklyTrio: 5,
     monthlyTrio: 15,
     fairUseMaxMonthlyApiCostUsd: 3.2,
@@ -130,8 +130,8 @@ export const DEFAULT_PLAN_QUOTAS: Record<string, PlanQuotaLimits> = {
     dailyImages: 30,
     weeklyImages: 50,
     monthlyImages: 150,
-    weeklyVideos: 3,
-    monthlyVideos: 8,
+    weeklyVideos: 4,
+    monthlyVideos: 12,
     weeklyTrio: 15,
     monthlyTrio: 50,
     fairUseMaxMonthlyApiCostUsd: 11.67,
@@ -146,8 +146,8 @@ export const DEFAULT_PLAN_QUOTAS: Record<string, PlanQuotaLimits> = {
     dailyImages: 60,
     weeklyImages: 125,
     monthlyImages: 400,
-    weeklyVideos: 8,
-    monthlyVideos: 25,
+    weeklyVideos: 10,
+    monthlyVideos: 30,
     weeklyTrio: 40,
     monthlyTrio: 140,
     fairUseMaxMonthlyApiCostUsd: 35.0,
@@ -175,7 +175,7 @@ export function getDefaultQuotaForPlan(planIdOrSlug?: string | null, tierLevel?:
   if (key === 'student-lite' || key === 'starter') return { ...DEFAULT_PLAN_QUOTAS['plan-starter'] };
   if (key === 'student-pro' || key === 'pro') return { ...DEFAULT_PLAN_QUOTAS['plan-pro'] };
   if (key === 'developer-pro' || key === 'business') return { ...DEFAULT_PLAN_QUOTAS['plan-business'] };
-  if (key === 'business-ultra' || key === 'ultra') {
+  if (key === 'business-ultra' || key === 'ultra' || key === 'agency') {
     return { ...DEFAULT_PLAN_QUOTAS['plan-business-ultra'] };
   }
   if (typeof tierLevel === 'number') {

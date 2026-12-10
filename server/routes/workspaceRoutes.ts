@@ -723,6 +723,35 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     }
   }
 
+  // Apply explicit Admin-configured Background AI Model for guest Auto / Writing tasks when eligible
+  const configuredGuestBgId = runtime.backgroundModelId?.trim();
+  if (
+    configuredGuestBgId &&
+    configuredGuestBgId !== 'auto' &&
+    (parsed.data.autoMode || effectiveGuestMode === 'writing')
+  ) {
+    const bgRow = db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
+      )
+      .get(configuredGuestBgId) as Record<string, unknown> | undefined;
+    if (bgRow) {
+      const bgCandidate = mapModelRow(bgRow);
+      if (
+        isGuestEligibleModel(bgCandidate) &&
+        validateStudioModelAvailability(bgCandidate, 'chat').valid &&
+        isModelVisibleForFamilySettings(bgCandidate, runtime.providerFamilyVisibility)
+      ) {
+        effectiveModelRow = bgRow;
+        model = bgCandidate;
+      }
+    }
+  }
+
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1069,14 +1098,19 @@ workspaceRouter.post('/projects', requireAuth, (req, res) => {
 });
 
 workspaceRouter.delete('/projects/:id', requireAuth, (req, res) => {
-  const result = db
-    .prepare('DELETE FROM projects WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.authUser!.id);
-  if (result.changes === 0) {
+  const existing = db
+    .prepare('SELECT user_id FROM projects WHERE id = ?')
+    .get(req.params.id) as { user_id: string } | undefined;
+
+  if (existing && existing.user_id !== req.authUser!.id) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  res.json({ ok: true });
+
+  const result = db
+    .prepare('DELETE FROM projects WHERE id = ? AND user_id = ?')
+    .run(req.params.id, req.authUser!.id);
+  res.json({ ok: true, deleted: result.changes > 0 });
 });
 
 // Conversations CRUD
@@ -1196,6 +1230,8 @@ workspaceRouter.get('/conversations/:id', requireAuth, (req, res) => {
     inputTokens: Number(m.input_tokens),
     outputTokens: Number(m.output_tokens),
     creditsCharged: Number(m.credits_charged),
+    feedback:
+      m.feedback === 'like' || m.feedback === 'dislike' ? (m.feedback as 'like' | 'dislike') : null,
     agentSteps: (() => {
       try {
         const parsedSteps = JSON.parse(String(m.agent_steps_json || '[]'));
@@ -1331,14 +1367,61 @@ workspaceRouter.patch('/conversations/:id', requireAuth, (req, res) => {
 });
 
 workspaceRouter.delete('/conversations/:id', requireAuth, (req, res) => {
-  const result = db
-    .prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.authUser!.id);
-  if (result.changes === 0) {
+  const existing = db
+    .prepare('SELECT user_id FROM conversations WHERE id = ?')
+    .get(req.params.id) as { user_id: string } | undefined;
+
+  if (existing && existing.user_id !== req.authUser!.id) {
     res.status(404).json({ error: 'Conversation not found.' });
     return;
   }
-  res.json({ ok: true });
+
+  let deleted = false;
+  if (existing) {
+    const deleteTx = db.transaction((convId: string, ownerId: string) => {
+      db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(convId);
+      db.prepare('DELETE FROM workspace_files WHERE conversation_id = ?').run(convId);
+      const result = db
+        .prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?')
+        .run(convId, ownerId);
+      return result.changes > 0;
+    });
+    deleted = deleteTx(req.params.id, req.authUser!.id);
+  }
+
+  res.json({ ok: true, deleted });
+});
+
+const messageFeedbackSchema = z.object({
+  feedback: z.enum(['like', 'dislike']).nullable(),
+});
+
+workspaceRouter.post('/messages/:id/feedback', requireAuth, (req, res) => {
+  const parsed = messageFeedbackSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid feedback payload.' });
+    return;
+  }
+
+  const owned = db
+    .prepare(
+      `SELECT m.id
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.id = ? AND c.user_id = ? AND m.role = 'assistant'`
+    )
+    .get(req.params.id, req.authUser!.id) as { id: string } | undefined;
+
+  if (!owned) {
+    res.status(404).json({ error: 'Assistant message not found.' });
+    return;
+  }
+
+  db.prepare('UPDATE messages SET feedback = ? WHERE id = ?').run(
+    parsed.data.feedback,
+    req.params.id
+  );
+  res.json({ ok: true, feedback: parsed.data.feedback });
 });
 
 // Streaming Multi-Model Chat Route (SSE)
@@ -1657,6 +1740,37 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     if (matched) {
       effectiveModelRow = matched.row;
       effectiveModel = matched.model;
+    }
+  }
+
+  // Apply explicit Admin-configured Background AI Model for Auto mode & Background Agent tasks
+  const configuredBgId = runtimeCfg.backgroundModelId?.trim();
+  if (
+    configuredBgId &&
+    configuredBgId !== 'auto' &&
+    (parsed.data.autoMode || effectiveAuthMode === 'writing')
+  ) {
+    const bgRow = db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
+      )
+      .get(configuredBgId) as Record<string, unknown> | undefined;
+    if (bgRow) {
+      const bgCandidate = mapModelRow(bgRow, plan);
+      const bgAccess = canAccessModel(plan, bgCandidate);
+      const bgAvail = validateStudioModelAvailability(bgCandidate, 'chat');
+      const bgFamilyOk = isModelVisibleForFamilySettings(
+        bgCandidate,
+        runtimeCfg.providerFamilyVisibility
+      );
+      if (bgAvail.valid && bgFamilyOk && (bgAccess.allowed || req.authUser?.role === 'admin')) {
+        effectiveModelRow = bgRow;
+        effectiveModel = bgCandidate;
+      }
     }
   }
 
