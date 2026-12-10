@@ -8,8 +8,13 @@ import { authRouter } from './server/routes/authRoutes';
 import { workspaceRouter } from './server/routes/workspaceRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
+import { SOSTAAI_WEB_MANIFEST } from './shared/pwaManifest';
 import { buildAssetLinksPayload } from './shared/twaUtils';
 import { isMethodDowngradedApiPath } from './src/lib/apiRetryUtils';
+import {
+  serveSandboxDistRequest,
+  startLocalPreviewRuntimeServer,
+} from './server/previewRuntime';
 
 initDatabase();
 void hydratePaymentConfigFromFirestore();
@@ -50,6 +55,13 @@ async function startServer() {
     res.json(payload);
   });
 
+  // Web App Manifest for PWA installability & Android TWA / Bubblewrap
+  app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(SOSTAAI_WEB_MANIFEST);
+  });
+
   // API routes
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'sostaai' });
@@ -57,8 +69,8 @@ async function startServer() {
 
   app.get('/api/android-apk', (_req, res) => {
     const candidates = [
-      path.resolve(process.cwd(), 'public/downloads/Zelora-AI-Android.apk'),
-      path.resolve(process.cwd(), 'dist/downloads/Zelora-AI-Android.apk'),
+      path.resolve(process.cwd(), 'public/downloads/SostaAI-Android.apk'),
+      path.resolve(process.cwd(), 'dist/downloads/SostaAI-Android.apk'),
     ];
     const apkPath = candidates.find((candidate) => fs.existsSync(candidate));
     if (!apkPath) {
@@ -122,6 +134,14 @@ async function startServer() {
     workspaceRouter
   );
   app.use('/api/admin', verifySameOriginMutation, adminRouter);
+
+  // Fallback origin route for hosted proxies if dedicated preview port isn't reachable
+  app.use('/preview-site', (req, res, next) => {
+    if (serveSandboxDistRequest(req.url || '/', res)) {
+      return;
+    }
+    next();
+  });
 
   // Detect proxy 302 redirects that downgraded a POST-only API route to GET
   app.use('/api', (req, res) => {
@@ -193,7 +213,7 @@ export function injectQuery(url) {
 `);
       });
     }
-    const vite = await createViteServer({
+    const viteServerPromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
@@ -201,12 +221,27 @@ export function injectQuery(url) {
       },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    viteServerPromise.catch((err) => {
+      console.error('Failed to initialize Vite middleware:', err);
+    });
+    app.use((req, res, next) => {
+      viteServerPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   }
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`SostaAI server listening on http://localhost:${port}`);
   });
+
+  startLocalPreviewRuntimeServer(Number(process.env.PREVIEW_PORT || 3100))
+    .then((previewPort) => {
+      console.log(`SostaAI preview runtime listening on http://localhost:${previewPort}`);
+    })
+    .catch((err) => {
+      console.warn('Preview runtime port binding skipped:', err instanceof Error ? err.message : err);
+    });
 }
 
 startServer().catch((err) => {

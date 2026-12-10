@@ -118,7 +118,18 @@ export function ProviderSelectorDropdown({
             : 'hover:bg-[#F4F4F4] dark:hover:bg-[#2C2C2C]'
         }`}
       >
-        <ProviderBrandLogo family={activeMeta.id} size="md" />
+        <ProviderBrandLogo
+          family={activeMeta.id}
+          brandingOverride={{
+            label: activeMeta.label,
+            shortLabel: activeMeta.shortLabel,
+            subtitle: activeMeta.subtitle,
+            logoUrl: activeMeta.logoUrl ?? null,
+            badgeText: activeMeta.badgeText ?? null,
+            badgeColor: activeMeta.badgeColor ?? null,
+          }}
+          size="md"
+        />
         <span className="truncate">{activeMeta.label}</span>
         <ChevronDown
           className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-[#737373] dark:text-[#A1A1AA] transition-transform duration-200 ease-out ${
@@ -137,7 +148,7 @@ export function ProviderSelectorDropdown({
             initial="initial"
             animate="animate"
             exit="exit"
-            className="absolute top-full left-0 mt-2 z-50 w-[min(300px,calc(100vw-2rem))] sm:w-[316px] origin-top-left rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden"
+            className="absolute top-full left-0 mt-2 z-50 w-[min(328px,calc(100vw-2rem))] sm:w-[356px] origin-top-left rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden"
           >
             <div className="space-y-0.5">
               {familiesToShow.map((family, idx) => {
@@ -162,8 +173,19 @@ export function ProviderSelectorDropdown({
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <span className="w-8 h-8 rounded-xl bg-[#F5F5F7] dark:bg-[#1E1E20] border border-[#E8E8EB] dark:border-[#34343A] flex items-center justify-center shrink-0">
-                        <ProviderBrandLogo family={family.id} size="md" />
+                      <span className="w-8 h-8 rounded-xl bg-[#F5F5F7] dark:bg-[#1E1E20] border border-[#E8E8EB] dark:border-[#34343A] flex items-center justify-center shrink-0 overflow-hidden">
+                        <ProviderBrandLogo
+                          family={family.id}
+                          brandingOverride={{
+                            label: family.label,
+                            shortLabel: family.shortLabel,
+                            subtitle: family.subtitle,
+                            logoUrl: family.logoUrl ?? null,
+                            badgeText: family.badgeText ?? null,
+                            badgeColor: family.badgeColor ?? null,
+                          }}
+                          size="md"
+                        />
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">

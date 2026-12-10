@@ -10,6 +10,8 @@ export type SmartBrainRoutingMode = 'same_family' | 'cross_provider' | 'off';
 
 export type PromptComplexityTier = 'trivial' | 'simple' | 'standard' | 'complex';
 
+export type SmartReasoningEffort = 'low' | 'medium' | 'high';
+
 export interface PromptAnalysisResult {
   complexity: PromptComplexityTier;
   isIdentityQuery: boolean;
@@ -24,7 +26,9 @@ export interface SmartBrainDecision<TModel extends AIModelRecord = AIModelRecord
   isIdentityQuery: boolean;
   maxOutputTokens: number;
   historyWindowSize: number;
+  reasoningEffort: SmartReasoningEffort;
   cacheEligible: boolean;
+  instantReply: string | null;
   reason: string;
 }
 
@@ -38,7 +42,7 @@ const DETAILED_OUTPUT_PATTERN =
   /\b(detailed|in[- ]depth|comprehensive|exhaustive|step[- ]by[- ]step|long\s+(essay|article|guide|story|explanation)|full\s+(code|implementation|guide|report|tutorial)|complete\s+(code|guide|tutorial|app)|write\s+a\s+\d{3,}\s*word|বিস্তারিত|ডিটেইল|বড়\s+করে|পুরো\s+কোড)\b/i;
 
 const COMPLEX_TASK_PATTERN =
-  /(```|\b(algorithm|architect|architecture|debug|refactor|optimize|typescript|javascript|python|sql|docker|kubernetes|microservices|regex|differential|integral|theorem|proof|vulnerability|security\s+audit|system\s+design|full[- ]stack|database\s+schema|state\s+machine|recursive|dynamic\s+programming|compare\s+and\s+contrast|financial\s+model|business\s+plan|research\s+paper|bug\s+fix|stack\s*trace|exception|error:|traceback)\b)/i;
+  /(```|\b(algorithm|architect|architecture|debug|refactor|optimize|typescript|javascript|python|sql|docker|kubernetes|microservices|regex|differential|integral|theorem|proof|vulnerability|security\s+audit|system\s+design|full[- ]stack|database\s+schema|state\s+machine|recursive|dynamic\s+programming|compare\s+and\s+contrast|financial\s+model|business\s+plan|research\s+paper|bug\s+fix|stack\s*trace|exception|error:|traceback|html|css|tailwind|react|tsx|jsx|svg|landing\s+page|dashboard|portfolio|website|web\s*app|component|calculator|pomodoro|interactive)\b)/i;
 
 export function parseSmartBrainRoutingMode(raw: unknown): SmartBrainRoutingMode {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -74,7 +78,6 @@ export function analyzePromptForSmartBrain(params: {
 
   if (
     !params.hasAttachments &&
-    params.mode === 'chat' &&
     charLen <= 48 &&
     wordCount <= 6 &&
     !isIdentityQuery &&
@@ -88,16 +91,18 @@ export function analyzePromptForSmartBrain(params: {
     };
   }
 
-  const isComplex =
-    params.mode === 'coding' ||
-    params.mode === 'file' ||
+  const hasHeavyTaskSignal =
     Boolean(params.hasAttachments) ||
     charLen >= 650 ||
     wordCount >= 110 ||
     COMPLEX_TASK_PATTERN.test(trimmed) ||
     wantsDetailedOutput;
 
-  if (isComplex) {
+  const isComplexScopedModeTask =
+    (params.mode === 'coding' || params.mode === 'file') &&
+    (charLen >= 220 || wordCount >= 35 || hasHeavyTaskSignal);
+
+  if (hasHeavyTaskSignal || isComplexScopedModeTask) {
     return {
       complexity: 'complex',
       isIdentityQuery,
@@ -106,7 +111,7 @@ export function analyzePromptForSmartBrain(params: {
     };
   }
 
-  if (params.mode === 'chat' && charLen <= 160 && wordCount <= 28) {
+  if (charLen <= 160 && wordCount <= 28) {
     return {
       complexity: 'simple',
       isIdentityQuery,
@@ -124,6 +129,79 @@ export function analyzePromptForSmartBrain(params: {
 }
 
 /**
+ * Returns an instant zero-API-cost response for pure greetings/thanks/acknowledgements
+ * when Smart Brain is enabled so trivial turns cost $0.00 upstream.
+ */
+export function getSmartBrainInstantReply(params: {
+  content: string;
+  mode: WorkspaceMode;
+  hasAttachments?: boolean;
+  isVoiceMode?: boolean;
+  routingMode: SmartBrainRoutingMode;
+  regenerate?: boolean;
+  historyLength?: number;
+}): string | null {
+  if (
+    params.routingMode === 'off' ||
+    params.regenerate ||
+    params.hasAttachments ||
+    params.isVoiceMode ||
+    params.mode !== 'chat'
+  ) {
+    return null;
+  }
+
+  const trimmed = (params.content || '').trim();
+  const wordCount = trimmed ? trimmed.split(/\s+/).length : 0;
+  if (!trimmed || trimmed.length > 48 || wordCount > 6) {
+    return null;
+  }
+  if (MODEL_IDENTITY_PATTERN.test(trimmed) || !TRIVIAL_GREETING_PATTERN.test(trimmed)) {
+    return null;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (/(assalamu|salam|সালাম|আসসালামু)/i.test(lower)) {
+    return 'Wa alaikum assalam! How can I help you today?';
+  }
+  if (/(kemon|kmn|ki\s*khobor|ki\s*obostha|valo\s*ac|কেমন|ভালো)/i.test(lower)) {
+    return "I'm doing great, thank you! How can I help you today?";
+  }
+  if (/(thanks?|thank\s*you|thx|ty|dhonnobad|ধন্যবাদ)/i.test(lower)) {
+    return "You're welcome! Let me know whenever you need anything else.";
+  }
+  if (/(bye+|goodbye|see\s*ya)/i.test(lower)) {
+    return 'Goodbye! Come back anytime you need help.';
+  }
+  if (/(good\s*morning|\bgm\b)/i.test(lower)) {
+    return 'Good morning! What can I help you with today?';
+  }
+  if (/good\s*afternoon/i.test(lower)) {
+    return 'Good afternoon! How can I help you today?';
+  }
+  if (/good\s*evening/i.test(lower)) {
+    return 'Good evening! What can I help you with today?';
+  }
+  if (/(good\s*night|\bgn\b)/i.test(lower)) {
+    return 'Good night! Feel free to reach out anytime.';
+  }
+  if (/(ok+|okay|cool|nice|great|awesome|ওকে|ঠিক\s*আছে)/i.test(lower)) {
+    return (params.historyLength ?? 0) > 0
+      ? 'Got it! Let me know what you would like to work on next.'
+      : 'Hello! How can I help you today?';
+  }
+  return 'Hello! How can I help you today?';
+}
+
+export function computeSmartReasoningEffort(
+  complexity: PromptComplexityTier
+): SmartReasoningEffort {
+  if (complexity === 'trivial' || complexity === 'simple') return 'low';
+  if (complexity === 'standard') return 'medium';
+  return 'high';
+}
+
+/**
  * Dynamically tightens output token ceilings for short/trivial questions so AI models
  * do not waste 4x-5x more expensive output tokens rambling on simple prompts.
  */
@@ -131,6 +209,7 @@ export function computeSmartOutputTokenBudget(params: {
   planMaxOutputTokens: number;
   modelMaxOutputTokens: number;
   complexity: PromptComplexityTier;
+  mode?: WorkspaceMode;
   wantsDetailedOutput?: boolean;
   isVoiceMode?: boolean;
   smartBrainEnabled?: boolean;
@@ -153,6 +232,12 @@ export function computeSmartOutputTokenBudget(params: {
 
   if (params.complexity === 'trivial') {
     return Math.min(hardCeiling, 160);
+  }
+  if (params.mode === 'coding') {
+    if (params.complexity === 'simple') {
+      return Math.min(hardCeiling, 1536);
+    }
+    return hardCeiling;
   }
   if (params.complexity === 'simple') {
     return Math.min(hardCeiling, 450);
@@ -235,9 +320,7 @@ export function runSmartBrainDecision<TModel extends AIModelRecord>(params: {
   });
 
   const smartEnabled = params.routingMode !== 'off';
-  const basePlanMaxOut = params.isGuest ? 1024 : (params.plan?.maxOutputTokens ?? 1024);
-  const planMaxOut =
-    params.mode === 'coding' ? Math.max(basePlanMaxOut, 4096) : basePlanMaxOut;
+  const planMaxOut = params.isGuest ? 1024 : (params.plan?.maxOutputTokens ?? 1024);
 
   let selectedModel = params.requestedModel;
   let reason = 'manual-model';
@@ -269,8 +352,10 @@ export function runSmartBrainDecision<TModel extends AIModelRecord>(params: {
       params.routingMode === 'cross_provider' &&
       !analysis.isIdentityQuery &&
       !params.hasAttachments &&
-      params.mode === 'chat' &&
-      (analysis.complexity === 'trivial' || analysis.complexity === 'simple');
+      (analysis.complexity === 'trivial' ||
+        analysis.complexity === 'simple' ||
+        (analysis.complexity === 'standard' &&
+          (params.mode === 'chat' || params.mode === 'writing')));
 
     if (allowCrossProvider && accessibleChatModels.length > 0) {
       const globalCheapest = sortByLowestUsdCost(filterVision(accessibleChatModels))[0];
@@ -309,6 +394,7 @@ export function runSmartBrainDecision<TModel extends AIModelRecord>(params: {
     planMaxOutputTokens: planMaxOut,
     modelMaxOutputTokens: selectedModel.maxOutputTokens,
     complexity: analysis.complexity,
+    mode: params.mode,
     wantsDetailedOutput: analysis.wantsDetailedOutput,
     isVoiceMode: params.isVoiceMode,
     smartBrainEnabled: smartEnabled,
@@ -318,6 +404,18 @@ export function runSmartBrainDecision<TModel extends AIModelRecord>(params: {
     complexity: analysis.complexity,
     isGuest: params.isGuest,
     smartBrainEnabled: smartEnabled,
+  });
+
+  const reasoningEffort = computeSmartReasoningEffort(analysis.complexity);
+
+  const instantReply = getSmartBrainInstantReply({
+    content: params.content,
+    mode: params.mode,
+    hasAttachments: params.hasAttachments,
+    isVoiceMode: params.isVoiceMode,
+    routingMode: params.routingMode,
+    regenerate: params.regenerate,
+    historyLength: params.historyLength,
   });
 
   const normalizedLen = normalizePromptForCache(params.content).length;
@@ -338,7 +436,9 @@ export function runSmartBrainDecision<TModel extends AIModelRecord>(params: {
     isIdentityQuery: analysis.isIdentityQuery,
     maxOutputTokens,
     historyWindowSize,
+    reasoningEffort,
     cacheEligible,
+    instantReply,
     reason,
   };
 }

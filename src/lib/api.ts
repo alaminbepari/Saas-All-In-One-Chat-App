@@ -10,6 +10,7 @@ import type {
   Conversation,
   CreditTransactionRecord,
   GatewayStatusInfo,
+  GeneratedMediaItem,
   ImageAspectRatio,
   ImageResolution,
   ManualPaymentConfig,
@@ -26,6 +27,15 @@ import type {
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
+import type { UserQuotaStatus } from '../../shared/quotaPolicy';
+import type {
+  AgentStageEvent,
+  AgentStepEvent,
+  CodingAgentMode,
+  TrioAgentConfig,
+} from '../../shared/agentPipeline';
+import type { UnifiedCapabilityMode } from '../../shared/unifiedChatIntent';
+import type { ProviderFamilyBrandingMap } from '../../shared/providerFamilies';
 import {
   formatProxyRecoveryError,
   shouldRetryRedirectedMutation,
@@ -348,8 +358,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
-    requestJson<{ ok: boolean }>('/api/auth/change-password', {
+  changePassword: (payload: { currentPassword?: string; newPassword: string }) =>
+    requestJson<{ ok: boolean; user?: UserProfile }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -509,6 +519,7 @@ export const api = {
       creditsUsed: number;
       creditsBalance: number;
       latencyMs: number;
+      quotaStatus?: UserQuotaStatus;
     }>('/api/images/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -552,6 +563,7 @@ export const api = {
       creditsUsed: number;
       creditsBalance: number;
       latencyMs: number;
+      quotaStatus?: UserQuotaStatus;
     }>('/api/videos/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -641,6 +653,13 @@ export const api = {
         totalRevenueUsd: number;
         totalRefundedUsd: number;
         netProfitEstimateUsd: number;
+      };
+      smartBrainStats?: {
+        optimizedRequests: number;
+        modelSwitches: number;
+        cacheHits: number;
+        totalSavedUsd: number;
+        cachedEntries: number;
       };
       dailyUsage: Array<{
         day: string;
@@ -844,6 +863,17 @@ export const api = {
     requestJson<{
       models: AIModelRecord[];
       providerFamilyVisibility?: Record<string, boolean>;
+      providerFamilyBranding?: Record<
+        string,
+        {
+          label?: string;
+          shortLabel?: string;
+          subtitle?: string;
+          logoUrl?: string | null;
+          badgeText?: string | null;
+          badgeColor?: string | null;
+        }
+      >;
     }>('/api/admin/models'),
 
   adminLiveModelCatalog: (params?: { q?: string; limit?: number; refresh?: boolean }) => {
@@ -885,6 +915,36 @@ export const api = {
     }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
+    }),
+
+  adminUpdateProviderFamilyBranding: (
+    familyId: string,
+    payload: {
+      reset?: boolean;
+      label?: string;
+      shortLabel?: string;
+      subtitle?: string;
+      logoUrl?: string | null;
+      badgeText?: string | null;
+      badgeColor?: string | null;
+    }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      providerFamilyBranding: Record<
+        string,
+        {
+          label?: string;
+          shortLabel?: string;
+          subtitle?: string;
+          logoUrl?: string | null;
+          badgeText?: string | null;
+          badgeColor?: string | null;
+        }
+      >;
+    }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}/branding`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
 
   adminBulkToggleFamilyModels: (familyId: string, isActive: boolean) =>
@@ -1047,6 +1107,20 @@ export const api = {
     requestJson<{ ok: boolean; revokedCount: number }>('/api/admin/security/revoke-sessions', {
       method: 'POST',
     }),
+
+  adminGetTrioAgent: () =>
+    requestJson<{
+      config: TrioAgentConfig;
+      models: AIModelRecord[];
+      plans: SubscriptionPlanRecord[];
+      providerFamilyBranding?: ProviderFamilyBrandingMap;
+    }>('/api/admin/trio-agent'),
+
+  adminSaveTrioAgent: (config: TrioAgentConfig) =>
+    requestJson<{ ok: boolean; config: TrioAgentConfig }>('/api/admin/trio-agent', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
 };
 
 export interface StreamChatCallbacks {
@@ -1056,6 +1130,9 @@ export interface StreamChatCallbacks {
     modelId: string;
     modelName: string;
   }) => void;
+  onAgentStage?: (stage: AgentStageEvent) => void;
+  onAgentStep?: (step: AgentStepEvent) => void;
+  onMedia?: (media: GeneratedMediaItem) => void;
   onChunk: (deltaText: string) => void;
   onDone: (summary: {
     conversationId: string;
@@ -1065,6 +1142,9 @@ export interface StreamChatCallbacks {
     creditsUsed: number;
     creditsBalance: number;
     latencyMs: number;
+    agentSteps?: AgentStepEvent[];
+    generatedMedia?: GeneratedMediaItem[];
+    quotaStatus?: UserQuotaStatus;
   }) => void;
   onError: (message: string) => void;
 }
@@ -1075,6 +1155,10 @@ export async function streamChatRequest(
     projectId?: string | null;
     modelId: string;
     mode: WorkspaceMode;
+    agentMode?: CodingAgentMode;
+    capability?: UnifiedCapabilityMode;
+    agentEnabled?: boolean;
+    webSearchEnabled?: boolean;
     content: string;
     autoMode?: boolean;
     modeOptions?: Record<string, string>;
@@ -1173,6 +1257,12 @@ export async function streamChatRequest(
           const parsed = JSON.parse(jsonStr);
           if (currentEvent === 'meta') {
             callbacks.onMeta?.(parsed);
+          } else if (currentEvent === 'agent') {
+            callbacks.onAgentStage?.(parsed as AgentStageEvent);
+          } else if (currentEvent === 'agent_step') {
+            callbacks.onAgentStep?.(parsed as AgentStepEvent);
+          } else if (currentEvent === 'media') {
+            callbacks.onMedia?.(parsed as GeneratedMediaItem);
           } else if (currentEvent === 'chunk') {
             callbacks.onChunk(parsed.text || '');
           } else if (currentEvent === 'done') {
@@ -1189,12 +1279,16 @@ export async function streamChatRequest(
 }
 
 export interface GuestStreamCallbacks {
+  onAgentStage?: (stage: AgentStageEvent) => void;
+  onAgentStep?: (step: AgentStepEvent) => void;
+  onMedia?: (media: GeneratedMediaItem) => void;
   onChunk: (deltaText: string) => void;
   onDone: (summary: {
     assistantMessageId: string;
     inputTokens: number;
     outputTokens: number;
     latencyMs: number;
+    agentSteps?: AgentStepEvent[];
     used: number;
     remaining: number;
     limit: number;
@@ -1210,6 +1304,10 @@ export async function streamGuestChatRequest(
     modelId?: string;
     autoMode?: boolean;
     mode: 'chat' | 'writing' | 'coding';
+    agentMode?: CodingAgentMode;
+    capability?: UnifiedCapabilityMode;
+    agentEnabled?: boolean;
+    webSearchEnabled?: boolean;
     modeOptions?: Record<string, string>;
     isVoiceMode?: boolean;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -1313,7 +1411,13 @@ export async function streamGuestChatRequest(
         if (!jsonStr) continue;
         try {
           const parsed = JSON.parse(jsonStr);
-          if (currentEvent === 'chunk') {
+          if (currentEvent === 'agent') {
+            callbacks.onAgentStage?.(parsed as AgentStageEvent);
+          } else if (currentEvent === 'agent_step') {
+            callbacks.onAgentStep?.(parsed as AgentStepEvent);
+          } else if (currentEvent === 'media') {
+            callbacks.onMedia?.(parsed as GeneratedMediaItem);
+          } else if (currentEvent === 'chunk') {
             callbacks.onChunk(parsed.text || '');
           } else if (currentEvent === 'done') {
             callbacks.onDone(parsed);

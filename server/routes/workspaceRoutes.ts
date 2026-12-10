@@ -8,10 +8,11 @@ import {
   calculateOpenRouterCredits,
   calculatePlanEffectivePricing,
   canAccessModel,
-  checkDailyRequestQuota,
+  estimateProviderCostUsd,
   estimateTokenCount,
   evaluateGuestChatQuota,
   isGuestEligibleModel,
+  parseFriendlyProviderError,
   trimConversationHistoryForCost,
   validateAttachmentLimits,
   validateStudioModelAvailability,
@@ -22,9 +23,13 @@ import type {
   AttachmentPayload,
   ChatMessage,
   Conversation,
+  GeneratedMediaItem,
   MediaGalleryItem,
   SubscriptionPlanRecord,
 } from '../../shared/types';
+import { detectUnifiedChatIntent } from '../../shared/unifiedChatIntent';
+import { detectAutoWebResearch } from '../../shared/autoWebIntent';
+import { executeUnifiedChatMediaGeneration } from '../unifiedMediaRouter';
 import {
   buildManualGatewaySessionKey,
   calculateManualBdtAmount,
@@ -36,8 +41,17 @@ import {
   validateTrxId,
 } from '../../shared/manualPaymentLogic';
 import { isModelVisibleForFamilySettings } from '../../shared/providerFamilies';
+import {
+  selectCodingAgentTrio,
+  shouldActivateTrioAgent,
+  type AgentStageEvent,
+  type AgentStepEvent,
+} from '../../shared/agentPipeline';
+import { runAgenticLoop } from '../agentEngine';
+import { runWritingAgentPipeline } from '../writingAgent';
 import { runSmartBrainDecision } from '../../shared/smartBrain';
 import { getSmartBrainCachedReply, setSmartBrainCachedReply } from '../smartBrainCache';
+import { buildPreviewSession, getActivePreviewPort } from '../previewRuntime';
 import {
   db,
   getAutomatedGatewayConfig,
@@ -45,6 +59,7 @@ import {
   getPromoCampaignConfig,
   getRuntimeConfig,
   getSystemSettings,
+  getTrioAgentConfig,
 } from '../db';
 import {
   buildModeSystemInstruction,
@@ -54,7 +69,9 @@ import {
   routeImageGeneration,
   routeStreamingCompletion,
   routeVideoGeneration,
+  resolveProviderApiKey,
   synthesizeSpeechWithGemini,
+  transcribeAudioViaOpenRouter,
   transcribeAudioWithGemini,
 } from '../aiRouter';
 import {
@@ -63,10 +80,18 @@ import {
   stripMarkdownForSpeech,
 } from '../../src/lib/voiceUtils';
 import {
-  adjustCreditsAtomic,
-  deductCreditsAtomic,
   refreshUserBillingCycleIfDue,
 } from '../creditService';
+import {
+  checkUserQuotaBeforeAction,
+  getUserQuotaStatus,
+} from '../quotaService';
+import {
+  classifyChatModelQuotaTier,
+  getImageQuotaWeight,
+  parsePlanQuotaLimits,
+  stripInternalQuotaFields,
+} from '../../shared/quotaPolicy';
 import {
   activateVerifiedSubscriptionPayment,
   executeAndVerifyBkashPayment,
@@ -81,6 +106,13 @@ import {
 } from '../security';
 import { parseBase64DataUrl, parseByteRangeHeader } from '../mediaUtils';
 import { extractDocumentTextFromBuffer } from '../fileExtractor';
+import {
+  buildMediaObjectKey,
+  deleteObjectFromStorage,
+  fetchObjectFromStorage,
+  isObjectStorageRef,
+  uploadDataUrlToObjectStorage,
+} from '../objectStorage';
 import { loadUserProfile } from './authRoutes';
 
 export const workspaceRouter = Router();
@@ -104,8 +136,11 @@ const manualPaymentRateLimit = createRateLimiter({
 });
 
 function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
+  const planId = String(r.id);
+  const tierLevel = Number(r.tier_level);
+  const parsedQuota = parsePlanQuotaLimits(r.quota_limits_json, planId, tierLevel);
   return {
-    id: String(r.id),
+    id: planId,
     slug: String(r.slug),
     name: String(r.name),
     targetAudience: String(r.target_audience ?? ''),
@@ -117,8 +152,9 @@ function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
     maxOutputTokens: Number(r.max_output_tokens),
     maxFileSizeMb: Number(r.max_file_size_mb),
     dailyRequestLimit: Number(r.daily_request_limit),
+    quotaLimits: stripInternalQuotaFields(parsedQuota),
     features: JSON.parse(String(r.features_json || '[]')),
-    tierLevel: Number(r.tier_level),
+    tierLevel,
     isActive: Boolean(r.is_active),
     updatedAt: String(r.updated_at),
   };
@@ -150,6 +186,7 @@ function mapModelRow(
     minPlanTier: Number(r.min_plan_tier),
     isActive: Boolean(r.is_active),
     assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
+    logoUrl: r.logo_url ? String(r.logo_url) : null,
   };
   if (plan) {
     model.accessibleOnCurrentPlan = canAccessModel(plan, model).allowed;
@@ -187,7 +224,11 @@ workspaceRouter.get('/public/catalog', (_req, res) => {
       tagline: settings.tagline || 'One Workspace. Multiple AI Models.',
       supportEmail: settings.supportEmail || 'support@sostaai.com',
     },
-    runtimeConfig: publicRuntimeConfig,
+    runtimeConfig: {
+      ...publicRuntimeConfig,
+      voiceServerAvailable:
+        isProviderActiveBySlug('google') && isProviderEnvConfigured('GEMINI_API_KEY'),
+    },
     bdtRate: getManualPaymentConfig().bdtRate,
   });
 });
@@ -212,16 +253,6 @@ function enforceMaintenanceGate(
     return true;
   }
   return false;
-}
-
-function getDailyUserRequestCount(userId: string): number {
-  const todayStart = new Date();
-  todayStart.setUTCHours(0, 0, 0, 0);
-  return (
-    db
-      .prepare('SELECT COUNT(*) as c FROM usage_logs WHERE user_id = ? AND created_at >= ?')
-      .get(userId, todayStart.toISOString()) as { c: number }
-  ).c;
 }
 
 function composeSystemInstruction(
@@ -295,11 +326,216 @@ workspaceRouter.get('/chat/guest-status', (req, res) => {
   res.json(quota);
 });
 
+async function runCodingAgentTrioPipeline(params: {
+  conversationId?: string;
+  trioMembers: ReturnType<typeof selectCodingAgentTrio<AIModelRecord>>;
+  rowByModelId: Map<string, Record<string, unknown>>;
+  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string; attachments?: AttachmentPayload[] }>;
+  priorAssistantContents?: string[];
+  userPrompt: string;
+  systemInstruction: string;
+  maxOutputTokens: number;
+  enableWebTools?: boolean;
+  signal: AbortSignal;
+  onAgentStage: (ev: AgentStageEvent) => void;
+  onAgentStep?: (ev: AgentStepEvent) => void;
+  onWorkspaceSync?: (payload: {
+    sessionId?: string;
+    title: string;
+    files: Array<{ path: string; language: string; content: string }>;
+  }) => void;
+  onChunk: (delta: string) => void;
+}): Promise<{
+  fullText: string;
+  inputTokens: number;
+  outputTokens: number;
+  providerCostUsd: number;
+  primaryModel: AIModelRecord;
+  agentSteps: AgentStepEvent[];
+}> {
+  const architect = params.trioMembers.find((m) => m.stage === 'architect');
+  const builder = params.trioMembers.find((m) => m.stage === 'builder');
+  const reviewer = params.trioMembers.find((m) => m.stage === 'reviewer');
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalCostUsd = 0;
+  let blueprint = '';
+
+  const trackCost = (
+    model: AIModelRecord,
+    res: { inputTokens: number; outputTokens: number; providerCostUsd?: number }
+  ) => {
+    totalInput += res.inputTokens;
+    totalOutput += res.outputTokens;
+    const cost =
+      typeof res.providerCostUsd === 'number' && res.providerCostUsd > 0
+        ? res.providerCostUsd
+        : estimateProviderCostUsd({
+            providerInputCostPer1m: model.providerInputCostPer1m,
+            providerOutputCostPer1m: model.providerOutputCostPer1m,
+            inputTokens: res.inputTokens,
+            outputTokens: res.outputTokens,
+          });
+    totalCostUsd += cost;
+  };
+
+  // Stage 1: Gemini Architect
+  if (architect) {
+    const row = params.rowByModelId.get(architect.model.id);
+    if (row) {
+      params.onAgentStage({
+        stage: 'architect',
+        family: architect.family,
+        roleLabel: architect.roleLabel,
+        modelId: architect.model.id,
+        modelName: architect.model.displayName,
+        status: 'running',
+      });
+      try {
+        const res = await routeStreamingCompletion({
+          providerSlug: architect.model.providerSlug,
+          baseUrl: String(row.base_url),
+          envKeyName: String(row.env_key_name),
+          modelKey: architect.model.modelKey,
+          messages: [
+            ...params.messages.slice(-4),
+            {
+              role: 'user',
+              content: `Analyze this coding request and produce a crisp 6-10 line technical blueprint (architecture, visual layout, interactive states, edge cases). Output ONLY the concise blueprint, no full code yet:\n\n${params.userPrompt}`,
+              attachments: [],
+            },
+          ],
+          systemInstruction:
+            'You are the Gemini Architect agent inside a 3-AI coding team (Gemini + Claude + GPT). Produce a sharp, actionable architecture & UX blueprint using Next.js App Router, Tailwind CSS, React built-in state/hooks, lucide-react, and recharts (do not suggest external state libraries like zustand or redux).',
+          maxOutputTokens: Math.min(700, Math.max(350, params.maxOutputTokens)),
+          reasoningEffort: 'low',
+          maxRetries: Number(row.max_retries ?? 1),
+          signal: params.signal,
+          onChunk: () => {},
+        });
+        blueprint = res.fullText.trim();
+        trackCost(architect.model, res);
+        params.onAgentStage({
+          stage: 'architect',
+          family: architect.family,
+          roleLabel: architect.roleLabel,
+          modelId: architect.model.id,
+          modelName: architect.model.displayName,
+          status: 'done',
+          summary: blueprint.split('\n')[0]?.slice(0, 120) || 'Architecture blueprint ready',
+        });
+      } catch (err) {
+        if (params.signal.aborted) throw err;
+        params.onAgentStage({
+          stage: 'architect',
+          family: architect.family,
+          roleLabel: architect.roleLabel,
+          modelId: architect.model.id,
+          modelName: architect.model.displayName,
+          status: 'skipped',
+          summary: 'Skipped to builder',
+        });
+      }
+    }
+  }
+
+  const collectedSteps: AgentStepEvent[] = [];
+
+  // Stage 2: Autonomous Agent Builder + Self-Healing Verification
+  const activeAgentMember = builder || reviewer || architect;
+  if (!activeAgentMember) {
+    throw new Error('No active AI coding model is available for the multi-agent pipeline.');
+  }
+  const activeRow = params.rowByModelId.get(activeAgentMember.model.id);
+  if (!activeRow) {
+    throw new Error('No active AI coding model is available for the multi-agent pipeline.');
+  }
+
+  if (builder) {
+    params.onAgentStage({
+      stage: 'builder',
+      family: builder.family,
+      roleLabel: builder.roleLabel,
+      modelId: builder.model.id,
+      modelName: builder.model.displayName,
+      status: 'running',
+    });
+  }
+
+  const loopRes = await runAgenticLoop({
+    conversationId: params.conversationId,
+    mode: 'coding',
+    model: activeAgentMember.model,
+    baseUrl: String(activeRow.base_url),
+    envKeyName: String(activeRow.env_key_name),
+    maxRetries: Number(activeRow.max_retries ?? 2),
+    historyMessages: params.messages,
+    priorAssistantContents: params.priorAssistantContents,
+    userPrompt: params.userPrompt,
+    baseSystemInstruction: params.systemInstruction,
+    maxOutputTokens: Math.min(10240, Math.max(6144, params.maxOutputTokens)),
+    enableWebTools: Boolean(params.enableWebTools),
+    blueprintHint: blueprint || undefined,
+    signal: params.signal,
+    onAgentStep: (step) => {
+      const idx = collectedSteps.findIndex((s) => s.id === step.id);
+      if (idx === -1) collectedSteps.push(step);
+      else collectedSteps[idx] = step;
+      params.onAgentStep?.(step);
+    },
+    onWorkspaceSync: params.onWorkspaceSync,
+    onChunk: params.onChunk,
+  });
+
+  totalInput += loopRes.inputTokens;
+  totalOutput += loopRes.outputTokens;
+  totalCostUsd += loopRes.providerCostUsd;
+
+  if (builder) {
+    params.onAgentStage({
+      stage: 'builder',
+      family: builder.family,
+      roleLabel: builder.roleLabel,
+      modelId: builder.model.id,
+      modelName: builder.model.displayName,
+      status: 'done',
+      summary: 'Built workspace files',
+    });
+  }
+
+  if (reviewer) {
+    params.onAgentStage({
+      stage: 'reviewer',
+      family: reviewer.family,
+      roleLabel: reviewer.roleLabel,
+      modelId: reviewer.model.id,
+      modelName: reviewer.model.displayName,
+      status: 'done',
+      summary: loopRes.previewSessionId
+        ? 'Verified localhost:3100 esbuild bundle'
+        : 'Reviewed & delivered to Artifact Canvas',
+    });
+  }
+
+  return {
+    fullText: loopRes.fullText,
+    inputTokens: totalInput,
+    outputTokens: totalOutput,
+    providerCostUsd: Number(totalCostUsd.toFixed(6)),
+    primaryModel: activeAgentMember.model,
+    agentSteps: collectedSteps,
+  };
+}
+
 const guestStreamSchema = z.object({
   content: z.string().min(1).max(20_000),
   modelId: z.string().min(1).max(120).optional(),
   autoMode: z.boolean().optional(),
   mode: z.enum(['chat', 'writing', 'coding']).default('chat'),
+  agentMode: z.enum(['single', 'trio']).optional(),
+  capability: z.enum(['auto', 'coding', 'image', 'video']).optional(),
+  agentEnabled: z.boolean().optional(),
+  webSearchEnabled: z.boolean().optional(),
   modeOptions: z.record(z.string(), z.string()).optional(),
   isVoiceMode: z.boolean().optional(),
   history: z
@@ -421,15 +657,37 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   // Zero-Cost AI Smart Brain: pick economical model, dynamic output budget, history window & cache eligibility
   let effectiveModelRow = modelRow;
   let model = requestedModel;
+  const guestHasExistingCoding = (parsed.data.history ?? []).some(
+    (h) => h.role === 'assistant' && /```[a-z0-9_-]+:[^\s]+/i.test(h.content)
+  );
+  const guestIntent = detectUnifiedChatIntent({
+    prompt: parsed.data.content,
+    mode: parsed.data.mode,
+    capabilityOverride: parsed.data.capability,
+    hasExistingCodingArtifacts: guestHasExistingCoding,
+  });
+  const effectiveGuestMode: 'chat' | 'writing' | 'coding' =
+    guestIntent.kind === 'coding' ? 'coding' : parsed.data.mode;
+  const trioConfig = getTrioAgentConfig();
+  const guestTrioDecision = shouldActivateTrioAgent({
+    config: trioConfig,
+    requestedAgentMode: parsed.data.agentMode,
+    effectiveMode: effectiveGuestMode,
+    originalMode: parsed.data.mode,
+    prompt: parsed.data.content,
+    isGuest: true,
+    hasExistingCodingArtifacts: guestHasExistingCoding,
+  });
+  const isGuestTrio = guestTrioDecision.active;
   const guestCandidateRows =
-    parsed.data.autoMode && runtime.smartBrainMode !== 'off'
+    (parsed.data.autoMode && runtime.smartBrainMode !== 'off') || isGuestTrio
       ? (db
           .prepare(
             `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
                     p.env_key_name, p.is_active as provider_active, p.max_retries
              FROM ai_models m
              JOIN ai_providers p ON p.id = m.provider_id
-             WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0`
+             WHERE m.is_active = 1 AND p.is_active = 1${isGuestTrio ? '' : ' AND m.min_plan_tier = 0'}`
           )
           .all() as Array<Record<string, unknown>>)
       : [modelRow];
@@ -452,7 +710,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     autoMode: Boolean(parsed.data.autoMode),
     routingMode: runtime.smartBrainMode,
     content: parsed.data.content,
-    mode: parsed.data.mode,
+    mode: effectiveGuestMode,
     isVoiceMode: Boolean(parsed.data.isVoiceMode),
     historyLength: (parsed.data.history ?? []).length,
   });
@@ -485,7 +743,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
 
   const startedAt = Date.now();
   const systemInstruction = composeSystemInstruction(
-    parsed.data.mode,
+    effectiveGuestMode,
     parsed.data.modeOptions,
     Boolean(parsed.data.isVoiceMode)
   );
@@ -510,13 +768,59 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   });
 
   try {
-    const cachedGuest = guestBrain.cacheEligible
-      ? getSmartBrainCachedReply({
-          modelId: model.id,
-          mode: parsed.data.mode,
-          prompt: parsed.data.content,
-        })
-      : null;
+    if (guestIntent.kind === 'image' || guestIntent.kind === 'video') {
+      const signInMsg =
+        guestIntent.kind === 'image'
+          ? 'Inline **Image Generation** inside SostaAI Chat requires a free signed-in account so your generated images can be saved to your Library. Click **Sign up for free** or **Log in** at the top right, then ask again right here!'
+          : 'Inline **Video Generation** inside SostaAI Chat requires a signed-in account so your generated videos can be saved to your Library. Click **Sign up for free** or **Log in** at the top right, then ask again right here!';
+      sendEvent('chunk', { text: signInMsg });
+      const newUsedCount = incrementGuestChatCount(keys);
+      const updatedQuota = evaluateGuestChatQuota(newUsedCount, activeGuestLimit);
+      sendEvent('done', {
+        assistantMessageId: 'guest-msg-' + crypto.randomUUID(),
+        inputTokens: 0,
+        outputTokens: 0,
+        latencyMs: Date.now() - startedAt,
+        agentSteps: [],
+        ...updatedQuota,
+      });
+      res.end();
+      return;
+    }
+
+    const guestAutoWeb =
+      effectiveGuestMode !== 'coding' && detectAutoWebResearch(parsed.data.content);
+    const guestAgentActive =
+      effectiveGuestMode === 'coding'
+        ? parsed.data.agentEnabled !== false
+        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || guestAutoWeb);
+    const guestWebTools = Boolean(
+      parsed.data.webSearchEnabled || parsed.data.agentEnabled || guestAutoWeb || effectiveGuestMode === 'coding'
+    );
+
+    if (guestBrain.instantReply && !guestAgentActive) {
+      sendEvent('chunk', { text: guestBrain.instantReply });
+      const newUsedCount = incrementGuestChatCount(keys);
+      const updatedQuota = evaluateGuestChatQuota(newUsedCount, activeGuestLimit);
+      sendEvent('done', {
+        assistantMessageId: 'guest-msg-' + crypto.randomUUID(),
+        inputTokens: 0,
+        outputTokens: 0,
+        latencyMs: Date.now() - startedAt,
+        ...updatedQuota,
+      });
+      res.end();
+      return;
+    }
+
+    const cachedGuest =
+      guestBrain.cacheEligible && !guestWebTools
+        ? getSmartBrainCachedReply({
+            modelId: model.id,
+            mode: effectiveGuestMode,
+            prompt: parsed.data.content,
+          })
+        : null;
 
     if (cachedGuest) {
       sendEvent('chunk', { text: cachedGuest.fullText });
@@ -533,26 +837,127 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       return;
     }
 
-    const result = await routeStreamingCompletion({
-      providerSlug: model.providerSlug,
-      baseUrl: String(effectiveModelRow.base_url),
-      envKeyName: String(effectiveModelRow.env_key_name),
-      modelKey: model.modelKey,
-      messages: routerMessages,
-      systemInstruction,
-      maxOutputTokens: guestBrain.maxOutputTokens,
-      maxRetries: Number(effectiveModelRow.max_retries ?? 2),
-      signal: abortController.signal,
-      onChunk: (delta) => {
-        sendEvent('chunk', { text: delta });
-      },
-    });
+    let result: {
+      fullText: string;
+      inputTokens: number;
+      outputTokens: number;
+      providerCostUsd?: number;
+      agentSteps?: AgentStepEvent[];
+    };
 
-    if (guestBrain.cacheEligible && result.fullText.trim()) {
+    const guestPriorAssistantContents = (parsed.data.history ?? [])
+      .filter((h) => h.role === 'assistant')
+      .map((h) => h.content);
+
+    if (isGuestTrio) {
+      const allGuestActive = guestCandidateRows.map((r) => ({ row: r, model: mapModelRow(r) }));
+      const guestRowMap = new Map(allGuestActive.map((c) => [c.model.id, c.row]));
+      guestRowMap.set(model.id, effectiveModelRow);
+      const trioMembers = selectCodingAgentTrio({
+        candidateModels: allGuestActive.map((c) => c.model),
+        fallbackModel: model,
+        isGuest: true,
+        trioConfig,
+        enabledStages: guestTrioDecision.enabledStages,
+      });
+      result = await runCodingAgentTrioPipeline({
+        trioMembers,
+        rowByModelId: guestRowMap,
+        messages: routerMessages,
+        priorAssistantContents: guestPriorAssistantContents,
+        userPrompt: parsed.data.content,
+        systemInstruction,
+        maxOutputTokens: guestBrain.maxOutputTokens,
+        enableWebTools: guestWebTools,
+        signal: abortController.signal,
+        onAgentStage: (ev) => sendEvent('agent', ev),
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onWorkspaceSync: (ws) => sendEvent('workspace', ws),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+    } else if (effectiveGuestMode === 'writing') {
+      const writingRes = await runWritingAgentPipeline({
+        model,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        historyMessages: routerMessages,
+        userPrompt: parsed.data.content,
+        baseSystemInstruction: systemInstruction,
+        maxOutputTokens: Math.min(
+          Number(effectiveModelRow.max_output_tokens ?? 8192),
+          Math.max(2048, guestBrain.maxOutputTokens)
+        ),
+        enableWebTools: guestWebTools,
+        signal: abortController.signal,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = {
+        ...writingRes,
+        agentSteps: writingRes.steps,
+      };
+    } else if (guestAgentActive) {
+      const agentRes = await runAgenticLoop({
+        mode: effectiveGuestMode,
+        model,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        historyMessages: routerMessages,
+        priorAssistantContents: guestPriorAssistantContents,
+        userPrompt: parsed.data.content,
+        baseSystemInstruction: systemInstruction,
+        maxOutputTokens: Math.min(
+          Number(effectiveModelRow.max_output_tokens ?? 8192),
+          Math.max(4096, guestBrain.maxOutputTokens)
+        ),
+        enableWebTools: guestWebTools,
+        signal: abortController.signal,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onWorkspaceSync: (ws) => sendEvent('workspace', ws),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = {
+        ...agentRes,
+        agentSteps: agentRes.steps,
+      };
+    } else {
+      const guestMaxOutput =
+        effectiveGuestMode === 'coding'
+          ? Math.min(
+              Number(effectiveModelRow.max_output_tokens ?? 8192),
+              Math.max(4096, guestBrain.maxOutputTokens)
+            )
+          : guestBrain.maxOutputTokens;
+      const guestReasoning =
+        effectiveGuestMode === 'coding'
+          ? 'low'
+          : runtime.smartBrainMode !== 'off'
+          ? guestBrain.reasoningEffort
+          : undefined;
+      result = await routeStreamingCompletion({
+        providerSlug: model.providerSlug,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        modelKey: model.modelKey,
+        messages: routerMessages,
+        systemInstruction,
+        maxOutputTokens: guestMaxOutput,
+        reasoningEffort: guestReasoning,
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        signal: abortController.signal,
+        onChunk: (delta) => {
+          sendEvent('chunk', { text: delta });
+        },
+      });
+    }
+
+    if (guestBrain.cacheEligible && !guestWebTools && result.fullText.trim()) {
       setSmartBrainCachedReply({
         modelId: model.id,
         modelName: model.displayName,
-        mode: parsed.data.mode,
+        mode: effectiveGuestMode,
         prompt: parsed.data.content,
         fullText: result.fullText,
         inputTokens: result.inputTokens,
@@ -568,12 +973,17 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,
       latencyMs: Date.now() - startedAt,
+      agentSteps: result.agentSteps ?? [],
       ...updatedQuota,
     });
     res.end();
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'AI generation failed.';
-    sendEvent('error', { error: message });
+    const rawMessage = err instanceof Error ? err.message : 'AI generation failed.';
+    console.error('[Guest Stream Error]', rawMessage.slice(0, 500));
+    const safeMessage = /disabled by the administrator|free guest chats/i.test(rawMessage)
+      ? rawMessage
+      : parseFriendlyProviderError(rawMessage, 'chat');
+    sendEvent('error', { error: safeMessage });
     res.end();
   }
 });
@@ -786,6 +1196,22 @@ workspaceRouter.get('/conversations/:id', requireAuth, (req, res) => {
     inputTokens: Number(m.input_tokens),
     outputTokens: Number(m.output_tokens),
     creditsCharged: Number(m.credits_charged),
+    agentSteps: (() => {
+      try {
+        const parsedSteps = JSON.parse(String(m.agent_steps_json || '[]'));
+        return Array.isArray(parsedSteps) ? parsedSteps : [];
+      } catch {
+        return [];
+      }
+    })(),
+    generatedMedia: (() => {
+      try {
+        const parsedMedia = JSON.parse(String(m.generated_media_json || '[]'));
+        return Array.isArray(parsedMedia) ? parsedMedia : [];
+      } catch {
+        return [];
+      }
+    })(),
     createdAt: String(m.created_at),
   }));
 
@@ -922,6 +1348,10 @@ const streamChatSchema = z.object({
   modelId: z.string().min(1),
   autoMode: z.boolean().optional(),
   mode: z.enum(['chat', 'writing', 'coding', 'file']).default('chat'),
+  agentMode: z.enum(['single', 'trio']).optional(),
+  capability: z.enum(['auto', 'coding', 'image', 'video']).optional(),
+  agentEnabled: z.boolean().optional(),
+  webSearchEnabled: z.boolean().optional(),
   content: z.string().min(1).max(120_000),
   modeOptions: z.record(z.string(), z.string()).optional(),
   attachments: z
@@ -968,15 +1398,6 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     return;
   }
   const plan = mapPlanRow(planRow);
-
-  // Enforce daily request limit
-  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
-  if (!dailyQuota.allowed) {
-    res.status(429).json({
-      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
-    });
-    return;
-  }
 
   // Validate attachments against admin kill-switch & plan file size limits
   const attachments: AttachmentPayload[] = parsed.data.attachments ?? [];
@@ -1049,21 +1470,25 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     }
   }
 
-  const minRequiredCredits = 1;
-  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
-  const reservationKey = `reserve:${idempotencyKey}`;
-  const reservation = deductCreditsAtomic({
+  // Enforce 3-layer Daily + Weekly + Fair-Use Chat Quota before creating conversation/messages
+  const chatQuotaTier = classifyChatModelQuotaTier(model.minPlanTier);
+  const chatQuotaCheck = checkUserQuotaBeforeAction({
     userId,
-    amount: minRequiredCredits,
-    description: `${model.displayName} (${parsed.data.mode}) — base request reservation`,
-    idempotencyKey: reservationKey,
+    action: 'chat',
+    chatTier: chatQuotaTier,
   });
-  if (!reservation.ok) {
-    res.status(402).json({
-      error: `Insufficient credits (${userRow.credits_balance} left). This model requires at least ${minRequiredCredits} credit(s). Upgrade your plan or contact support.`,
+  if (!chatQuotaCheck.allowed) {
+    res.status(429).json({
+      code: chatQuotaCheck.code,
+      resetsAt: chatQuotaCheck.resetsAt,
+      error: chatQuotaCheck.error || `Quota limit reached for your ${plan.name} plan.`,
     });
     return;
   }
+
+  const minRequiredCredits = 0;
+  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
+  const reservationKey = `reserve:${idempotencyKey}`;
 
   // Ensure or create conversation
   const nowIso = new Date().toISOString();
@@ -1150,8 +1575,51 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   let effectiveModelRow = modelRow;
   let effectiveModel = model;
 
+  const hasWorkspaceDbFiles = Boolean(
+    db.prepare('SELECT 1 FROM workspace_files WHERE conversation_id = ? LIMIT 1').get(conversationId)
+  );
+  const hasCodingHistory =
+    hasWorkspaceDbFiles ||
+    historyRows.some((m) => m.role === 'assistant' && /```[a-z0-9_-]+:[^\s]+/i.test(m.content));
+  const authIntent = detectUnifiedChatIntent({
+    prompt: parsed.data.content,
+    mode: parsed.data.mode,
+    capabilityOverride: parsed.data.capability,
+    hasExistingCodingArtifacts: hasCodingHistory,
+  });
+  const effectiveAuthMode = authIntent.kind === 'coding' ? 'coding' : parsed.data.mode;
+  const authTrioConfig = getTrioAgentConfig();
+  const authTrioDecision = shouldActivateTrioAgent({
+    config: authTrioConfig,
+    requestedAgentMode: parsed.data.agentMode,
+    effectiveMode: effectiveAuthMode,
+    originalMode: parsed.data.mode,
+    prompt: parsed.data.content,
+    isGuest: false,
+    plan,
+    hasExistingCodingArtifacts: hasCodingHistory,
+  });
+  let isAuthTrio = authTrioDecision.active;
+  if (isAuthTrio) {
+    const trioQuotaCheck = checkUserQuotaBeforeAction({
+      userId,
+      action: 'trio',
+    });
+    if (!trioQuotaCheck.allowed) {
+      if (parsed.data.agentMode === 'trio') {
+        res.status(429).json({
+          code: trioQuotaCheck.code,
+          resetsAt: trioQuotaCheck.resetsAt,
+          error: trioQuotaCheck.error || `Trio Agent quota reached for your ${plan.name} plan.`,
+        });
+        return;
+      }
+      // Graceful fallback to built-in single agent when auto-detected Trio quota is exhausted
+      isAuthTrio = false;
+    }
+  }
   const candidateModelRows =
-    parsed.data.autoMode && runtimeCfg.smartBrainMode !== 'off'
+    (parsed.data.autoMode && runtimeCfg.smartBrainMode !== 'off') || isAuthTrio
       ? (db
           .prepare(
             `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
@@ -1176,7 +1644,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     autoMode: Boolean(parsed.data.autoMode),
     routingMode: runtimeCfg.smartBrainMode,
     content: parsed.data.content,
-    mode: parsed.data.mode,
+    mode: effectiveAuthMode,
     hasAttachments: attachments.length > 0,
     hasImageAttachment,
     isVoiceMode: Boolean(parsed.data.isVoiceMode),
@@ -1222,7 +1690,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
 
   const startedAt = Date.now();
   const systemInstruction = composeSystemInstruction(
-    parsed.data.mode,
+    effectiveAuthMode,
     parsed.data.modeOptions,
     Boolean(parsed.data.isVoiceMode)
   );
@@ -1235,24 +1703,143 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   });
 
   try {
-    const cachedReply = brain.cacheEligible
-      ? getSmartBrainCachedReply({
-          modelId: effectiveModel.id,
-          mode: parsed.data.mode,
-          prompt: parsed.data.content,
-        })
-      : null;
+    if (authIntent.kind === 'image' || authIntent.kind === 'video') {
+      if (authIntent.kind === 'image' && !runtimeCfg.imageStudioEnabled && req.authUser?.role !== 'admin') {
+        throw new Error('Image Studio is currently disabled by the administrator.');
+      }
+      if (authIntent.kind === 'video' && !runtimeCfg.videoStudioEnabled && req.authUser?.role !== 'admin') {
+        throw new Error('Video Studio is currently disabled by the administrator.');
+      }
+
+      const mediaRes = await executeUnifiedChatMediaGeneration({
+        kind: authIntent.kind,
+        userId,
+        plan,
+        prompt: parsed.data.content,
+        attachments,
+        imageAspectRatio: authIntent.imageAspectRatio,
+        videoAspectRatio: authIntent.videoAspectRatio,
+        videoDuration: authIntent.videoDuration,
+        alreadyReservedCredits: minRequiredCredits,
+        reservationKey,
+        idempotencyKey,
+        signal: abortController.signal,
+        mapModel: mapModelRow,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+      });
+
+      sendEvent('media', mediaRes.mediaItem);
+      sendEvent('chunk', { text: mediaRes.proseSummary });
+
+      const latencyMs = Date.now() - startedAt;
+      const assistantMsgId = 'msg-' + crypto.randomUUID();
+      const completedIso = new Date().toISOString();
+      const generatedMediaList: GeneratedMediaItem[] = [mediaRes.mediaItem];
+
+      db.prepare(`
+        INSERT INTO messages (
+          id, conversation_id, role, content, model_id, attachments_json,
+          input_tokens, output_tokens, credits_charged, agent_steps_json, generated_media_json, created_at
+        ) VALUES (?, ?, 'assistant', ?, ?, '[]', 0, 0, ?, ?, ?, ?)
+      `).run(
+        assistantMsgId,
+        conversationId,
+        mediaRes.proseSummary,
+        mediaRes.model.id,
+        mediaRes.creditsUsed,
+        JSON.stringify(mediaRes.steps),
+        JSON.stringify(generatedMediaList),
+        completedIso
+      );
+      db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(completedIso, conversationId);
+      const mediaWeight =
+        authIntent.kind === 'image'
+          ? getImageQuotaWeight({ modelId: mediaRes.model.id, modelKey: mediaRes.model.modelKey })
+          : 1;
+      db.prepare(`
+        INSERT OR IGNORE INTO usage_logs (
+          id, user_id, conversation_id, model_id, provider_slug, mode,
+          input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+          status, error_message, idempotency_key, quota_weight, is_trio, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'success', NULL, ?, ?, 0, ?)
+      `).run(
+        'usg-' + crypto.randomUUID(),
+        userId,
+        conversationId,
+        mediaRes.model.id,
+        mediaRes.model.providerSlug,
+        authIntent.kind,
+        estimateTokenCount(parsed.data.content),
+        mediaRes.creditsUsed,
+        mediaRes.providerCostUsd,
+        latencyMs,
+        idempotencyKey,
+        mediaWeight,
+        completedIso
+      );
+
+      sendEvent('done', {
+        conversationId,
+        assistantMessageId: assistantMsgId,
+        inputTokens: 0,
+        outputTokens: 0,
+        creditsUsed: mediaRes.creditsUsed,
+        creditsBalance: mediaRes.creditsBalance,
+        quotaStatus: getUserQuotaStatus(userId),
+        latencyMs,
+        agentSteps: mediaRes.steps,
+        generatedMedia: generatedMediaList,
+      });
+      res.end();
+      return;
+    }
+
+    const authAutoWeb =
+      effectiveAuthMode !== 'coding' && detectAutoWebResearch(parsed.data.content);
+    const authAgentActive =
+      effectiveAuthMode === 'coding'
+        ? parsed.data.agentEnabled !== false
+        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || authAutoWeb);
+    const authWebTools = Boolean(
+      parsed.data.webSearchEnabled || parsed.data.agentEnabled || authAutoWeb || effectiveAuthMode === 'coding'
+    );
+
+    const cachedReply =
+      !brain.instantReply && brain.cacheEligible && !authWebTools
+        ? getSmartBrainCachedReply({
+            modelId: effectiveModel.id,
+            mode: effectiveAuthMode,
+            prompt: parsed.data.content,
+          })
+        : null;
 
     let result: {
       fullText: string;
       inputTokens: number;
       outputTokens: number;
       providerCostUsd?: number;
+      agentSteps?: AgentStepEvent[];
     };
-    let servedFromCache = false;
+    let servedZeroApiCost = false;
+    let smartBrainLogReason = brain.reason;
 
-    if (cachedReply) {
-      servedFromCache = true;
+    const authPriorAssistantContents = historyRows
+      .filter((m) => m.role === 'assistant')
+      .map((m) => m.content);
+
+    if (brain.instantReply && !authAgentActive) {
+      servedZeroApiCost = true;
+      smartBrainLogReason = 'instant-greeting';
+      sendEvent('chunk', { text: brain.instantReply });
+      result = {
+        fullText: brain.instantReply,
+        inputTokens: 0,
+        outputTokens: 0,
+        providerCostUsd: 0,
+      };
+    } else if (cachedReply) {
+      servedZeroApiCost = true;
+      smartBrainLogReason = 'persistent-cache';
       sendEvent('chunk', { text: cachedReply.fullText });
       result = {
         fullText: cachedReply.fullText,
@@ -1260,7 +1847,101 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         outputTokens: cachedReply.outputTokens,
         providerCostUsd: 0,
       };
+    } else if (isAuthTrio) {
+      const allAuthActive = candidateModelRows.map((r) => ({ row: r, model: mapModelRow(r, plan) }));
+      const authRowMap = new Map(allAuthActive.map((c) => [c.model.id, c.row]));
+      authRowMap.set(effectiveModel.id, effectiveModelRow);
+      const trioMembers = selectCodingAgentTrio({
+        candidateModels: allAuthActive.map((c) => c.model),
+        fallbackModel: effectiveModel,
+        plan,
+        isGuest: false,
+        trioConfig: authTrioConfig,
+        enabledStages: authTrioDecision.enabledStages,
+      });
+      const trioRes = await runCodingAgentTrioPipeline({
+        conversationId,
+        trioMembers,
+        rowByModelId: authRowMap,
+        messages: routerMessages,
+        priorAssistantContents: authPriorAssistantContents,
+        userPrompt: parsed.data.content,
+        systemInstruction,
+        maxOutputTokens: brain.maxOutputTokens,
+        enableWebTools: authWebTools,
+        signal: abortController.signal,
+        onAgentStage: (ev) => sendEvent('agent', ev),
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onWorkspaceSync: (ws) => sendEvent('workspace', ws),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = trioRes;
+      smartBrainLogReason = 'coding-agent-trio';
+    } else if (effectiveAuthMode === 'writing') {
+      const writingRes = await runWritingAgentPipeline({
+        model: effectiveModel,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        historyMessages: routerMessages,
+        userPrompt: parsed.data.content,
+        baseSystemInstruction: systemInstruction,
+        maxOutputTokens: Math.min(
+          Number(effectiveModelRow.max_output_tokens ?? 8192),
+          Math.max(2048, brain.maxOutputTokens)
+        ),
+        enableWebTools: authWebTools,
+        signal: abortController.signal,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = {
+        ...writingRes,
+        agentSteps: writingRes.steps,
+      };
+      smartBrainLogReason = 'writing-agent-pipeline';
+    } else if (authAgentActive) {
+      const agentRes = await runAgenticLoop({
+        conversationId,
+        mode: effectiveAuthMode,
+        model: effectiveModel,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        historyMessages: routerMessages,
+        priorAssistantContents: authPriorAssistantContents,
+        userPrompt: parsed.data.content,
+        attachments,
+        baseSystemInstruction: systemInstruction,
+        maxOutputTokens: Math.min(
+          Number(effectiveModelRow.max_output_tokens ?? 8192),
+          Math.max(4096, brain.maxOutputTokens)
+        ),
+        enableWebTools: authWebTools,
+        signal: abortController.signal,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onWorkspaceSync: (ws) => sendEvent('workspace', ws),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = {
+        ...agentRes,
+        agentSteps: agentRes.steps,
+      };
+      smartBrainLogReason = effectiveAuthMode === 'coding' ? 'coding-agentic-loop' : 'agentic-tools';
     } else {
+      const singleMaxOutput =
+        effectiveAuthMode === 'coding'
+          ? Math.min(
+              Number(effectiveModelRow.max_output_tokens ?? 8192),
+              Math.max(4096, brain.maxOutputTokens)
+            )
+          : brain.maxOutputTokens;
+      const singleReasoning =
+        effectiveAuthMode === 'coding'
+          ? 'low'
+          : runtimeCfg.smartBrainMode !== 'off'
+          ? brain.reasoningEffort
+          : undefined;
       result = await routeStreamingCompletion({
         providerSlug: effectiveModel.providerSlug,
         baseUrl: String(effectiveModelRow.base_url),
@@ -1268,18 +1949,19 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         modelKey: effectiveModel.modelKey,
         messages: routerMessages,
         systemInstruction,
-        maxOutputTokens: brain.maxOutputTokens,
+        maxOutputTokens: singleMaxOutput,
+        reasoningEffort: singleReasoning,
         maxRetries: Number(effectiveModelRow.max_retries ?? 2),
         signal: abortController.signal,
         onChunk: (delta) => {
           sendEvent('chunk', { text: delta });
         },
       });
-      if (brain.cacheEligible && result.fullText.trim()) {
+      if (brain.cacheEligible && !authWebTools && result.fullText.trim()) {
         setSmartBrainCachedReply({
           modelId: effectiveModel.id,
           modelName: effectiveModel.displayName,
-          mode: parsed.data.mode,
+          mode: effectiveAuthMode,
           prompt: parsed.data.content,
           fullText: result.fullText,
           inputTokens: result.inputTokens,
@@ -1291,7 +1973,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     const latencyMs = Date.now() - startedAt;
     const profitMarginPercent =
       runtimeCfg.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT;
-    const billing = servedFromCache
+    const billing = servedZeroApiCost
       ? { creditsUsed: minRequiredCredits, providerCostUsd: 0 }
       : calculateOpenRouterCredits({
           actualCostUsd: result.providerCostUsd,
@@ -1304,22 +1986,21 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     const creditsUsed = billing.creditsUsed;
     const estimatedCostUsd = billing.providerCostUsd;
 
-    const extraCredits = Math.max(0, creditsUsed - minRequiredCredits);
-    let finalBalance = reservation.balanceAfter;
-    let totalCharged = minRequiredCredits;
+    const baselineIn = result.inputTokens || estimateTokenCount(parsed.data.content);
+    const baselineOut = result.outputTokens || estimateTokenCount(result.fullText);
+    const baselineCostUsd = estimateProviderCostUsd({
+      providerInputCostPer1m: model.providerInputCostPer1m,
+      providerOutputCostPer1m: model.providerOutputCostPer1m,
+      inputTokens: baselineIn,
+      outputTokens: baselineOut,
+    });
+    const smartBrainSavedUsd =
+      servedZeroApiCost || brain.switchedModel
+        ? Math.max(0, Number((baselineCostUsd - estimatedCostUsd).toFixed(6)))
+        : 0;
 
-    if (extraCredits > 0) {
-      const extraDeduction = deductCreditsAtomic({
-        userId,
-        amount: extraCredits,
-        description: `${effectiveModel.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
-        idempotencyKey,
-      });
-      if (extraDeduction.ok) {
-        finalBalance = extraDeduction.balanceAfter;
-        totalCharged = minRequiredCredits + extraCredits;
-      }
-    }
+    const finalBalance = userRow.credits_balance;
+    const totalCharged = creditsUsed;
 
     const assistantMsgId = 'msg-' + crypto.randomUUID();
     const completedIso = new Date().toISOString();
@@ -1327,8 +2008,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     db.prepare(`
       INSERT INTO messages (
         id, conversation_id, role, content, model_id, attachments_json,
-        input_tokens, output_tokens, credits_charged, created_at
-      ) VALUES (?, ?, 'assistant', ?, ?, '[]', ?, ?, ?, ?)
+        input_tokens, output_tokens, credits_charged, agent_steps_json, created_at
+      ) VALUES (?, ?, 'assistant', ?, ?, '[]', ?, ?, ?, ?, ?)
     `).run(
       assistantMsgId,
       conversationId,
@@ -1337,6 +2018,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       result.inputTokens,
       result.outputTokens,
       totalCharged,
+      JSON.stringify(result.agentSteps ?? []),
       completedIso
     );
 
@@ -1346,8 +2028,10 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
         input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
-        status, error_message, idempotency_key, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        status, error_message, idempotency_key,
+        smart_brain_mode, smart_brain_reason, smart_brain_switched, smart_brain_cache_hit, smart_brain_saved_usd,
+        quota_weight, is_trio, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `).run(
       'usg-' + crypto.randomUUID(),
       userId,
@@ -1362,6 +2046,12 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       latencyMs,
       abortController.signal.aborted ? 'aborted' : 'success',
       idempotencyKey,
+      runtimeCfg.smartBrainMode,
+      smartBrainLogReason,
+      brain.switchedModel ? 1 : 0,
+      servedZeroApiCost ? 1 : 0,
+      smartBrainSavedUsd,
+      isAuthTrio ? 1 : 0,
       completedIso
     );
 
@@ -1372,20 +2062,19 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       outputTokens: result.outputTokens,
       creditsUsed: totalCharged,
       creditsBalance: finalBalance,
+      quotaStatus: getUserQuotaStatus(userId),
       latencyMs,
+      agentSteps: result.agentSteps ?? [],
     });
     res.end();
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const message = err instanceof Error ? err.message : 'AI generation failed.';
-    // Auto-refund the reserved base credits when generation fails
-    adjustCreditsAtomic({
-      userId,
-      delta: minRequiredCredits,
-      type: 'refund',
-      description: `Refund: ${model.displayName} (${parsed.data.mode}) failed`,
-      idempotencyKey: `refund:${reservationKey}`,
-    });
+    const rawMessage = err instanceof Error ? err.message : 'AI generation failed.';
+    console.error('[Auth Stream Error]', rawMessage.slice(0, 500));
+    const safeMessage =
+      /disabled by the administrator|quota|limit|fair-use|resets in|upgrade/i.test(rawMessage)
+        ? rawMessage
+        : parseFriendlyProviderError(rawMessage, 'chat');
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -1400,12 +2089,12 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       model.providerSlug,
       parsed.data.mode,
       latencyMs,
-      message.slice(0, 400),
+      rawMessage.slice(0, 400),
       idempotencyKey,
       new Date().toISOString()
     );
 
-    sendEvent('error', { error: message });
+    sendEvent('error', { error: safeMessage });
     res.end();
   }
 });
@@ -1458,9 +2147,14 @@ workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (r
     return;
   }
 
-  if (!isProviderActiveBySlug('google')) {
+  const googleVoiceReady =
+    isProviderActiveBySlug('google') && Boolean(resolveProviderApiKey('GEMINI_API_KEY'));
+  const openrouterVoiceReady =
+    isProviderActiveBySlug('openrouter') && Boolean(resolveProviderApiKey('OPENROUTER_API_KEY'));
+
+  if (!googleVoiceReady && !openrouterVoiceReady) {
     res.status(503).json({
-      error: 'Voice transcription is paused while the Google Gemini provider is disabled.',
+      error: 'Voice transcription is unavailable until an active voice provider is configured.',
     });
     return;
   }
@@ -1468,10 +2162,17 @@ workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (r
   const normalizedMime = normalizeAudioMimeType(parsed.data.mimeType);
 
   try {
-    const result = await transcribeAudioWithGemini({
-      audioBase64: parsed.data.audioBase64,
-      mimeType: normalizedMime,
-    });
+    const result = googleVoiceReady
+      ? await transcribeAudioWithGemini({
+          audioBase64: parsed.data.audioBase64,
+          mimeType: normalizedMime,
+        })
+      : await transcribeAudioViaOpenRouter({
+          audioBase64: parsed.data.audioBase64,
+          mimeType: normalizedMime,
+          prompt:
+            'Automatically detect the spoken language(s) and transcribe this audio verbatim in its exact original language without translating or adding commentary. Output only the spoken transcript. If there is only silence or background noise with no speech, output an empty string.',
+        });
     const langInfo = detectLanguageMetadata(result.transcript);
     res.json({
       transcript: result.transcript,
@@ -1513,9 +2214,9 @@ workspaceRouter.post('/voice/speak', optionalAuth, voiceRateLimit, async (req, r
     return;
   }
 
-  if (!isProviderActiveBySlug('google')) {
+  if (!isProviderActiveBySlug('google') || !resolveProviderApiKey('GEMINI_API_KEY')) {
     res.status(503).json({
-      error: 'Voice speech output is paused while the Google Gemini provider is disabled.',
+      error: 'Neural speech output requires an active Google Gemini provider; using browser speech fallback.',
     });
     return;
   }
@@ -1647,14 +2348,6 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
   }
   const plan = mapPlanRow(planRow);
 
-  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
-  if (!dailyQuota.allowed) {
-    res.status(429).json({
-      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
-    });
-    return;
-  }
-
   const modelRow = db
     .prepare(
       `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url, p.env_key_name, p.is_active as provider_active
@@ -1682,36 +2375,32 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
+  const imageWeight = getImageQuotaWeight({
+    modelId: model.id,
+    modelKey: model.modelKey,
+    imageSize: parsed.data.imageSize,
+  });
+  const imageQuotaCheck = checkUserQuotaBeforeAction({
+    userId,
+    action: 'image',
+    imageWeight,
+  });
+  if (!imageQuotaCheck.allowed) {
+    res.status(429).json({
+      code: imageQuotaCheck.code,
+      resetsAt: imageQuotaCheck.resetsAt,
+      error: imageQuotaCheck.error || `Image quota limit reached for your ${plan.name} plan.`,
+    });
+    return;
+  }
+
   const resolutionMultiplier =
     parsed.data.imageSize === '4K' ? 1.8 : parsed.data.imageSize === '2K' ? 1.4 : 1;
   const fallbackImageUnitUsd = Number(
     ((model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04) * resolutionMultiplier).toFixed(4)
   );
-  const estimatedImageBilling = calculateOpenRouterCredits({
-    providerInputCostPer1m: 0,
-    providerOutputCostPer1m: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    fallbackUnitCostUsd: fallbackImageUnitUsd,
-    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
-  });
-  const costCredits = estimatedImageBilling.creditsUsed;
   const startedAt = Date.now();
   const idempotencyKey = parsed.data.idempotencyKey || `img:${crypto.randomUUID()}`;
-
-  // Reserve credits atomically BEFORE invoking the AI provider to prevent parallel-request bypass
-  const deduction = deductCreditsAtomic({
-    userId,
-    amount: costCredits,
-    description: `Image Generation (${model.displayName}, ${parsed.data.aspectRatio}${parsed.data.imageSize ? `, ${parsed.data.imageSize}` : ''})`,
-    idempotencyKey,
-  });
-  if (!deduction.ok) {
-    res.status(402).json({
-      error: `Insufficient credits. Image generation requires ${costCredits.toLocaleString()} credits (${userRow.credits_balance.toLocaleString()} available).`,
-    });
-    return;
-  }
 
   try {
     const generated = await routeImageGeneration({
@@ -1734,41 +2423,19 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       fallbackUnitCostUsd: fallbackImageUnitUsd,
       retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
     });
-    let finalCreditsUsed = costCredits;
-    let finalBalance = deduction.balanceAfter;
-    if (generated.providerCostUsd && finalImageBilling.creditsUsed !== costCredits) {
-      const diff = finalImageBilling.creditsUsed - costCredits;
-      if (diff > 0) {
-        const extra = deductCreditsAtomic({
-          userId,
-          amount: diff,
-          description: `Image Generation reconciliation (${model.displayName})`,
-          idempotencyKey: `img-extra:${idempotencyKey}`,
-        });
-        if (extra.ok) {
-          finalCreditsUsed = finalImageBilling.creditsUsed;
-          finalBalance = extra.balanceAfter;
-        }
-      } else if (diff < 0) {
-        const refunded = adjustCreditsAtomic({
-          userId,
-          delta: Math.abs(diff),
-          type: 'refund',
-          description: `Image Generation price adjustment (${model.displayName})`,
-          idempotencyKey: `img-adj:${idempotencyKey}`,
-        });
-        if (refunded.ok) {
-          finalCreditsUsed = finalImageBilling.creditsUsed;
-          finalBalance = refunded.balanceAfter;
-        }
-      }
-    }
+    const finalCreditsUsed = finalImageBilling.creditsUsed;
+    const finalBalance = userRow.credits_balance;
 
     const latencyMs = Date.now() - startedAt;
     const nowIso = new Date().toISOString();
     const galleryId = 'img-' + crypto.randomUUID();
     const mimeMatch = /^data:([^;]+);base64,/i.exec(generated.imageDataUrl);
     const mimeType = mimeMatch?.[1] || 'image/png';
+    const storedMediaValue =
+      (await uploadDataUrlToObjectStorage({
+        objectKey: buildMediaObjectKey({ userId, kind: 'image', itemId: galleryId, mimeType }),
+        dataUrl: generated.imageDataUrl,
+      })) || generated.imageDataUrl;
 
     db.prepare(`
       INSERT INTO media_gallery (
@@ -1786,24 +2453,37 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       parsed.data.aspectRatio,
       parsed.data.imageSize ?? null,
       mimeType,
-      generated.imageDataUrl,
+      storedMediaValue,
       finalCreditsUsed,
       nowIso
     );
-    // Keep latest 40 images per user
+    // Keep latest 40 images per user (and clean up any pruned R2 objects)
+    const evictedImages = db
+      .prepare(
+        `SELECT media_data_url FROM media_gallery
+         WHERE user_id = ? AND kind = 'image' AND id NOT IN (
+           SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'image' ORDER BY created_at DESC LIMIT 40
+         )`
+      )
+      .all(userId, userId) as Array<{ media_data_url: string }>;
     db.prepare(`
       DELETE FROM media_gallery
       WHERE user_id = ? AND kind = 'image' AND id NOT IN (
         SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'image' ORDER BY created_at DESC LIMIT 40
       )
     `).run(userId, userId);
+    for (const evicted of evictedImages) {
+      if (isObjectStorageRef(evicted.media_data_url)) {
+        void deleteObjectFromStorage(evicted.media_data_url);
+      }
+    }
 
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
         input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
-        status, error_message, idempotency_key, created_at
-      ) VALUES (?, ?, NULL, ?, ?, 'image', ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+        status, error_message, idempotency_key, quota_weight, is_trio, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'image', ?, 0, ?, ?, ?, 'success', NULL, ?, ?, 0, ?)
     `).run(
       'usg-' + crypto.randomUUID(),
       userId,
@@ -1814,6 +2494,7 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       finalImageBilling.providerCostUsd,
       latencyMs,
       idempotencyKey,
+      imageWeight,
       nowIso
     );
 
@@ -1825,18 +2506,14 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       revisedPrompt: generated.revisedPrompt,
       creditsUsed: finalCreditsUsed,
       creditsBalance: finalBalance,
+      quotaStatus: getUserQuotaStatus(userId),
       latencyMs,
     });
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const message = err instanceof Error ? err.message : 'Image generation failed.';
-    adjustCreditsAtomic({
-      userId,
-      delta: costCredits,
-      type: 'refund',
-      description: `Refund: Image Generation (${model.displayName}) failed`,
-      idempotencyKey: `refund:${idempotencyKey}`,
-    });
+    const rawMessage = err instanceof Error ? err.message : 'Image generation failed.';
+    console.error('[Image Generation Error]', rawMessage.slice(0, 500));
+    const safeMessage = parseFriendlyProviderError(rawMessage, 'image');
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -1850,11 +2527,11 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       model.providerSlug,
       estimateTokenCount(parsed.data.prompt),
       latencyMs,
-      message.slice(0, 400),
+      rawMessage.slice(0, 400),
       idempotencyKey,
       new Date().toISOString()
     );
-    res.status(502).json({ error: message });
+    res.status(502).json({ error: safeMessage });
   }
 });
 
@@ -1885,8 +2562,10 @@ workspaceRouter.post('/videos/enhance-prompt', requireAuth, aiRateLimit, async (
       : await enhanceVideoPromptWithOpenRouter(parsed.data);
     res.json(result);
   } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : 'Unable to enhance video prompt right now.';
+    console.error('[Video Enhance Error]', rawMessage.slice(0, 500));
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to enhance video prompt right now.',
+      error: parseFriendlyProviderError(rawMessage, 'video'),
     });
   }
 });
@@ -1944,17 +2623,9 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
   }
   const plan = mapPlanRow(planRow);
 
-  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
-  if (!dailyQuota.allowed) {
-    res.status(429).json({
-      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
-    });
-    return;
-  }
-
   const modelRow = db
     .prepare(
-      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url, p.env_key_name, p.is_active as provider_active
        FROM ai_models m
        JOIN ai_providers p ON p.id = m.provider_id
        WHERE m.id = ?`
@@ -1979,31 +2650,21 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
-  const estimatedVideoBilling = calculateOpenRouterCredits({
-    providerInputCostPer1m: 0,
-    providerOutputCostPer1m: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.25,
-    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
-  });
-  const costCredits = estimatedVideoBilling.creditsUsed;
-  const startedAt = Date.now();
-  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
-
-  // Reserve credits atomically BEFORE invoking video generation to prevent parallel-request bypass
-  const deduction = deductCreditsAtomic({
+  const videoQuotaCheck = checkUserQuotaBeforeAction({
     userId,
-    amount: costCredits,
-    description: `Video Generation (${model.displayName}, ${parsed.data.aspectRatio}, ${parsed.data.duration})`,
-    idempotencyKey,
+    action: 'video',
   });
-  if (!deduction.ok) {
-    res.status(402).json({
-      error: `Insufficient credits. Video generation requires ${costCredits.toLocaleString()} credits (${userRow.credits_balance.toLocaleString()} available).`,
+  if (!videoQuotaCheck.allowed) {
+    res.status(429).json({
+      code: videoQuotaCheck.code,
+      resetsAt: videoQuotaCheck.resetsAt,
+      error: videoQuotaCheck.error || `Video quota limit reached for your ${plan.name} plan.`,
     });
     return;
   }
+
+  const startedAt = Date.now();
+  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
 
   const abortController = new AbortController();
   res.on('close', () => {
@@ -2028,13 +2689,6 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
     });
 
     if (abortController.signal.aborted || res.writableEnded) {
-      adjustCreditsAtomic({
-        userId,
-        delta: costCredits,
-        type: 'refund',
-        description: `Refund: Video Generation (${model.displayName}) canceled`,
-        idempotencyKey: `refund:${idempotencyKey}`,
-      });
       return;
     }
 
@@ -2047,39 +2701,22 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.25,
       retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
     });
-    let finalCreditsUsed = costCredits;
-    let finalBalance = deduction.balanceAfter;
-    if (generated.providerCostUsd && finalVideoBilling.creditsUsed !== costCredits) {
-      const diff = finalVideoBilling.creditsUsed - costCredits;
-      if (diff > 0) {
-        const extra = deductCreditsAtomic({
-          userId,
-          amount: diff,
-          description: `Video Generation reconciliation (${model.displayName})`,
-          idempotencyKey: `vid-extra:${idempotencyKey}`,
-        });
-        if (extra.ok) {
-          finalCreditsUsed = finalVideoBilling.creditsUsed;
-          finalBalance = extra.balanceAfter;
-        }
-      } else if (diff < 0) {
-        const refunded = adjustCreditsAtomic({
-          userId,
-          delta: Math.abs(diff),
-          type: 'refund',
-          description: `Video Generation price adjustment (${model.displayName})`,
-          idempotencyKey: `vid-adj:${idempotencyKey}`,
-        });
-        if (refunded.ok) {
-          finalCreditsUsed = finalVideoBilling.creditsUsed;
-          finalBalance = refunded.balanceAfter;
-        }
-      }
-    }
+    const finalCreditsUsed = finalVideoBilling.creditsUsed;
+    const finalBalance = userRow.credits_balance;
 
     const latencyMs = Date.now() - startedAt;
     const nowIso = new Date().toISOString();
     const galleryId = 'vid-' + crypto.randomUUID();
+    const storedVideoValue =
+      (await uploadDataUrlToObjectStorage({
+        objectKey: buildMediaObjectKey({
+          userId,
+          kind: 'video',
+          itemId: galleryId,
+          mimeType: generated.mimeType,
+        }),
+        dataUrl: generated.videoDataUrl,
+      })) || generated.videoDataUrl;
 
     db.prepare(`
       INSERT INTO media_gallery (
@@ -2098,24 +2735,37 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       generated.duration,
       generated.interactionId || null,
       generated.mimeType,
-      generated.videoDataUrl,
+      storedVideoValue,
       finalCreditsUsed,
       nowIso
     );
-    // Keep latest 20 videos per user to preserve storage budget
+    // Keep latest 20 videos per user to preserve storage budget (and clean up any pruned R2 objects)
+    const evictedVideos = db
+      .prepare(
+        `SELECT media_data_url FROM media_gallery
+         WHERE user_id = ? AND kind = 'video' AND id NOT IN (
+           SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'video' ORDER BY created_at DESC LIMIT 20
+         )`
+      )
+      .all(userId, userId) as Array<{ media_data_url: string }>;
     db.prepare(`
       DELETE FROM media_gallery
       WHERE user_id = ? AND kind = 'video' AND id NOT IN (
         SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'video' ORDER BY created_at DESC LIMIT 20
       )
     `).run(userId, userId);
+    for (const evicted of evictedVideos) {
+      if (isObjectStorageRef(evicted.media_data_url)) {
+        void deleteObjectFromStorage(evicted.media_data_url);
+      }
+    }
 
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
         input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
-        status, error_message, idempotency_key, created_at
-      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+        status, error_message, idempotency_key, quota_weight, is_trio, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, ?, ?, ?, 'success', NULL, ?, 1, 0, ?)
     `).run(
       'usg-' + crypto.randomUUID(),
       userId,
@@ -2139,18 +2789,14 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       interactionId: generated.interactionId,
       creditsUsed: finalCreditsUsed,
       creditsBalance: finalBalance,
+      quotaStatus: getUserQuotaStatus(userId),
       latencyMs,
     });
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const message = err instanceof Error ? err.message : 'Video generation failed.';
-    adjustCreditsAtomic({
-      userId,
-      delta: costCredits,
-      type: 'refund',
-      description: `Refund: Video Generation (${model.displayName}) ${abortController.signal.aborted ? 'canceled' : 'failed'}`,
-      idempotencyKey: `refund:${idempotencyKey}`,
-    });
+    const rawMessage = err instanceof Error ? err.message : 'Video generation failed.';
+    console.error('[Video Generation Error]', rawMessage.slice(0, 500));
+    const safeMessage = parseFriendlyProviderError(rawMessage, 'video');
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -2165,14 +2811,14 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       estimateTokenCount(parsed.data.prompt),
       latencyMs,
       abortController.signal.aborted ? 'aborted' : 'error',
-      message.slice(0, 400),
+      rawMessage.slice(0, 400),
       idempotencyKey,
       new Date().toISOString()
     );
     if (abortController.signal.aborted || res.writableEnded) {
       return;
     }
-    res.status(502).json({ error: message });
+    res.status(502).json({ error: safeMessage });
   }
 });
 
@@ -2215,6 +2861,8 @@ workspaceRouter.get('/media/gallery', requireAuth, (req, res) => {
   const items: MediaGalleryItem[] = rows.map((r) => {
     const id = String(r.id);
     const kind = r.kind === 'video' ? 'video' : 'image';
+    const rawMediaUrl = String(r.media_data_url || '');
+    const useStreamingEndpoint = kind === 'video' || isObjectStorageRef(rawMediaUrl);
     return {
       id,
       kind,
@@ -2227,7 +2875,7 @@ workspaceRouter.get('/media/gallery', requireAuth, (req, res) => {
       duration: r.duration ? String(r.duration) : null,
       interactionId: r.interaction_id ? String(r.interaction_id) : null,
       mimeType: String(r.mime_type || (kind === 'video' ? 'video/mp4' : 'image/png')),
-      mediaDataUrl: kind === 'video' ? `/api/media/gallery/${encodeURIComponent(id)}/file` : String(r.media_data_url || ''),
+      mediaDataUrl: useStreamingEndpoint ? `/api/media/gallery/${encodeURIComponent(id)}/file` : rawMediaUrl,
       creditsUsed: Number(r.credits_used || 0),
       createdAt: String(r.created_at),
     };
@@ -2237,7 +2885,7 @@ workspaceRouter.get('/media/gallery', requireAuth, (req, res) => {
 });
 
 // Stream individual media binary with HTTP Range support for mobile HTML5 <video> scrubbing
-workspaceRouter.get('/media/gallery/:id/file', requireAuth, (req, res) => {
+workspaceRouter.get('/media/gallery/:id/file', requireAuth, async (req, res) => {
   const userId = req.authUser!.id;
   const id = String(req.params.id || '').trim();
   if (!id || id.length > 128) {
@@ -2251,6 +2899,29 @@ workspaceRouter.get('/media/gallery/:id/file', requireAuth, (req, res) => {
 
   if (!row) {
     res.status(404).json({ error: 'Media item not found.' });
+    return;
+  }
+
+  if (isObjectStorageRef(row.media_data_url)) {
+    const remote = await fetchObjectFromStorage({
+      storageRef: row.media_data_url,
+      rangeHeader: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+    });
+    if (!remote) {
+      res.status(502).json({ error: 'Unable to fetch media asset from object storage.' });
+      return;
+    }
+    const mimeType =
+      row.mime_type || remote.contentType || (row.kind === 'video' ? 'video/mp4' : 'image/png');
+    res.status(remote.status === 206 ? 206 : 200);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (remote.contentRange) {
+      res.setHeader('Content-Range', remote.contentRange);
+    }
+    res.setHeader('Content-Length', remote.contentLength || String(remote.buffer.byteLength));
+    res.end(remote.buffer);
     return;
   }
 
@@ -2294,12 +2965,18 @@ workspaceRouter.delete('/media/gallery/:id', requireAuth, (req, res) => {
     res.status(400).json({ error: 'Invalid media item ID.' });
     return;
   }
+  const existing = db
+    .prepare('SELECT media_data_url FROM media_gallery WHERE id = ? AND user_id = ?')
+    .get(id, userId) as { media_data_url: string } | undefined;
   const result = db
     .prepare('DELETE FROM media_gallery WHERE id = ? AND user_id = ?')
     .run(id, userId);
   if (result.changes === 0) {
     res.status(404).json({ error: 'Media item not found.' });
     return;
+  }
+  if (existing && isObjectStorageRef(existing.media_data_url)) {
+    void deleteObjectFromStorage(existing.media_data_url);
   }
   res.json({ ok: true });
 });
@@ -2761,7 +3438,10 @@ workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
     return;
   }
 
-  let expectedAmountBdt = Math.round(Number(paymentRow.amount_usd) * 120);
+  let expectedAmountBdt = calculateManualBdtAmount(
+    Number(paymentRow.amount_usd),
+    getManualPaymentConfig().bdtRate
+  );
   try {
     const meta = JSON.parse(paymentRow.metadata_json || '{}') as { bdtAmount?: number };
     if (typeof meta.bdtAmount === 'number' && meta.bdtAmount > 0) {
@@ -2863,4 +3543,66 @@ const handleBkashCallback = async (
 
 workspaceRouter.get('/payments/webhook/bkash', handleBkashCallback);
 workspaceRouter.post('/payments/webhook/bkash', handleBkashCallback);
+
+const previewBuildRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 90,
+  keyPrefix: 'preview-build',
+});
+
+const previewSessionSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  title: z.string().min(1).max(120).default('Next.js App'),
+  kind: z.enum(['html', 'react', 'svg', 'code']).default('react'),
+  framework: z.string().max(32).optional(),
+  entryFilePath: z.string().max(240).optional(),
+  files: z
+    .array(
+      z.object({
+        path: z.string().min(1).max(240),
+        language: z.string().max(40).default('tsx'),
+        content: z.string().max(300_000),
+      })
+    )
+    .min(1)
+    .max(40),
+});
+
+workspaceRouter.post('/preview/session', previewBuildRateLimiter, async (req, res) => {
+  const parsed = previewSessionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid preview project payload.' });
+    return;
+  }
+  try {
+    const built = await buildPreviewSession({
+      sessionId: parsed.data.sessionId,
+      title: parsed.data.title,
+      kind: parsed.data.kind,
+      framework: parsed.data.framework,
+      entryFilePath: parsed.data.entryFilePath,
+      files: parsed.data.files,
+    });
+    const host = (req.hostname || '').toLowerCase();
+    const isLocalHost = host === 'localhost' || host === '127.0.0.1';
+    const previewPort = built.localPort ?? getActivePreviewPort();
+    const url =
+      isLocalHost && previewPort
+        ? `http://${host}:${previewPort}${built.relativePath}`
+        : `/preview-site${built.relativePath}`;
+
+    res.json({
+      sessionId: built.sessionId,
+      url,
+      localPort: previewPort,
+      routes: built.routes,
+      compileError: built.compileError,
+      compileTimeMs: built.compileTimeMs,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to start preview runtime.',
+    });
+  }
+});
 

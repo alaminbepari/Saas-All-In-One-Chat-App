@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertCircle, CheckCircle2, RefreshCw, Wrench, X } from 'lucide-react';
@@ -23,18 +23,32 @@ import {
   setOnUnauthorizedHandler,
   setSessionActive,
 } from './lib/api';
+import { setGlobalProviderFamilyBranding } from './lib/providerFamilyUtils';
 import { auth } from './lib/firebase';
 import {
   clearFirestoreSyncQueue,
   ensureFirestoreUserProfile,
   subscribeAppSettings,
 } from './lib/firestoreSync';
-import { readPersistedTheme, savePersistedTheme } from './lib/themeUtils';
+import {
+  applyThemeToDocument,
+  getSystemTheme,
+  readThemePreference,
+  resolveEffectiveTheme,
+  savePersistedTheme,
+  saveThemePreference,
+  type AppTheme,
+  type ThemePreference,
+} from './lib/themeUtils';
 import { pageRouteVariants } from './lib/motionConfig';
 import { AuthView } from './components/AuthView';
 import { UserWorkspace } from './components/UserWorkspace';
-import { AdminDashboard } from './components/AdminDashboard';
 import { AdminPortalGate } from './components/AdminPortalGate';
+import { lazyWithRetry } from './lib/lazyWithRetry';
+
+const AdminDashboard = lazyWithRetry(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
 import { LegalPageView, type LegalDocType } from './components/LegalPageView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
@@ -58,7 +72,11 @@ function getPathForLegalDoc(doc: LegalDocType): string {
 }
 
 export default function App() {
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => readPersistedTheme('light'));
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readThemePreference('system')
+  );
+  const [systemTheme, setSystemTheme] = useState<AppTheme>(() => getSystemTheme());
+  const theme: AppTheme = resolveEffectiveTheme(themePreference, systemTheme);
   const [pathname, setPathname] = useState<string>(() => window.location.pathname);
   const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() =>
     isAdminPortalPath(window.location.pathname)
@@ -109,34 +127,50 @@ export default function App() {
   useEffect(() => {
     themeRef.current = theme;
     savePersistedTheme(theme);
-    const root = document.documentElement;
-    const bgColor = theme === 'dark' ? '#212121' : '#ffffff';
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-    root.style.colorScheme = theme;
-    root.style.backgroundColor = bgColor;
-    document.body.style.backgroundColor = bgColor;
-
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', bgColor);
-    }
-    const metaNavButton = document.querySelector('meta[name="msapplication-navbutton-color"]');
-    if (metaNavButton) {
-      metaNavButton.setAttribute('content', bgColor);
-    }
-    const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
-    if (metaColorScheme) {
-      metaColorScheme.setAttribute('content', theme);
-    }
-    const metaStatusBar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (metaStatusBar) {
-      metaStatusBar.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
-    }
+    applyThemeToDocument(theme);
   }, [theme]);
+
+  useEffect(() => {
+    const syncSystemTheme = () => {
+      setSystemTheme(getSystemTheme());
+    };
+    syncSystemTheme();
+
+    const mql =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+
+    if (mql) {
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', syncSystemTheme);
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(syncSystemTheme);
+      }
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncSystemTheme();
+      }
+    };
+    window.addEventListener('focus', syncSystemTheme);
+    window.addEventListener('pageshow', syncSystemTheme);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+
+    return () => {
+      if (mql) {
+        if (typeof mql.removeEventListener === 'function') {
+          mql.removeEventListener('change', syncSystemTheme);
+        } else if (typeof mql.removeListener === 'function') {
+          mql.removeListener(syncSystemTheme);
+        }
+      }
+      window.removeEventListener('focus', syncSystemTheme);
+      window.removeEventListener('pageshow', syncSystemTheme);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+    };
+  }, []);
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
@@ -186,6 +220,7 @@ export default function App() {
       const data = await api.getPublicCatalog();
       setBranding(data.branding);
       if (data.runtimeConfig) {
+        setGlobalProviderFamilyBranding(data.runtimeConfig.providerFamilyBranding);
         setRuntimeConfig(data.runtimeConfig);
       }
     } catch {
@@ -328,7 +363,16 @@ export default function App() {
     return () => setOnUnauthorizedHandler(null);
   }, [isAdminPortal]);
 
-  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  const handleSelectThemePreference = useCallback((nextPref: ThemePreference) => {
+    setThemePreference(nextPref);
+    saveThemePreference(nextPref);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    const nextTheme: AppTheme = themeRef.current === 'dark' ? 'light' : 'dark';
+    setThemePreference(nextTheme);
+    saveThemePreference(nextTheme);
+  }, []);
 
   const openAuthModal = (mode: 'login' | 'register' = 'login', reason?: string) => {
     setAuthModal({
@@ -436,23 +480,27 @@ export default function App() {
             : 'min-h-[100dvh] w-full max-w-full overflow-x-hidden bg-white dark:bg-[#212121]'
         }
       >
-        <AnimatePresence mode="wait">
+        <AnimatePresence mode="wait" initial={false}>
           {routeKey === 'checking' && (
             <motion.div
               key="route-checking"
               variants={pageRouteVariants}
-              initial="initial"
+              initial={false}
               animate="animate"
               exit="exit"
               className="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121]"
               aria-busy="true"
             >
-              <img
-                src="/pwa-192x192.png"
-                alt={branding.siteName}
-                referrerPolicy="no-referrer"
-                className="w-24 h-24 rounded-[20%] shadow-[0_8px_30px_rgba(0,0,0,0.08)]"
-              />
+              <div className="w-[84px] h-[84px] rounded-[20%] bg-white flex items-center justify-center shadow-[0_10px_30px_rgba(0,0,0,0.08)] ring-1 ring-black/5 dark:shadow-[0_12px_36px_rgba(0,0,0,0.4)] dark:ring-white/10 animate-pulse">
+                <img
+                  src="/sostaai-mark.png"
+                  alt={branding.siteName}
+                  width={56}
+                  height={56}
+                  referrerPolicy="no-referrer"
+                  className="w-14 h-14 rounded-[16%] object-contain"
+                />
+              </div>
             </motion.div>
           )}
 
@@ -465,15 +513,23 @@ export default function App() {
               exit="exit"
               className="min-h-screen"
             >
-              <AdminDashboard
-                user={user}
-                theme={theme}
-                onToggleTheme={toggleTheme}
-                onBackToWorkspace={() => navigatePath('/')}
-                onLogout={() => void handleLogout()}
-                onCatalogUpdated={() => void loadBranding()}
-                onPortalPathChanged={(nextPath) => navigatePath(nextPath)}
-              />
+              <Suspense
+                fallback={
+                  <div className="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121] text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                    Loading Admin Console…
+                  </div>
+                }
+              >
+                <AdminDashboard
+                  user={user}
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
+                  onBackToWorkspace={() => navigatePath('/')}
+                  onLogout={() => void handleLogout()}
+                  onCatalogUpdated={() => void loadBranding()}
+                  onPortalPathChanged={(nextPath) => navigatePath(nextPath)}
+                />
+              </Suspense>
             </motion.div>
           )}
 
@@ -572,8 +628,10 @@ export default function App() {
                   firebaseUid={firebaseUid}
                   siteName={branding.siteName}
                   theme={theme}
+                  themePreference={themePreference}
                   runtimeConfig={runtimeConfig}
                   onToggleTheme={toggleTheme}
+                  onChangeThemePreference={handleSelectThemePreference}
                   onUserUpdated={setUser}
                   onLogout={() => void handleLogout()}
                   onOpenAuth={openAuthModal}

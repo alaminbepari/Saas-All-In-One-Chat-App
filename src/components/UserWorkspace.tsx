@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BarChart3,
   Bookmark,
   Check,
+  ChevronDown,
   Clapperboard,
   Code2,
   CreditCard,
-  FileText,
   Folder,
   FolderPlus,
   Image as ImageIcon,
@@ -36,6 +36,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import type { ThemePreference } from '../lib/themeUtils';
 import type {
   AIModelRecord,
   BillingCycle,
@@ -61,13 +62,22 @@ import {
   calculateManualBdtAmount,
 } from '../../shared/manualPaymentLogic';
 import {
+  getPlanTotalDailyChat,
+  getPlanTotalWeeklyChat,
+  parsePlanQuotaLimits,
+  type UserQuotaStatus,
+} from '../../shared/quotaPolicy';
+import {
   parseAndroidLaunchIntent,
   stripAndroidLaunchParams,
 } from '../../shared/twaUtils';
 import { api } from '../lib/api';
 import {
+  expandCollapseVariants,
   pageRouteVariants,
   popoverVariants,
+  staggerContainerVariants,
+  staggerItemVariants,
 } from '../lib/motionConfig';
 import {
   deleteFirestoreConversation,
@@ -81,16 +91,40 @@ import {
   upsertFirestoreProject,
 } from '../lib/firestoreSync';
 import { ChatInterface, type GuestQuotaState } from './ChatInterface';
-import { ImageStudio } from './ImageStudio';
-import { VideoStudio } from './VideoStudio';
-import {
-  SettingsProfileView,
-  SubscriptionBillingView,
-  UsageCreditsView,
-} from './AccountViews';
 import type { LegalDocType } from './LegalPageView';
 import { MobileSwipeDrawer } from './MobileSwipeDrawer';
 import { PWAInstallButton } from './PWAInstallButton';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
+
+const FlowStudio = lazyWithRetry(() =>
+  import('./FlowStudio').then((m) => ({ default: m.FlowStudio }))
+);
+const SettingsProfileView = lazyWithRetry(() =>
+  import('./AccountViews').then((m) => ({ default: m.SettingsProfileView }))
+);
+const SubscriptionBillingView = lazyWithRetry(() =>
+  import('./AccountViews').then((m) => ({ default: m.SubscriptionBillingView }))
+);
+const UsageCreditsView = lazyWithRetry(() =>
+  import('./AccountViews').then((m) => ({ default: m.UsageCreditsView }))
+);
+
+const LazyViewFallback = (
+  <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+    <div className="relative w-11 h-11 rounded-[20%] bg-white dark:bg-[#1E1E1E] shadow-sm ring-1 ring-black/5 dark:ring-white/10 flex items-center justify-center">
+      <img
+        src="/sostaai-mark.png"
+        alt=""
+        width={26}
+        height={26}
+        referrerPolicy="no-referrer"
+        className="w-6 h-6 rounded-[16%] object-contain"
+      />
+      <span className="zelora-spinner-ring absolute -inset-1 pointer-events-none" aria-hidden="true" />
+    </div>
+    <span className="text-xs font-medium tracking-wide">Loading…</span>
+  </div>
+);
 
 type WorkspaceSection =
   | 'chat'
@@ -112,8 +146,10 @@ interface UserWorkspaceProps {
   firebaseUid?: string | null;
   siteName: string;
   theme: 'dark' | 'light';
+  themePreference?: ThemePreference;
   runtimeConfig?: RuntimeConfigMap;
   onToggleTheme: () => void;
+  onChangeThemePreference?: (preference: ThemePreference) => void;
   onUserUpdated: (user: UserProfile) => void;
   onLogout: () => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
@@ -133,8 +169,10 @@ export function UserWorkspace({
   firebaseUid = null,
   siteName,
   theme,
+  themePreference = 'system',
   runtimeConfig,
   onToggleTheme,
+  onChangeThemePreference,
   onUserUpdated,
   onLogout,
   onOpenAuth,
@@ -174,6 +212,7 @@ export function UserWorkspace({
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [projectsOpen, setProjectsOpen] = useState(true);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
 
@@ -445,10 +484,18 @@ export function UserWorkspace({
     setMobileMenuOpen(false);
   };
 
-  const handleConversationSynced = async (conversationId: string, newCreditsBalance?: number) => {
+  const handleConversationSynced = async (
+    conversationId: string,
+    newCreditsBalance?: number,
+    newQuotaStatus?: UserQuotaStatus
+  ) => {
     if (!user) return;
-    if (typeof newCreditsBalance === 'number') {
-      onUserUpdated({ ...user, creditsBalance: newCreditsBalance });
+    if (typeof newCreditsBalance === 'number' || newQuotaStatus) {
+      onUserUpdated({
+        ...user,
+        ...(typeof newCreditsBalance === 'number' ? { creditsBalance: newCreditsBalance } : {}),
+        ...(newQuotaStatus ? { quotaStatus: newQuotaStatus } : {}),
+      });
     }
     await loadConversations(searchQuery, activeProjectId);
     await loadProjects();
@@ -582,16 +629,14 @@ export function UserWorkspace({
   const handleSelectNav = (target: WorkspaceSection) => {
     if (isGuest && target !== 'chat' && target !== 'settings' && target !== 'subscription') {
       const featureLabels: Partial<Record<WorkspaceSection, string>> = {
-        images: 'Image Generation Studio',
-        videos: 'Video Generation Studio',
+        images: 'Media Studio (Images & Videos)',
+        videos: 'Media Studio (Images & Videos)',
         library: 'Conversation Library',
         writing: 'AI Writing mode',
-        coding: 'AI Coding mode',
-        file: 'File Assistant',
-        explore: 'Explore Models & Studios',
+        coding: 'Code Studio',
         subscription: 'Plans & Pricing',
         settings: 'Settings',
-        usage: 'Usage & Credits',
+        usage: 'Usage & Quotas',
         billing: 'Billing History',
         profile: 'Profile',
       };
@@ -754,10 +799,10 @@ export function UserWorkspace({
           className="flex-1 min-h-[40px] flex items-center gap-2.5 text-[14.5px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
         >
           <img
-            src="/pwa-192x192.png"
+            src="/sostaai-mark.png"
             alt={siteName}
             referrerPolicy="no-referrer"
-            className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+            className="w-7 h-7 object-contain shrink-0"
           />
           <span>New chat</span>
         </button>
@@ -855,10 +900,12 @@ export function UserWorkspace({
             className="inline-flex items-center gap-2 font-display text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
           >
             <img
-              src="/pwa-192x192.png"
+              src="/sostaai-mark.png"
               alt={siteName}
+              width={28}
+              height={28}
               referrerPolicy="no-referrer"
-              className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+              className="w-7 h-7 rounded-[20%] object-contain shrink-0"
             />
             <span className="truncate">{siteName}</span>
           </button>
@@ -890,56 +937,56 @@ export function UserWorkspace({
       </div>
 
       {/* Expandable Search Input */}
-      {searchOpen && (
-        <div className="px-3.5 pb-2.5 shrink-0">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <label htmlFor="search-conversations" className="sr-only">
-              Search Conversations
-            </label>
-            <input
-              id="search-conversations"
-              type="search"
-              autoFocus
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search chats..."
-              className="w-full pl-9 pr-3 py-2 rounded-full text-[16px] sm:text-xs bg-[#F5F5F5] dark:bg-[#242424] border border-[#E5E5E5] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
-            />
-          </div>
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {searchOpen && (
+          <motion.div
+            key="sidebar-search-input"
+            variants={expandCollapseVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="px-3.5 pb-2.5 shrink-0"
+          >
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <label htmlFor="search-conversations" className="sr-only">
+                Search Conversations
+              </label>
+              <input
+                id="search-conversations"
+                type="search"
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search chats..."
+                className="w-full pl-9 pr-3 py-2 rounded-full text-[16px] sm:text-xs bg-[#F5F5F5] dark:bg-[#242424] border border-[#E5E5E5] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-colors"
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Scrollable Navigation + Projects + Pinned + Chats */}
       <div
         data-testid="sidebar-scroll-container"
-        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-24"
+        className="flex-1 min-h-0 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-4"
       >
         <nav aria-label="Workspace navigation" className="space-y-0.5 pt-0.5">
-          {canUseImages &&
+          {(canUseImages || canUseVideos) &&
             sidebarNavButton(
-              'images',
-              'Images',
-              ImageIcon,
-              () => handleSelectNav('images'),
-              section === 'images',
-              false
-            )}
-          {canUseVideos &&
-            sidebarNavButton(
-              'videos',
-              'Videos',
-              Clapperboard,
-              () => handleSelectNav('videos'),
-              section === 'videos',
+              canUseImages ? 'images' : 'videos',
+              'Media Studio',
+              Sparkles,
+              () => handleSelectNav(canUseImages ? 'images' : 'videos'),
+              section === 'images' || section === 'videos',
               false
             )}
           {sidebarNavButton(
-            'library',
-            'Library',
-            Library,
-            () => handleSelectNav('library'),
-            section === 'library',
+            'coding',
+            'Code Studio',
+            Code2,
+            () => handleSelectNav('coding'),
+            section === 'coding',
             false
           )}
           {sidebarNavButton(
@@ -951,22 +998,13 @@ export function UserWorkspace({
             false
           )}
           {sidebarNavButton(
-            'coding',
-            'AI Coding',
-            Code2,
-            () => handleSelectNav('coding'),
-            section === 'coding',
+            'library',
+            'Library',
+            Library,
+            () => handleSelectNav('library'),
+            section === 'library',
             false
           )}
-          {canUseFiles &&
-            sidebarNavButton(
-              'file',
-              'File Assistant',
-              FileText,
-              () => handleSelectNav('file'),
-              section === 'file',
-              false
-            )}
           {sidebarNavButton(
             'explore',
             'Explore',
@@ -977,94 +1015,163 @@ export function UserWorkspace({
           )}
         </nav>
 
-        {/* Projects Section */}
+        {/* Responsive Collapsible Projects Section */}
         <div className="mt-4">
-          <div className="px-3 pb-1 flex items-center justify-between">
-            <span className="text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
-              Projects
-            </span>
+          <div className="px-2 pb-1 flex items-center justify-between gap-1">
             <button
               type="button"
-              onClick={() => setCreatingProject((prev) => !prev)}
-              aria-label="New project"
-              className="p-1 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+              onClick={() => setProjectsOpen((prev) => !prev)}
+              aria-expanded={projectsOpen}
+              className="flex-1 min-w-0 inline-flex items-center gap-1.5 px-1.5 py-1 rounded-lg text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#EFEFEF]/60 dark:hover:bg-[#262626]/70 transition-colors text-left"
             >
-              <FolderPlus className="w-3.5 h-3.5" />
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                  projectsOpen ? '' : '-rotate-90'
+                }`}
+              />
+              <span className="truncate">Projects</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setProjectsOpen(true);
+                setCreatingProject((prev) => {
+                  if (prev) setNewProjectName('');
+                  return !prev;
+                });
+              }}
+              aria-label={creatingProject ? 'Close new project form' : 'New project'}
+              aria-expanded={creatingProject}
+              className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors shrink-0"
+            >
+              {creatingProject ? (
+                <X className="w-3.5 h-3.5" />
+              ) : (
+                <FolderPlus className="w-3.5 h-3.5" />
+              )}
             </button>
           </div>
 
-          {creatingProject && (
-            <form onSubmit={handleCreateProject} className="px-2 pb-2">
-              <input
-                type="text"
-                autoFocus
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    setCreatingProject(false);
-                    setNewProjectName('');
-                  }
-                }}
-                placeholder="Project name..."
-                aria-label="New project name"
-                className="w-full px-3 py-1.5 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
-              />
-            </form>
-          )}
+          <AnimatePresence initial={false}>
+            {projectsOpen && (
+              <motion.div
+                key="sidebar-projects-body"
+                variants={expandCollapseVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+              >
+                <AnimatePresence initial={false}>
+                  {creatingProject && (
+                    <motion.form
+                      key="sidebar-create-project"
+                      variants={expandCollapseVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      onSubmit={handleCreateProject}
+                      className="px-2 pb-2"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={newProjectName}
+                          onChange={(e) => setNewProjectName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setCreatingProject(false);
+                              setNewProjectName('');
+                            }
+                          }}
+                          placeholder="Project name..."
+                          aria-label="New project name"
+                          className="min-w-0 flex-1 px-3 py-1.5 rounded-xl text-[14px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-colors"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save project"
+                          disabled={!newProjectName.trim()}
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] disabled:opacity-40 shrink-0"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreatingProject(false);
+                            setNewProjectName('');
+                          }}
+                          aria-label="Cancel new project"
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#EFEFEF] dark:hover:bg-[#262626] shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </motion.form>
+                  )}
+                </AnimatePresence>
 
-          {projects.length > 0 ? (
-            <div className="space-y-0.5">
-              {projects.map((proj) => {
-                const isSelected = activeProjectId === proj.id;
-                return (
-                  <div
-                    key={proj.id}
-                    className={`group flex items-center gap-1 rounded-xl px-3 min-h-[38px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] transition-colors ${
-                      isSelected
-                        ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
-                        : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextId = isSelected ? null : proj.id;
-                        setActiveProjectId(nextId);
-                        if (nextId) {
-                          setActiveConversation(null);
-                          setMessages([]);
-                          setSection('chat');
-                        }
-                        setMobileMenuOpen(false);
-                      }}
-                      className="flex-1 min-w-0 flex items-center gap-3 text-left"
-                    >
-                      <Folder className="w-[17px] h-[17px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
-                      <span className="truncate">{proj.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteProject(proj.id)}
-                      aria-label={`Delete project ${proj.name}`}
-                      className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#737373] hover:text-red-500 shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                {projects.length > 0 ? (
+                  <div className="space-y-0.5">
+                    {projects.map((proj) => {
+                      const isSelected = activeProjectId === proj.id;
+                      return (
+                        <div
+                          key={proj.id}
+                          className={`group flex items-center gap-1 rounded-xl px-3 min-h-[38px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] transition-colors ${
+                            isSelected
+                              ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+                              : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextId = isSelected ? null : proj.id;
+                              setActiveProjectId(nextId);
+                              if (nextId) {
+                                setActiveConversation(null);
+                                setMessages([]);
+                                setSection('chat');
+                              }
+                              setMobileMenuOpen(false);
+                            }}
+                            className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                          >
+                            <Folder className="w-[17px] h-[17px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
+                            <span className="truncate">{proj.name}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteProject(proj.id)}
+                            aria-label={`Delete project ${proj.name}`}
+                            className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#737373] hover:text-red-500 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setCreatingProject(true)}
-              className="w-full min-h-[38px] lg:min-h-[36px] flex items-center gap-3 px-3 py-1.5 rounded-xl text-[14px] lg:text-[13.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
-            >
-              <Folder className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
-              <span>New project</span>
-            </button>
-          )}
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreatingProject((prev) => {
+                        if (prev) setNewProjectName('');
+                        return !prev;
+                      });
+                    }}
+                    className="w-full min-h-[38px] lg:min-h-[36px] flex items-center gap-3 px-3 py-1.5 rounded-xl text-[14px] lg:text-[13.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
+                  >
+                    <Folder className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
+                    <span>{creatingProject ? 'Close project input' : 'New project'}</span>
+                  </button>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
 
         {/* Pinned Section with chat-bubble icons matching reference */}
@@ -1106,9 +1213,9 @@ export function UserWorkspace({
         </div>
       </div>
 
-      {/* Bottom Floating Bar: soft bottom fade + matched-height compact Royal-Blue Chat Pill & Circular Avatar */}
-      <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-4 pt-10 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-white via-white/95 via-60% to-transparent lg:from-[#F9F9F9] lg:via-[#F9F9F9]/95 dark:from-[#171717] dark:via-[#171717]/95">
-        <div className="pointer-events-auto relative flex items-center justify-between gap-2.5">
+      {/* Bottom Sticky Footer Bar: compact Royal-Blue Chat Pill & Circular Avatar without occluding scroll items */}
+      <div className="relative shrink-0 px-4 pt-2.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-[#EBEBEB]/80 dark:border-[#242424] bg-white lg:bg-[#F9F9F9] dark:bg-[#171717]">
+        <div className="relative flex items-center justify-between gap-2.5">
           {/* Upward Account Popover Menu */}
           <AnimatePresence>
             {accountMenuOpen && (
@@ -1124,8 +1231,10 @@ export function UserWorkspace({
                   <p className="text-[13px] font-semibold text-[#0D0D0D] dark:text-white truncate">
                     {user.name}
                   </p>
-                  <p className="text-[11.5px] text-[#6B6B6B] dark:text-[#A1A1AA] truncate">
-                    {user.planName} · {user.creditsBalance.toLocaleString()} credits
+                  <p className="text-[11.5px] text-[#6B6B6B] dark:text-[#A1A1AA] truncate tabular-nums">
+                    {user.quotaStatus
+                      ? `${user.planName} · ${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} chats today`
+                      : user.planName}
                   </p>
                 </div>
                 {!isPremiumUser && (
@@ -1144,7 +1253,7 @@ export function UserWorkspace({
                   className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <BarChart3 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
-                  <span>Usage &amp; Credits</span>
+                  <span>Usage &amp; Quotas</span>
                 </button>
                 <button
                   type="button"
@@ -1444,46 +1553,42 @@ export function UserWorkspace({
                   activeProjectName={activeProject?.name ?? null}
                   onNavigateSection={(target) => handleSelectNav(target)}
                   voiceChatEnabled={canUseVoice}
+                  voiceServerAvailable={runtimeConfig?.voiceServerAvailable ?? true}
                   fileUploadEnabled={canUseFiles}
                   imageStudioEnabled={canUseImages}
                   videoStudioEnabled={canUseVideos}
                   guestChatEnabled={canUseGuestChat}
                   providerFamilyVisibility={runtimeConfig?.providerFamilyVisibility}
+                  providerFamilyBranding={runtimeConfig?.providerFamilyBranding}
                   initialDraft={sharedDraft}
                   onInitialDraftConsumed={() => setSharedDraft(null)}
                 />
               )}
 
-          {section === 'images' && (
+          {(section === 'images' || section === 'videos') && (
             <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Images')}
+              {secondaryHeader('Media Studio')}
               <div className="flex-1 min-h-0">
-                <ImageStudio
-                  user={user}
-                  models={models}
-                  onCreditsUpdated={(bal) =>
-                    user && onUserUpdated({ ...user, creditsBalance: bal })
-                  }
-                  onOpenUpgrade={() => setSection('subscription')}
-                  onOpenAuth={onOpenAuth}
-                />
-              </div>
-            </div>
-          )}
-
-          {section === 'videos' && (
-            <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Videos')}
-              <div className="flex-1 min-h-0">
-                <VideoStudio
-                  user={user}
-                  models={models}
-                  onCreditsUpdated={(bal) =>
-                    user && onUserUpdated({ ...user, creditsBalance: bal })
-                  }
-                  onOpenUpgrade={() => setSection('subscription')}
-                  onOpenAuth={onOpenAuth}
-                />
+                <Suspense fallback={LazyViewFallback}>
+                  <FlowStudio
+                    activeTab={section === 'videos' ? 'videos' : 'images'}
+                    onTabChange={(tab) => setSection(tab)}
+                    imageEnabled={canUseImages}
+                    videoEnabled={canUseVideos}
+                    user={user}
+                    models={models}
+                    onCreditsUpdated={(bal, qs) =>
+                      user &&
+                      onUserUpdated({
+                        ...user,
+                        creditsBalance: bal,
+                        ...(qs ? { quotaStatus: qs } : {}),
+                      })
+                    }
+                    onOpenUpgrade={() => setSection('subscription')}
+                    onOpenAuth={onOpenAuth}
+                  />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1560,7 +1665,8 @@ export function UserWorkspace({
                               {c.title}
                             </p>
                             <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] font-mono tabular-nums">
-                              {c.mode} · {c.messageCount ?? 0} messages · Updated{' '}
+                              {c.mode} · {c.messageCount ?? 0}{' '}
+                              {(c.messageCount ?? 0) === 1 ? 'message' : 'messages'} · Updated{' '}
                               {new Date(c.updatedAt).toLocaleString()}
                             </p>
                           </button>
@@ -1635,37 +1741,33 @@ export function UserWorkspace({
                   {/* Quick Studio Launchers */}
                   {(canUseImages || canUseVideos) && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {canUseImages && (
-                        <button
-                          type="button"
-                          onClick={() => setSection('images')}
-                          className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
-                        >
-                          <ImageIcon className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
-                          <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
-                            Image Generation Studio
-                          </h2>
-                          <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
-                            Generate illustrations, editorial shots, and product visuals across 5 aspect ratios.
-                          </p>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSection(canUseImages ? 'images' : 'videos')}
+                        className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                      >
+                        <Sparkles className="w-6 h-6 text-[#4F6BFF]" />
+                        <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                          Media Studio (Images &amp; Videos)
+                        </h2>
+                        <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                          Generate high-res artwork, animate images into cinematic clips, and manage visuals in one unified Media Studio.
+                        </p>
+                      </button>
 
-                      {canUseVideos && (
-                        <button
-                          type="button"
-                          onClick={() => setSection('videos')}
-                          className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
-                        >
-                          <Clapperboard className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
-                          <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
-                            Video Generation Studio
-                          </h2>
-                          <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
-                            Render text-to-video scenes, animate reference images, and extend generated clips up to 15s.
-                          </p>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleSelectNav('coding')}
+                        className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                      >
+                        <Code2 className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
+                        <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                          Code Studio (Autonomous App Builder)
+                        </h2>
+                        <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                          Build full interactive React &amp; Next.js apps with Trio Agent, auto-verified localhost previews, and one-click code export.
+                        </p>
+                      </button>
                     </div>
                   )}
 
@@ -1674,10 +1776,16 @@ export function UserWorkspace({
                     <h2 className="font-display text-base font-semibold text-[#0D0D0D] dark:text-white mb-4">
                       Available AI Models ({models.length})
                     </h2>
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <motion.div
+                      variants={staggerContainerVariants}
+                      initial="initial"
+                      animate="animate"
+                      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"
+                    >
                       {models.map((m) => (
-                        <div
+                        <motion.div
                           key={m.id}
+                          variants={staggerItemVariants}
                           className="zelora-interactive-card rounded-2xl border border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#1B1B1B] hover:border-[#CFCFCF] dark:hover:border-[#4A4A4A] hover:shadow-sm p-5 flex flex-col justify-between gap-4"
                         >
                           <div>
@@ -1713,9 +1821,9 @@ export function UserWorkspace({
                               ? 'Open Image Studio'
                               : 'Start chat'}
                           </button>
-                        </div>
+                        </motion.div>
                       ))}
-                    </div>
+                    </motion.div>
                   </div>
                 </div>
               </div>
@@ -1724,9 +1832,11 @@ export function UserWorkspace({
 
           {section === 'usage' && user && (
             <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Usage & Credits')}
+              {secondaryHeader('Usage & Quotas')}
               <div className="flex-1 min-h-0">
-                <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
+                <Suspense fallback={LazyViewFallback}>
+                  <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1736,11 +1846,13 @@ export function UserWorkspace({
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader(section === 'billing' ? 'Billing History' : 'Plans & Subscription')}
                 <div className="flex-1 min-h-0">
-                  <SubscriptionBillingView
-                    mode={section}
-                    user={user}
-                    onUserUpdated={onUserUpdated}
-                  />
+                  <Suspense fallback={LazyViewFallback}>
+                    <SubscriptionBillingView
+                      mode={section}
+                      user={user}
+                      onUserUpdated={onUserUpdated}
+                    />
+                  </Suspense>
                 </div>
               </div>
             ) : (() => {
@@ -1779,7 +1891,7 @@ export function UserWorkspace({
                               : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
                           }`}
                         >
-                          Yearly (Save 20%)
+                          Yearly (2 Mo Free)
                         </button>
                       </div>
                     </div>
@@ -1803,8 +1915,12 @@ export function UserWorkspace({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-                      {publicPlans.map((plan) => {
+                    {(() => {
+                      const guestStudentPlans = publicPlans.filter((p) => p.tierLevel <= 2);
+                      const guestProPlans = publicPlans.filter((p) => p.tierLevel >= 3);
+                      const splitPublic = guestStudentPlans.length > 0 && guestProPlans.length > 0;
+
+                      const renderPublicCard = (plan: SubscriptionPlanRecord) => {
                         const pricing = calculatePlanEffectivePricing(plan, activePromo);
                         const effectiveCycleUsd =
                           publicBillingCycle === 'yearly'
@@ -1818,89 +1934,175 @@ export function UserWorkspace({
                           publicBillingCycle === 'yearly'
                             ? pricing.yearlyEffectiveUsd / 12
                             : pricing.monthlyEffectiveUsd;
-                        const originalMonthlyEquivalent =
-                          publicBillingCycle === 'yearly'
-                            ? pricing.yearlyOriginalUsd / 12
-                            : pricing.monthlyOriginalUsd;
                         const bdtTotal =
                           effectiveCycleUsd > 0
                             ? calculateManualBdtAmount(effectiveCycleUsd, publicBdtRate)
                             : 0;
+                        const bdtMonthly =
+                          effectiveMonthlyEquivalent > 0
+                            ? calculateManualBdtAmount(effectiveMonthlyEquivalent, publicBdtRate)
+                            : 0;
+                        const isPopular =
+                          plan.slug === 'student-pro' || plan.slug === 'pro' || plan.tierLevel === 2;
+                        const categoryLabel =
+                          plan.tierLevel === 0
+                            ? 'Free Tier'
+                            : plan.tierLevel === 1
+                              ? 'Student #1'
+                              : plan.tierLevel === 2
+                                ? 'Student #2 · Popular'
+                                : plan.tierLevel === 3
+                                  ? 'Developer · Pro Trio'
+                                  : 'Business · Flagship Trio';
 
                         return (
-                        <div
-                          key={plan.id}
-                          className={`rounded-3xl border p-6 flex flex-col justify-between ${
-                            plan.slug === 'pro'
-                              ? 'border-[#0D0D0D] dark:border-white bg-[#FAFAFA] dark:bg-[#1A1A1A]'
-                              : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121]'
-                          }`}
-                        >
-                          <div>
-                            <div className="flex items-start justify-between gap-2">
-                              <h2 className="font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
-                                {plan.name}
-                              </h2>
-                              {activeDiscountPct > 0 && pricing.badgeText && (
-                                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0">
-                                  {pricing.badgeText}
-                                </span>
-                              )}
-                            </div>
-                            <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
-                              {plan.targetAudience}
-                            </p>
-                            <div className="mt-5 flex items-baseline gap-1.5 flex-wrap">
-                              <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
-                                ${formatUsdPrice(effectiveMonthlyEquivalent)}
-                              </span>
-                              <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">/mo</span>
-                              {activeDiscountPct > 0 && (
-                                <span className="font-mono text-xs line-through text-[#8E8E93] tabular-nums">
-                                  ${formatUsdPrice(originalMonthlyEquivalent)}/mo
-                                </span>
-                              )}
-                            </div>
-                            {bdtTotal > 0 && (
-                              <p className="mt-0.5 text-[11px] font-mono text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
-                                ≈ ৳{bdtTotal.toLocaleString()} BDT/
-                                {publicBillingCycle === 'yearly' ? 'yr' : 'mo'}
-                              </p>
-                            )}
-                            <p className="mt-1 text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#B4B4B4]">
-                              {plan.monthlyCredits.toLocaleString()} credits/mo ·{' '}
-                              {plan.dailyRequestLimit} req/day
-                            </p>
-                            <ul className="mt-5 space-y-2.5 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]">
-                              {plan.features.map((feat, i) => (
-                                <li key={i} className="flex items-start gap-2">
-                                  <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#0D0D0D] dark:text-white" />
-                                  <span>{feat}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenAuth(
-                                'register',
-                                `Create a free account to get started with the ${plan.name} plan.`
-                              )
-                            }
-                            className={`mt-6 w-full py-2.5 px-4 rounded-full text-xs font-semibold transition-colors ${
-                              plan.slug === 'pro'
-                                ? 'bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D]'
-                                : 'border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
+                          <motion.div
+                            key={plan.id}
+                            variants={staggerItemVariants}
+                            className={`zelora-interactive-card rounded-2xl border p-6 flex flex-col justify-between ${
+                              isPopular
+                                ? 'border-[#4F6BFF] bg-[#4F6BFF]/[0.03] dark:bg-[#4F6BFF]/[0.08] ring-1 ring-[#4F6BFF]/25 shadow-md'
+                                : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121] hover:shadow-sm'
                             }`}
                           >
-                            {plan.monthlyPriceUsd === 0 ? 'Start for free' : `Choose ${plan.name}`}
-                          </button>
-                        </div>
+                            <div>
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#4F6BFF] dark:text-[#8BA1FF]">
+                                    {categoryLabel}
+                                  </p>
+                                  <h2 className="mt-0.5 font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
+                                    {plan.name}
+                                  </h2>
+                                </div>
+                                {activeDiscountPct > 0 && pricing.badgeText && (
+                                  <span className="text-[10.5px] font-mono font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                                    {pricing.badgeText}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                {plan.targetAudience}
+                              </p>
+                              <div className="mt-4 pt-4 border-t border-[#EFEFEF] dark:border-[#2F2F2F]">
+                                {effectiveCycleUsd <= 0 ? (
+                                  <div className="flex items-baseline gap-1.5">
+                                    <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
+                                      ৳0
+                                    </span>
+                                    <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                      Free forever
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div className="flex items-baseline gap-1.5 flex-wrap">
+                                      <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
+                                        ৳
+                                        {(publicBillingCycle === 'yearly'
+                                          ? bdtMonthly
+                                          : bdtTotal
+                                        ).toLocaleString()}
+                                      </span>
+                                      <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                        /mo
+                                      </span>
+                                    </div>
+                                    <p className="mt-0.5 text-[11px] font-mono text-[#6B6B6B] dark:text-[#A1A1AA] tabular-nums">
+                                      ${formatUsdPrice(effectiveMonthlyEquivalent)} USD/mo
+                                      {publicBillingCycle === 'yearly' &&
+                                        ` · ৳${bdtTotal.toLocaleString()}/yr`}
+                                    </p>
+                                  </>
+                                )}
+                              </div>
+                              {(() => {
+                                const q = parsePlanQuotaLimits(
+                                  plan.quotaLimits,
+                                  plan.slug,
+                                  plan.tierLevel
+                                );
+                                return (
+                                  <p className="mt-2.5 text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#B4B4B4]">
+                                    {getPlanTotalDailyChat(q).toLocaleString()} chats/day ·{' '}
+                                    {getPlanTotalWeeklyChat(q).toLocaleString()}/wk reset ·{' '}
+                                    {q.monthlyImages.toLocaleString()} images/mo
+                                  </p>
+                                );
+                              })()}
+                              <ul className="mt-4 space-y-2.5 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]">
+                                {plan.features.map((feat, i) => (
+                                  <li key={i} className="flex items-start gap-2">
+                                    <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#4F6BFF]" />
+                                    <span>{feat}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenAuth(
+                                  'register',
+                                  `Sign in or create an account to purchase ${plan.name}.`
+                                )
+                              }
+                              className={`mt-6 w-full min-h-[44px] py-2.5 px-4 rounded-xl text-xs font-semibold transition-colors ${
+                                isPopular
+                                  ? 'bg-[#4F6BFF] text-white hover:bg-[#3E58E8]'
+                                  : plan.monthlyPriceUsd === 0
+                                    ? 'border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
+                                    : 'bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-slate-200'
+                              }`}
+                            >
+                              {plan.monthlyPriceUsd === 0
+                                ? 'Start for Free'
+                                : `Purchase ${plan.name} · ৳${bdtTotal.toLocaleString()}`}
+                            </button>
+                          </motion.div>
                         );
-                      })}
-                    </div>
+                      };
+
+                      if (!splitPublic) {
+                        return (
+                          <motion.div
+                            variants={staggerContainerVariants}
+                            initial="initial"
+                            animate="animate"
+                            className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5"
+                          >
+                            {publicPlans.map(renderPublicCard)}
+                          </motion.div>
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-8">
+                          <motion.div
+                            variants={staggerContainerVariants}
+                            initial="initial"
+                            animate="animate"
+                            className="grid grid-cols-1 md:grid-cols-3 gap-5"
+                          >
+                            {guestStudentPlans.map(renderPublicCard)}
+                          </motion.div>
+                          <div className="space-y-3">
+                            <p className="text-xs font-semibold uppercase tracking-wide text-[#6B6B6B] dark:text-[#A1A1AA]">
+                              Developer &amp; Business Plans · Full 3-AI Trio Agent
+                            </p>
+                            <motion.div
+                              variants={staggerContainerVariants}
+                              initial="initial"
+                              animate="animate"
+                              className="grid grid-cols-1 md:grid-cols-2 gap-5"
+                            >
+                              {guestProPlans.map(renderPublicCard)}
+                            </motion.div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -1912,16 +2114,20 @@ export function UserWorkspace({
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader(section === 'profile' ? 'Profile' : 'Settings')}
                 <div className="flex-1 min-h-0">
-                  <SettingsProfileView
-                    tab={section}
-                    user={user}
-                    models={models}
-                    theme={theme}
-                    onToggleTheme={onToggleTheme}
-                    onUserUpdated={onUserUpdated}
-                    onAccountDeleted={onLogout}
-                    onOpenLegal={onOpenLegal}
-                  />
+                  <Suspense fallback={LazyViewFallback}>
+                    <SettingsProfileView
+                      tab={section}
+                      user={user}
+                      models={models}
+                      theme={theme}
+                      themePreference={themePreference}
+                      onToggleTheme={onToggleTheme}
+                      onChangeThemePreference={onChangeThemePreference}
+                      onUserUpdated={onUserUpdated}
+                      onAccountDeleted={onLogout}
+                      onOpenLegal={onOpenLegal}
+                    />
+                  </Suspense>
                 </div>
               </div>
             ) : (
@@ -1938,32 +2144,62 @@ export function UserWorkspace({
                       </p>
                     </div>
 
-                    <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex items-center justify-between gap-4">
+                    <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex flex-wrap items-center justify-between gap-4">
                       <div>
                         <p className="text-sm font-semibold text-[#0D0D0D] dark:text-white">
                           Appearance
                         </p>
                         <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
-                          Current theme: {theme === 'dark' ? 'Dark' : 'Light'}
+                          {themePreference === 'system'
+                            ? `Auto (System · ${theme === 'dark' ? 'Dark' : 'Light'})`
+                            : `Manual (${theme === 'dark' ? 'Dark' : 'Light'})`}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={onToggleTheme}
-                        className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#D9D9D9] dark:border-[#424242] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
-                      >
-                        {theme === 'dark' ? (
-                          <>
-                            <Sun className="w-4 h-4" />
-                            <span>Switch to Light</span>
-                          </>
-                        ) : (
-                          <>
-                            <Moon className="w-4 h-4" />
-                            <span>Switch to Dark</span>
-                          </>
-                        )}
-                      </button>
+                      {onChangeThemePreference ? (
+                        <div
+                          role="group"
+                          aria-label="Theme preference"
+                          className="inline-flex items-center p-1 rounded-full border border-[#D9D9D9] dark:border-[#3A3A3A] bg-[#F5F5F5] dark:bg-[#2A2A2A]"
+                        >
+                          {(['system', 'light', 'dark'] as const).map((mode) => {
+                            const active = themePreference === mode;
+                            const label =
+                              mode === 'system' ? 'Auto' : mode === 'light' ? 'Light' : 'Dark';
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => onChangeThemePreference(mode)}
+                                className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition-colors ${
+                                  active
+                                    ? 'bg-white dark:bg-[#171717] text-[#0D0D0D] dark:text-white shadow-xs'
+                                    : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onToggleTheme}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#D9D9D9] dark:border-[#424242] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
+                        >
+                          {theme === 'dark' ? (
+                            <>
+                              <Sun className="w-4 h-4" />
+                              <span>Switch to Light</span>
+                            </>
+                          ) : (
+                            <>
+                              <Moon className="w-4 h-4" />
+                              <span>Switch to Dark</span>
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
 
                     <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex items-center justify-between gap-4">

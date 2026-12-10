@@ -1,3 +1,8 @@
+import type { AgentStepEvent } from './agentPipeline';
+import type { PlanQuotaLimits, UserQuotaStatus } from './quotaPolicy';
+
+export type { PlanQuotaLimits, UserQuotaStatus };
+
 export type UserRole = 'user' | 'admin';
 export type UserStatus = 'active' | 'suspended';
 export type WorkspaceMode = 'chat' | 'writing' | 'coding' | 'file';
@@ -35,8 +40,10 @@ export interface UserProfile {
   billingCycle: BillingCycle;
   cycleRenewsAt: string;
   defaultModelId: string;
+  hasPassword?: boolean;
   createdAt: string;
   adminPortalPath?: string;
+  quotaStatus?: UserQuotaStatus;
 }
 
 export interface AttachmentPayload {
@@ -72,6 +79,18 @@ export interface Conversation {
   messageCount?: number;
 }
 
+export interface GeneratedMediaItem {
+  id: string;
+  kind: 'image' | 'video';
+  url: string;
+  prompt: string;
+  revisedPrompt?: string | null;
+  aspectRatio?: string;
+  duration?: string;
+  modelId?: string;
+  modelName?: string;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -82,6 +101,8 @@ export interface ChatMessage {
   inputTokens: number;
   outputTokens: number;
   creditsCharged: number;
+  agentSteps?: AgentStepEvent[];
+  generatedMedia?: GeneratedMediaItem[];
   createdAt: string;
 }
 
@@ -119,6 +140,7 @@ export interface AIModelRecord {
   minPlanTier: number;
   isActive: boolean;
   assignedFamilyId?: string | null;
+  logoUrl?: string | null;
   accessibleOnCurrentPlan?: boolean;
 }
 
@@ -135,6 +157,7 @@ export interface SubscriptionPlanRecord {
   maxOutputTokens: number;
   maxFileSizeMb: number;
   dailyRequestLimit: number;
+  quotaLimits?: PlanQuotaLimits;
   features: string[];
   tierLevel: number;
   isActive: boolean;
@@ -253,9 +276,21 @@ export interface RuntimeConfigMap {
   videoStudioEnabled: boolean;
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
+  voiceServerAvailable?: boolean;
   openrouterProfitMarginPercent?: number;
   smartBrainMode?: 'same_family' | 'cross_provider' | 'off';
   providerFamilyVisibility?: Record<string, boolean>;
+  providerFamilyBranding?: Record<
+    string,
+    {
+      label?: string;
+      shortLabel?: string;
+      subtitle?: string;
+      logoUrl?: string | null;
+      badgeText?: string | null;
+      badgeColor?: string | null;
+    }
+  >;
   promoCampaign?: PromoCampaignConfig;
 }
 

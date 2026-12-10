@@ -5,6 +5,8 @@ import {
   analyzePromptForSmartBrain,
   computeSmartHistoryWindow,
   computeSmartOutputTokenBudget,
+  computeSmartReasoningEffort,
+  getSmartBrainInstantReply,
   normalizePromptForCache,
   parseSmartBrainRoutingMode,
   runSmartBrainDecision,
@@ -236,15 +238,82 @@ test('computeSmartOutputTokenBudget and computeSmartHistoryWindow enforce cost-s
   assert.equal(computeSmartHistoryWindow({ complexity: 'simple' }), 4);
   assert.equal(computeSmartHistoryWindow({ complexity: 'complex', isGuest: false }), 8);
   assert.equal(normalizePromptForCache('  Hello   World!!! '), 'hello world');
+});
 
-  const guestCoding = runSmartBrainDecision({
-    requestedModel: CATALOG[0],
-    candidateModels: CATALOG,
-    isGuest: true,
-    autoMode: true,
-    routingMode: 'same_family',
-    content: 'Build an interactive Pomodoro timer web app',
+test('Smart Brain provides $0 instant greeting replies, scoped coding simplicity, reasoning effort, and standard cross-provider routing', () => {
+  const claudeHaiku = CATALOG.find((m) => m.id === 'mdl-or-claude-haiku')!;
+  const claudeSonnet = CATALOG.find((m) => m.id === 'mdl-or-claude-sonnet')!;
+
+  assert.equal(
+    getSmartBrainInstantReply({
+      content: 'Assalamu alaikum!',
+      mode: 'chat',
+      routingMode: 'same_family',
+    }),
+    'Wa alaikum assalam! How can I help you today?'
+  );
+  assert.equal(
+    getSmartBrainInstantReply({
+      content: 'Which model are you?',
+      mode: 'chat',
+      routingMode: 'cross_provider',
+    }),
+    null
+  );
+  assert.equal(
+    getSmartBrainInstantReply({
+      content: 'Hi!',
+      mode: 'chat',
+      routingMode: 'off',
+    }),
+    null
+  );
+
+  // Short syntax question in coding mode does not force complex tier-2 upgrade
+  const shortCoding = analyzePromptForSmartBrain({
+    content: 'How does const differ from let?',
     mode: 'coding',
   });
-  assert.ok(guestCoding.maxOutputTokens >= 4096);
+  assert.equal(shortCoding.complexity, 'simple');
+  assert.equal(computeSmartReasoningEffort(shortCoding.complexity), 'low');
+
+  // Standard writing prompt in cross_provider Ultra-Saver routes to cheapest global model
+  const standardSaved = runSmartBrainDecision({
+    requestedModel: claudeSonnet,
+    candidateModels: CATALOG,
+    plan: BUSINESS_PLAN,
+    autoMode: true,
+    routingMode: 'cross_provider',
+    content:
+      'Please write a friendly email to my team announcing that our weekly standup is moving to Tuesday mornings at 10 AM with a clear agenda and concise action items.',
+    mode: 'writing',
+  });
+  assert.equal(standardSaved.complexity, 'standard');
+  assert.equal(standardSaved.selectedModel.id, 'mdl-or-gpt6-luna');
+  assert.equal(standardSaved.reasoningEffort, 'medium');
+
+  const trivialDecision = runSmartBrainDecision({
+    requestedModel: claudeHaiku,
+    candidateModels: CATALOG,
+    plan: BUSINESS_PLAN,
+    autoMode: true,
+    routingMode: 'same_family',
+    content: 'Thanks!',
+    mode: 'chat',
+  });
+  assert.ok(trivialDecision.instantReply);
+  assert.equal(trivialDecision.reasoningEffort, 'low');
+
+  // UI/HTML coding build prompt gets full output budget (never choked at 450 tokens)
+  const uiBuildDecision = runSmartBrainDecision({
+    requestedModel: claudeHaiku,
+    candidateModels: CATALOG,
+    plan: BUSINESS_PLAN,
+    autoMode: true,
+    routingMode: 'same_family',
+    content: 'Build a modern, interactive SaaS landing page in HTML and Tailwind CSS with hero section, pricing toggle, and smooth animations.',
+    mode: 'coding',
+  });
+  assert.equal(uiBuildDecision.complexity, 'complex');
+  assert.equal(uiBuildDecision.maxOutputTokens, 8192);
 });
