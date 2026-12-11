@@ -24,7 +24,10 @@ import {
   saveProviderFamilyVisibility,
   saveTrioAgentConfig,
 } from '../db';
-import { resolveClaudeMotionModel } from '../motionVideoService';
+import {
+  resolveMotionModelForStage,
+  type MotionPipelineStage,
+} from '../motionVideoService';
 import {
   normalizeMotionVideoConfig,
   type MotionVideoAdminConfig,
@@ -2448,21 +2451,31 @@ adminRouter.put('/trio-agent', (req, res) => {
 // ============================================================================
 const motionVideoAdminConfigSchema = z.object({
   enabled: z.boolean(),
+  scriptModelId: z.string().trim().min(1).max(100).default('auto'),
+  voiceoverEnabled: z.boolean().default(true),
+  defaultVoiceName: z.enum(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']).default('Kore'),
   storyboardModelId: z.string().trim().min(1).max(100),
   renderCodeModelId: z.string().trim().min(1).max(100),
   fallbackToAutoIfUnavailable: z.boolean(),
-  maxDurationSec: z.union([z.literal(15), z.literal(30), z.literal(45), z.literal(60)]),
+  maxDurationSec: z.union([
+    z.literal(15),
+    z.literal(30),
+    z.literal(45),
+    z.literal(60),
+    z.literal(90),
+    z.literal(120),
+  ]),
   allowedPlanSlugs: z.array(z.string().trim().min(1).max(60)).max(20),
 });
 
-function safeResolveMotionModelPreview(stage: 'storyboard' | 'renderCode'): {
+function safeResolveMotionModelPreview(stage: MotionPipelineStage): {
   id: string;
   displayName: string;
   modelKey: string;
   providerSlug: string;
 } | null {
   try {
-    const m = resolveClaudeMotionModel(stage);
+    const m = resolveMotionModelForStage(stage);
     return {
       id: m.id,
       displayName: m.displayName,
@@ -2526,7 +2539,9 @@ adminRouter.get('/motion-video', (_req, res) => {
       tierLevel: Number(p.tier_level),
       isActive: Boolean(p.is_active),
     })),
+    geminiVoiceoverReady: isProviderEnvConfigured('GEMINI_API_KEY'),
     resolved: {
+      script: safeResolveMotionModelPreview('script'),
       storyboard: safeResolveMotionModelPreview('storyboard'),
       renderCode: safeResolveMotionModelPreview('renderCode'),
     },
@@ -2543,7 +2558,7 @@ adminRouter.put('/motion-video', (req, res) => {
   }
 
   // Verify explicitly selected model IDs exist in ai_models (when not 'auto')
-  for (const field of ['storyboardModelId', 'renderCodeModelId'] as const) {
+  for (const field of ['scriptModelId', 'storyboardModelId', 'renderCodeModelId'] as const) {
     const modelId = parsed.data[field];
     if (modelId !== 'auto') {
       const exists = db.prepare('SELECT id FROM ai_models WHERE id = ?').get(modelId);
@@ -2564,6 +2579,9 @@ adminRouter.put('/motion-video', (req, res) => {
     targetId: 'motionVideoConfigJson',
     details: {
       enabled: saved.enabled,
+      scriptModelId: saved.scriptModelId,
+      voiceoverEnabled: saved.voiceoverEnabled,
+      defaultVoiceName: saved.defaultVoiceName,
       storyboardModelId: saved.storyboardModelId,
       renderCodeModelId: saved.renderCodeModelId,
       maxDurationSec: saved.maxDurationSec,
@@ -2574,7 +2592,9 @@ adminRouter.put('/motion-video', (req, res) => {
   res.json({
     ok: true,
     config: saved,
+    geminiVoiceoverReady: isProviderEnvConfigured('GEMINI_API_KEY'),
     resolved: {
+      script: safeResolveMotionModelPreview('script'),
       storyboard: safeResolveMotionModelPreview('storyboard'),
       renderCode: safeResolveMotionModelPreview('renderCode'),
     },
