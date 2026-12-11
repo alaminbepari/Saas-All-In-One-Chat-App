@@ -1826,7 +1826,20 @@ const VALID_AGENT_TOOL_NAMES = new Set<AgentToolName>([
   'fetch_url',
 ]);
 
-export function parseXmlToolCallsFromText(rawText: string): {
+export function isRecognizedToolName(
+  toolName: string,
+  allowedToolNames?: Set<string>
+): toolName is AgentToolName {
+  if (!toolName) return false;
+  if (VALID_AGENT_TOOL_NAMES.has(toolName as AgentToolName)) return true;
+  if (allowedToolNames && allowedToolNames.has(toolName)) return true;
+  return false;
+}
+
+export function parseXmlToolCallsFromText(
+  rawText: string,
+  allowedToolNames?: Set<string>
+): {
   cleanText: string;
   toolCalls: ParsedAgentToolCall[];
 } {
@@ -1841,8 +1854,8 @@ export function parseXmlToolCallsFromText(rawText: string): {
           arguments?: Record<string, unknown>;
           args?: Record<string, unknown>;
         };
-        const toolName = String(parsed.name || '').trim() as AgentToolName;
-        if (VALID_AGENT_TOOL_NAMES.has(toolName)) {
+        const toolName = String(parsed.name || '').trim();
+        if (isRecognizedToolName(toolName, allowedToolNames)) {
           toolCalls.push({
             id: `tc-${toolCalls.length + 1}-${Date.now()}`,
             name: toolName,
@@ -2047,10 +2060,11 @@ async function completeOpenAiWithTools(
     /<think>[\s\S]*?<\/think>/gi,
     ''
   ).trim();
+  const allowedToolNames = new Set<string>(params.tools.map((t) => t.name));
   const nativeCalls: ParsedAgentToolCall[] = (msg?.tool_calls || [])
     .map((tc, idx) => {
-      const name = String(tc.function?.name || '').trim() as AgentToolName;
-      if (!VALID_AGENT_TOOL_NAMES.has(name)) return null;
+      const name = String(tc.function?.name || '').trim();
+      if (!isRecognizedToolName(name, allowedToolNames)) return null;
       const parsedArgs = safeParseToolArgs(tc.function?.arguments);
       return {
         id: tc.id || `tc-${idx}-${Date.now()}`,
@@ -2060,7 +2074,7 @@ async function completeOpenAiWithTools(
     })
     .filter((x): x is ParsedAgentToolCall => Boolean(x));
 
-  const xmlParsed = parseXmlToolCallsFromText(rawContent);
+  const xmlParsed = parseXmlToolCallsFromText(rawContent, allowedToolNames);
   const toolCalls = nativeCalls.length > 0 ? nativeCalls : xmlParsed.toolCalls;
   const text = nativeCalls.length > 0 ? rawContent : xmlParsed.cleanText;
 
@@ -2146,14 +2160,15 @@ async function completeAnthropicWithTools(
     usage?: { input_tokens?: number; output_tokens?: number };
   };
 
+  const allowedToolNames = new Set<string>(params.tools.map((t) => t.name));
   const textParts: string[] = [];
   const toolCalls: ParsedAgentToolCall[] = [];
   for (const block of data.content || []) {
     if (block.type === 'text' && block.text) {
       textParts.push(block.text);
     } else if (block.type === 'tool_use' && block.name) {
-      const name = block.name as AgentToolName;
-      if (VALID_AGENT_TOOL_NAMES.has(name)) {
+      const name = String(block.name).trim();
+      if (isRecognizedToolName(name, allowedToolNames)) {
         const parsedArgs = safeParseToolArgs(block.input);
         toolCalls.push({
           id: block.id || `tc-${toolCalls.length + 1}`,
@@ -2237,10 +2252,11 @@ async function completeGeminiWithTools(params: ToolTurnParams): Promise<ToolTurn
         name?: string;
         args?: Record<string, unknown>;
       }>;
+      const allowedToolNames = new Set<string>(params.tools.map((t) => t.name));
       const toolCalls: ParsedAgentToolCall[] = fnCalls
         .map((fc, idx) => {
-          const name = String(fc.name || '').trim() as AgentToolName;
-          if (!VALID_AGENT_TOOL_NAMES.has(name)) return null;
+          const name = String(fc.name || '').trim();
+          if (!isRecognizedToolName(name, allowedToolNames)) return null;
           const parsedArgs = safeParseToolArgs(fc.args);
           return {
             id: `gem-tc-${idx}-${Date.now()}`,
@@ -2250,7 +2266,7 @@ async function completeGeminiWithTools(params: ToolTurnParams): Promise<ToolTurn
         })
         .filter((x): x is ParsedAgentToolCall => Boolean(x));
 
-      const xmlParsed = parseXmlToolCallsFromText(rawText);
+      const xmlParsed = parseXmlToolCallsFromText(rawText, allowedToolNames);
       const finalCalls = toolCalls.length > 0 ? toolCalls : xmlParsed.toolCalls;
       return {
         text: toolCalls.length > 0 ? rawText : xmlParsed.cleanText,

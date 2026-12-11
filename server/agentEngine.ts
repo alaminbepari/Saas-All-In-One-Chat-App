@@ -11,7 +11,9 @@ import {
   AgentWorkspaceStore,
   executeAgentTool,
   getAgentToolDefinitions,
+  type AgentToolExecutionResult,
 } from './agentTools';
+import type { DynamicMcpToolBinding } from './mcpClient';
 
 export interface RunAgenticLoopParams {
   conversationId?: string;
@@ -31,6 +33,8 @@ export interface RunAgenticLoopParams {
   baseSystemInstruction: string;
   maxOutputTokens: number;
   enableWebTools: boolean;
+  mcpTools?: DynamicMcpToolBinding[];
+  maxMcpToolCalls?: number;
   blueprintHint?: string;
   signal: AbortSignal;
   onAgentStep: (step: AgentStepEvent) => void;
@@ -51,10 +55,36 @@ export interface RunAgenticLoopResult {
   previewSessionId?: string;
 }
 
-function describeToolStepTitle(toolName: AgentToolName, args: Record<string, unknown>): {
+function describeToolStepTitle(
+  toolName: AgentToolName,
+  args: Record<string, unknown>,
+  mcpMap?: Map<string, DynamicMcpToolBinding>
+): {
   title: string;
   targetPath?: string;
 } {
+  const mcpBinding = mcpMap?.get(toolName);
+  if (mcpBinding) {
+    const queryOrTarget =
+      typeof args.query === 'string' && args.query.trim()
+        ? `: "${args.query.trim().slice(0, 40)}"`
+        : typeof args.path === 'string' && args.path.trim()
+        ? `: ${args.path.trim().slice(0, 40)}`
+        : typeof args.url === 'string' && args.url.trim()
+        ? `: ${args.url.trim().slice(0, 44)}`
+        : typeof args.libraryName === 'string' && args.libraryName.trim()
+        ? `: ${args.libraryName.trim().slice(0, 40)}`
+        : '';
+    return {
+      title: `MCP · ${mcpBinding.serverName} · ${mcpBinding.originalToolName}${queryOrTarget}`,
+      targetPath:
+        typeof args.url === 'string'
+          ? args.url
+          : typeof args.repo === 'string'
+          ? `${args.owner || ''}/${args.repo}`
+          : undefined,
+    };
+  }
   const pathStr = typeof args.path === 'string' ? args.path.trim() : '';
   switch (toolName) {
     case 'list_files':
@@ -89,6 +119,7 @@ function buildAgentSystemPrompt(params: {
   workspace: AgentWorkspaceStore;
   includeWorkspaceTools: boolean;
   includeWebTools: boolean;
+  mcpTools?: DynamicMcpToolBinding[];
   blueprintHint?: string;
 }): string {
   const existingFiles = params.workspace.listFiles();
@@ -127,6 +158,24 @@ function buildAgentSystemPrompt(params: {
       '- If search snippets are brief or incomplete, follow up with `fetch_url` on the best source URLs to read full details.',
       '- If a search returns no results, refine your query with shorter, cleaner keywords and retry once.',
       '- Include clickable Markdown citations `[Source Title](https://...)` for retrieved facts.'
+    );
+  }
+
+  if (params.mcpTools && params.mcpTools.length > 0) {
+    const grouped = new Map<string, string[]>();
+    for (const binding of params.mcpTools) {
+      const list = grouped.get(binding.serverName) || [];
+      list.push(binding.qualifiedName);
+      grouped.set(binding.serverName, list);
+    }
+    const connectorSummary = Array.from(grouped.entries())
+      .map(([srv, names]) => `  * ${srv}: ${names.join(', ')}`)
+      .join('\n');
+    toolRules.push(
+      'CONNECTED MCP (MODEL CONTEXT PROTOCOL) TOOLS:',
+      'The user explicitly enabled these external MCP connectors for this turn. Prefer calling the relevant `mcp__*` tools whenever the user asks about live docs, GitHub repositories, web pages, or connected external services:',
+      connectorSummary,
+      '- Summarize tool observations accurately and cite real URLs/paths returned by MCP tools. Never fabricate tool results.'
     );
   }
 
@@ -182,11 +231,24 @@ export async function runAgenticLoop(
   const isCodingMode = params.mode === 'coding';
   const includeWorkspaceTools = isCodingMode;
   const includeWebTools = params.enableWebTools;
+  const mcpTools = params.mcpTools ?? [];
+  const mcpToolMap = new Map<string, DynamicMcpToolBinding>(
+    mcpTools.map((b) => [b.qualifiedName, b])
+  );
+  const maxMcpCalls = Math.max(1, Math.min(16, params.maxMcpToolCalls ?? 6));
+  let mcpCallsUsed = 0;
 
-  const tools = getAgentToolDefinitions({
-    includeWorkspaceTools,
-    includeWebTools,
-  });
+  const tools = [
+    ...getAgentToolDefinitions({
+      includeWorkspaceTools,
+      includeWebTools,
+    }),
+    ...mcpTools.map((b) => ({
+      name: b.qualifiedName as AgentToolName,
+      description: b.description,
+      parameters: b.parameters,
+    })),
+  ];
 
   const workspace = new AgentWorkspaceStore();
   if (isCodingMode) {
@@ -199,8 +261,41 @@ export async function runAgenticLoop(
     workspace,
     includeWorkspaceTools,
     includeWebTools,
+    mcpTools,
     blueprintHint: params.blueprintHint,
   });
+
+  const runToolOrMcp = async (
+    toolName: AgentToolName,
+    args: Record<string, unknown>
+  ): Promise<AgentToolExecutionResult> => {
+    const mcpBinding = mcpToolMap.get(toolName);
+    if (mcpBinding) {
+      if (mcpCallsUsed >= maxMcpCalls) {
+        return {
+          ok: false,
+          output: `MCP tool call limit (${maxMcpCalls}) reached for this turn. Synthesize the final answer using results already gathered.`,
+          detail: 'MCP turn limit reached',
+        };
+      }
+      mcpCallsUsed += 1;
+      try {
+        return await mcpBinding.execute(args, params.signal);
+      } catch (err) {
+        return {
+          ok: false,
+          output: err instanceof Error ? err.message : 'MCP tool execution failed.',
+          detail: 'MCP tool error',
+        };
+      }
+    }
+    return executeAgentTool(toolName, args, {
+      workspace,
+      signal: params.signal,
+      includeWorkspaceTools,
+      includeWebTools,
+    });
+  };
 
   const steps: AgentStepEvent[] = [];
   const pushStep = (step: AgentStepEvent) => {
@@ -393,12 +488,13 @@ export async function runAgenticLoop(
     // Execute read-only tools concurrently when the entire batch is read-only; otherwise preserve sequential safety
     const readOnlySet = new Set<AgentToolName>(['list_files', 'read_file', 'web_search', 'fetch_url']);
     const canRunBatchInParallel =
-      turnRes.toolCalls.length > 1 && turnRes.toolCalls.every((tc) => readOnlySet.has(tc.name));
+      turnRes.toolCalls.length > 1 &&
+      turnRes.toolCalls.every((tc) => readOnlySet.has(tc.name) || mcpToolMap.has(tc.name));
 
     if (canRunBatchInParallel) {
       const prepared = turnRes.toolCalls.map((tc) => {
         const stepId = `step-${iter}-${tc.id}`;
-        const meta = describeToolStepTitle(tc.name, tc.arguments);
+        const meta = describeToolStepTitle(tc.name, tc.arguments, mcpToolMap);
         pushStep({
           id: stepId,
           iteration: iter,
@@ -413,12 +509,7 @@ export async function runAgenticLoop(
 
       const batchResults = await Promise.all(
         prepared.map(async (item) => {
-          const toolRes = await executeAgentTool(item.tc.name, item.tc.arguments, {
-            workspace,
-            signal: params.signal,
-            includeWorkspaceTools,
-            includeWebTools,
-          });
+          const toolRes = await runToolOrMcp(item.tc.name, item.tc.arguments);
           return { ...item, toolRes };
         })
       );
@@ -448,7 +539,7 @@ export async function runAgenticLoop(
         if (params.signal.aborted) break;
 
         const stepId = `step-${iter}-${tc.id}`;
-        const meta = describeToolStepTitle(tc.name, tc.arguments);
+        const meta = describeToolStepTitle(tc.name, tc.arguments, mcpToolMap);
         const started = Date.now();
 
         pushStep({
@@ -461,12 +552,7 @@ export async function runAgenticLoop(
           status: 'running',
         });
 
-        const toolRes = await executeAgentTool(tc.name, tc.arguments, {
-          workspace,
-          signal: params.signal,
-          includeWorkspaceTools,
-          includeWebTools,
-        });
+        const toolRes = await runToolOrMcp(tc.name, tc.arguments);
 
         if (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'delete_file') {
           if (toolRes.ok) {

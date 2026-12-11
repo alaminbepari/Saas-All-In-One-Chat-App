@@ -362,3 +362,58 @@ export interface MediaGalleryItem {
   createdAt: string;
 }
 
+export type McpConnectorType =
+  | 'builtin_web'
+  | 'builtin_context7'
+  | 'builtin_github'
+  | 'remote_http';
+
+export interface McpToolSummary {
+  name: string;
+  description: string;
+  inputSchema?: {
+    type: 'object';
+    properties?: Record<string, unknown>;
+    required?: string[];
+  };
+}
+
+export interface McpServerRecord {
+  id: string;
+  ownerUserId: string | null;
+  scope: 'global' | 'user';
+  slug: string;
+  name: string;
+  description: string;
+  connectorType: McpConnectorType;
+  endpointUrl: string;
+  authHeaderName: string;
+  hasAuthHeader: boolean;
+  enabled: boolean;
+  allowedPlanSlugs: string[];
+  discoveredTools: McpToolSummary[];
+  lastTestedAt: string | null;
+  lastStatus: 'ready' | 'connected' | 'error' | 'untested';
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface McpGlobalConfig {
+  enabled: boolean;
+  allowCustomUserServers: boolean;
+  allowedPlanSlugs: string[];
+  maxCustomServersPerUser: number;
+  maxToolCallsPerTurn: number;
+}
+
+export interface McpWorkspaceStatus {
+  enabled: boolean;
+  planAllowed: boolean;
+  allowCustomUserServers: boolean;
+  maxCustomServersPerUser: number;
+  planSlug: string;
+  servers: McpServerRecord[];
+}
+
+

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { hydratePaymentConfigFromFirestore, initDatabase } from './server/db';
 import { authRouter } from './server/routes/authRoutes';
-import { workspaceRouter } from './server/routes/workspaceRoutes';
+import { handleMcpOAuthCallback, workspaceRouter } from './server/routes/workspaceRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
 import { httpCompressionMiddleware } from './server/httpCompression';
@@ -123,6 +123,11 @@ async function startServer() {
     res.setHeader('Content-Disposition', `${disposition}; filename="sostaai-logo-rounded.png"`);
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(logoPath);
+  });
+
+  // MCP OAuth 2.1 callback (register both with and without trailing slash)
+  app.get(['/auth/mcp/callback', '/auth/mcp/callback/'], (req, res) => {
+    void handleMcpOAuthCallback(req, res);
   });
 
   app.use('/api/auth', verifySameOriginMutation, authRouter);

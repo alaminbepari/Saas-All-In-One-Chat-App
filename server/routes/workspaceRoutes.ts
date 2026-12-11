@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import {
   DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT,
@@ -56,11 +56,38 @@ import {
   db,
   getAutomatedGatewayConfig,
   getManualPaymentConfig,
+  getMcpGlobalConfig,
+  getMotionVideoConfig,
   getPromoCampaignConfig,
   getRuntimeConfig,
   getSystemSettings,
   getTrioAgentConfig,
+  isPlanAllowedForMcp,
+  listAccessibleMcpServersForUser,
+  loadDecryptedMcpServersByIds,
+  mapMcpServerRow,
 } from '../db';
+import {
+  buildDynamicMcpToolBindings,
+  decryptMcpSecret,
+  discoverRemoteMcpTools,
+  encryptMcpSecret,
+  testMcpServerConnection,
+  validateMcpEndpointUrl,
+  type DynamicMcpToolBinding,
+} from '../mcpClient';
+import {
+  MCP_OAUTH_CALLBACK_PATH,
+  MCP_OAUTH_STATE_COOKIE_NAME,
+  consumeMcpOAuthState,
+  createMcpOAuthState,
+  discoverMcpOAuthMetadata,
+  exchangeMcpOAuthCode,
+  generatePkcePair,
+  getMcpOAuthRedirectUri,
+  renderMcpOAuthCallbackHtml,
+  resolveMcpOAuthClient,
+} from '../mcpOAuth';
 import {
   buildModeSystemInstruction,
   enhanceVideoPromptWithGemini,
@@ -74,6 +101,12 @@ import {
   transcribeAudioViaOpenRouter,
   transcribeAudioWithGemini,
 } from '../aiRouter';
+import {
+  generateMotionCanvasCode,
+  generateMotionStoryboard,
+  resolveClaudeMotionModel,
+  reviseMotionStoryboard,
+} from '../motionVideoService';
 import {
   detectLanguageMetadata,
   normalizeAudioMimeType,
@@ -101,6 +134,7 @@ import {
 import {
   createRateLimiter,
   optionalAuth,
+  parseCookieHeader,
   requireAuth,
   verifyStripeWebhookSignature,
 } from '../security';
@@ -336,6 +370,8 @@ async function runCodingAgentTrioPipeline(params: {
   systemInstruction: string;
   maxOutputTokens: number;
   enableWebTools?: boolean;
+  mcpTools?: DynamicMcpToolBinding[];
+  maxMcpToolCalls?: number;
   signal: AbortSignal;
   onAgentStage: (ev: AgentStageEvent) => void;
   onAgentStep?: (ev: AgentStepEvent) => void;
@@ -475,6 +511,8 @@ async function runCodingAgentTrioPipeline(params: {
     baseSystemInstruction: params.systemInstruction,
     maxOutputTokens: Math.min(10240, Math.max(6144, params.maxOutputTokens)),
     enableWebTools: Boolean(params.enableWebTools),
+    mcpTools: params.mcpTools,
+    maxMcpToolCalls: params.maxMcpToolCalls,
     blueprintHint: blueprint || undefined,
     signal: params.signal,
     onAgentStep: (step) => {
@@ -1435,6 +1473,7 @@ const streamChatSchema = z.object({
   capability: z.enum(['auto', 'coding', 'image', 'video']).optional(),
   agentEnabled: z.boolean().optional(),
   webSearchEnabled: z.boolean().optional(),
+  mcpServerIds: z.array(z.string().min(1).max(80)).max(8).optional(),
   content: z.string().min(1).max(120_000),
   modeOptions: z.record(z.string(), z.string()).optional(),
   attachments: z
@@ -1908,18 +1947,40 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       return;
     }
 
+    const requestedMcpIds = parsed.data.mcpServerIds ?? [];
+    const mcpGlobalCfg = getMcpGlobalConfig();
+    const activeMcpServers =
+      requestedMcpIds.length > 0
+        ? loadDecryptedMcpServersByIds({
+            userId,
+            planSlug: plan.slug,
+            isAdmin: req.authUser?.role === 'admin',
+            serverIds: requestedMcpIds,
+          })
+        : [];
+    const activeMcpTools: DynamicMcpToolBinding[] =
+      activeMcpServers.length > 0
+        ? buildDynamicMcpToolBindings(activeMcpServers)
+        : [];
+    const hasActiveMcp = activeMcpTools.length > 0;
+
     const authAutoWeb =
       effectiveAuthMode !== 'coding' && detectAutoWebResearch(parsed.data.content);
     const authAgentActive =
       effectiveAuthMode === 'coding'
-        ? parsed.data.agentEnabled !== false
-        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || authAutoWeb);
+        ? parsed.data.agentEnabled !== false || hasActiveMcp
+        : Boolean(
+            parsed.data.agentEnabled ||
+              parsed.data.webSearchEnabled ||
+              authAutoWeb ||
+              hasActiveMcp
+          );
     const authWebTools = Boolean(
       parsed.data.webSearchEnabled || parsed.data.agentEnabled || authAutoWeb || effectiveAuthMode === 'coding'
     );
 
     const cachedReply =
-      !brain.instantReply && brain.cacheEligible && !authWebTools
+      !brain.instantReply && brain.cacheEligible && !authWebTools && !hasActiveMcp
         ? getSmartBrainCachedReply({
             modelId: effectiveModel.id,
             mode: effectiveAuthMode,
@@ -1941,7 +2002,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       .filter((m) => m.role === 'assistant')
       .map((m) => m.content);
 
-    if (brain.instantReply && !authAgentActive) {
+    if (brain.instantReply && !authAgentActive && !hasActiveMcp) {
       servedZeroApiCost = true;
       smartBrainLogReason = 'instant-greeting';
       sendEvent('chunk', { text: brain.instantReply });
@@ -1983,6 +2044,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         systemInstruction,
         maxOutputTokens: brain.maxOutputTokens,
         enableWebTools: authWebTools,
+        mcpTools: activeMcpTools,
+        maxMcpToolCalls: mcpGlobalCfg.maxToolCallsPerTurn,
         signal: abortController.signal,
         onAgentStage: (ev) => sendEvent('agent', ev),
         onAgentStep: (ev) => sendEvent('agent_step', ev),
@@ -1990,8 +2053,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         onChunk: (delta) => sendEvent('chunk', { text: delta }),
       });
       result = trioRes;
-      smartBrainLogReason = 'coding-agent-trio';
-    } else if (effectiveAuthMode === 'writing') {
+      smartBrainLogReason = hasActiveMcp ? 'coding-agent-trio-mcp' : 'coding-agent-trio';
+    } else if (effectiveAuthMode === 'writing' && !hasActiveMcp) {
       const writingRes = await runWritingAgentPipeline({
         model: effectiveModel,
         baseUrl: String(effectiveModelRow.base_url),
@@ -2032,6 +2095,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
           Math.max(4096, brain.maxOutputTokens)
         ),
         enableWebTools: authWebTools,
+        mcpTools: activeMcpTools,
+        maxMcpToolCalls: mcpGlobalCfg.maxToolCallsPerTurn,
         signal: abortController.signal,
         onAgentStep: (ev) => sendEvent('agent_step', ev),
         onWorkspaceSync: (ws) => sendEvent('workspace', ws),
@@ -2041,7 +2106,13 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         ...agentRes,
         agentSteps: agentRes.steps,
       };
-      smartBrainLogReason = effectiveAuthMode === 'coding' ? 'coding-agentic-loop' : 'agentic-tools';
+      smartBrainLogReason = hasActiveMcp
+        ? effectiveAuthMode === 'coding'
+          ? 'coding-agentic-mcp'
+          : 'agentic-mcp-tools'
+        : effectiveAuthMode === 'coding'
+        ? 'coding-agentic-loop'
+        : 'agentic-tools';
     } else {
       const singleMaxOutput =
         effectiveAuthMode === 'coding'
@@ -3719,4 +3790,890 @@ workspaceRouter.post('/preview/session', previewBuildRateLimiter, async (req, re
     });
   }
 });
+
+// ============================================================================
+// User MCP (Model Context Protocol) Connector Endpoints
+// ============================================================================
+
+const mcpManageRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 25,
+  keyPrefix: 'mcp-manage',
+});
+
+const userCreateMcpServerSchema = z.object({
+  name: z.string().trim().min(2, 'Server name must be at least 2 characters.').max(80),
+  description: z.string().trim().max(240).optional().default(''),
+  endpointUrl: z.string().trim().min(8).max(500),
+  authHeaderName: z.string().trim().max(80).nullable().optional(),
+  authHeaderValue: z.string().trim().max(1000).nullable().optional(),
+});
+
+const userUpdateMcpServerSchema = z.object({
+  name: z.string().trim().min(2).max(80).optional(),
+  description: z.string().trim().max(240).optional(),
+  endpointUrl: z.string().trim().min(8).max(500).optional(),
+  authHeaderName: z.string().trim().max(80).nullable().optional(),
+  authHeaderValue: z.string().trim().max(1000).nullable().optional(),
+  clearAuthHeader: z.boolean().optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+function resolveUserPlanSlug(userId: string): string {
+  const row = db
+    .prepare(
+      `SELECT p.slug
+       FROM users u
+       LEFT JOIN subscription_plans p ON p.id = u.plan_id
+       WHERE u.id = ?`
+    )
+    .get(userId) as { slug?: string } | undefined;
+  return String(row?.slug || 'free').trim().toLowerCase();
+}
+
+workspaceRouter.get('/mcp/servers', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const isAdmin = req.authUser?.role === 'admin';
+  const planSlug = resolveUserPlanSlug(userId);
+  const cfg = getMcpGlobalConfig();
+
+  const planAllowed = isPlanAllowedForMcp(planSlug, cfg.allowedPlanSlugs, isAdmin);
+  const enabled = cfg.enabled || isAdmin;
+  const servers =
+    enabled && planAllowed
+      ? listAccessibleMcpServersForUser(userId, planSlug, isAdmin)
+      : [];
+
+  res.json({
+    enabled,
+    planAllowed,
+    allowCustomUserServers: (cfg.allowCustomUserServers || isAdmin) && enabled && planAllowed,
+    maxCustomServersPerUser: cfg.maxCustomServersPerUser,
+    planSlug,
+    servers,
+  });
+});
+
+workspaceRouter.post('/mcp/servers', requireAuth, mcpManageRateLimit, async (req, res) => {
+  const userId = req.authUser!.id;
+  const isAdmin = req.authUser?.role === 'admin';
+  const planSlug = resolveUserPlanSlug(userId);
+  const cfg = getMcpGlobalConfig();
+
+  if (!cfg.enabled && !isAdmin) {
+    res.status(403).json({ error: 'MCP connectors are currently disabled by the administrator.' });
+    return;
+  }
+  if (!isPlanAllowedForMcp(planSlug, cfg.allowedPlanSlugs, isAdmin)) {
+    res.status(403).json({ error: 'Upgrade your plan to unlock MCP connectors.' });
+    return;
+  }
+  if (!cfg.allowCustomUserServers && !isAdmin) {
+    res.status(403).json({ error: 'Custom user MCP servers are disabled by the administrator.' });
+    return;
+  }
+
+  const parsed = userCreateMcpServerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid MCP server details.' });
+    return;
+  }
+
+  const ownCount = (
+    db
+      .prepare(`SELECT COUNT(*) as c FROM mcp_servers WHERE scope = 'user' AND owner_user_id = ?`)
+      .get(userId) as { c: number }
+  ).c;
+  if (!isAdmin && ownCount >= cfg.maxCustomServersPerUser) {
+    res.status(400).json({
+      error: `You can add up to ${cfg.maxCustomServersPerUser} custom MCP servers. Delete one before adding another.`,
+    });
+    return;
+  }
+
+  const urlCheck = await validateMcpEndpointUrl(parsed.data.endpointUrl);
+  if (!urlCheck.ok) {
+    res.status(400).json({ error: urlCheck.error || 'Invalid MCP endpoint URL.' });
+    return;
+  }
+
+  const rawToken = parsed.data.authHeaderValue?.trim() || '';
+  const headerName = rawToken ? parsed.data.authHeaderName?.trim() || 'Authorization' : null;
+  const headerEncrypted = rawToken ? encryptMcpSecret(rawToken) : null;
+
+  const discovery = await discoverRemoteMcpTools({
+    endpointUrl: urlCheck.url,
+    authHeaderName: headerName || undefined,
+    authHeaderValue: rawToken || undefined,
+  });
+
+  const discoveredTools = discovery.ok ? discovery.tools : [];
+  const discoveryError = discovery.ok ? null : discovery.error;
+
+  const now = new Date().toISOString();
+  const id = 'mcp-usr-' + crypto.randomUUID().slice(0, 12);
+  db.prepare(`
+    INSERT INTO mcp_servers (
+      id, scope, owner_user_id, name, description, connector_type, endpoint_url,
+      auth_header_name, auth_header_encrypted, is_enabled, is_verified,
+      allowed_plan_slugs_json, discovered_tools_json, last_tested_at, last_status, last_error,
+      created_at, updated_at
+    ) VALUES (?, 'user', ?, ?, ?, 'remote_http', ?, ?, ?, 1, 0, '[]', ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    userId,
+    parsed.data.name,
+    parsed.data.description,
+    urlCheck.url,
+    headerName,
+    headerEncrypted,
+    JSON.stringify(discoveredTools),
+    now,
+    discovery.ok ? 'connected' : 'error',
+    discoveryError,
+    now,
+    now
+  );
+
+  const createdRow = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id) as Record<string, unknown>;
+  res.status(201).json({
+    ok: true,
+    server: mapMcpServerRow(createdRow),
+    discoveryOk: discovery.ok,
+    discoveryError,
+  });
+});
+
+workspaceRouter.patch('/mcp/servers/:id', requireAuth, mcpManageRateLimit, async (req, res) => {
+  const userId = req.authUser!.id;
+  const existing = db
+    .prepare(`SELECT * FROM mcp_servers WHERE id = ? AND scope = 'user' AND owner_user_id = ?`)
+    .get(req.params.id, userId) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'Custom MCP server not found.' });
+    return;
+  }
+
+  const parsed = userUpdateMcpServerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload.' });
+    return;
+  }
+
+  let nextEndpoint = String(existing.endpoint_url || '');
+  if (typeof parsed.data.endpointUrl === 'string') {
+    const urlCheck = await validateMcpEndpointUrl(parsed.data.endpointUrl);
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.error || 'Invalid MCP endpoint URL.' });
+      return;
+    }
+    nextEndpoint = urlCheck.url;
+  }
+
+  let nextAuthName = existing.auth_header_name ? String(existing.auth_header_name) : null;
+  let nextAuthEncrypted = existing.auth_header_encrypted ? String(existing.auth_header_encrypted) : null;
+
+  if (parsed.data.clearAuthHeader) {
+    nextAuthName = null;
+    nextAuthEncrypted = null;
+  } else if (typeof parsed.data.authHeaderValue === 'string' && parsed.data.authHeaderValue.trim()) {
+    nextAuthName = parsed.data.authHeaderName?.trim() || nextAuthName || 'Authorization';
+    nextAuthEncrypted = encryptMcpSecret(parsed.data.authHeaderValue.trim());
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE mcp_servers
+    SET name = ?,
+        description = ?,
+        endpoint_url = ?,
+        auth_header_name = ?,
+        auth_header_encrypted = ?,
+        is_enabled = ?,
+        updated_at = ?
+    WHERE id = ? AND owner_user_id = ?
+  `).run(
+    parsed.data.name ?? String(existing.name),
+    parsed.data.description ?? String(existing.description || ''),
+    nextEndpoint,
+    nextAuthName,
+    nextAuthEncrypted,
+    parsed.data.isEnabled !== undefined ? (parsed.data.isEnabled ? 1 : 0) : Number(existing.is_enabled),
+    now,
+    existing.id,
+    userId
+  );
+
+  const updatedRow = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(existing.id) as Record<string, unknown>;
+  res.json({ ok: true, server: mapMcpServerRow(updatedRow) });
+});
+
+workspaceRouter.post('/mcp/servers/:id/test', requireAuth, mcpManageRateLimit, async (req, res) => {
+  const userId = req.authUser!.id;
+  const isAdmin = req.authUser?.role === 'admin';
+  const planSlug = resolveUserPlanSlug(userId);
+  const cfg = getMcpGlobalConfig();
+
+  if ((!cfg.enabled && !isAdmin) || !isPlanAllowedForMcp(planSlug, cfg.allowedPlanSlugs, isAdmin)) {
+    res.status(403).json({ error: 'MCP connectors are not available on your current plan.' });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT * FROM mcp_servers WHERE id = ?')
+    .get(req.params.id) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'MCP server not found.' });
+    return;
+  }
+
+  const isOwn = existing.scope === 'user' && String(existing.owner_user_id || '') === userId;
+  const isGlobal = existing.scope === 'global' && Boolean(existing.is_enabled);
+  if (!isOwn && !isGlobal) {
+    res.status(404).json({ error: 'MCP server not found.' });
+    return;
+  }
+
+  const mapped = mapMcpServerRow(existing);
+  if (isGlobal && !isPlanAllowedForMcp(planSlug, mapped.allowedPlanSlugs, isAdmin)) {
+    res.status(403).json({ error: 'Upgrade your plan to use this MCP connector.' });
+    return;
+  }
+
+  const decryptedToken =
+    typeof existing.auth_header_encrypted === 'string' && existing.auth_header_encrypted.trim()
+      ? decryptMcpSecret(existing.auth_header_encrypted)
+      : '';
+
+  const testRes = await testMcpServerConnection({
+    id: mapped.id,
+    slug: mapped.slug,
+    name: mapped.name,
+    description: mapped.description,
+    connectorType: mapped.connectorType,
+    endpointUrl: mapped.endpointUrl,
+    authHeaderName: mapped.authHeaderName || 'Authorization',
+    authHeaderValue: decryptedToken,
+    discoveredTools: mapped.discoveredTools,
+  });
+
+  if (isOwn || isAdmin) {
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE mcp_servers
+      SET discovered_tools_json = ?,
+          last_tested_at = ?,
+          last_status = ?,
+          last_error = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      JSON.stringify(testRes.tools),
+      now,
+      testRes.ok ? 'connected' : 'error',
+      testRes.ok ? null : testRes.error || 'Connection test failed.',
+      now,
+      existing.id
+    );
+  }
+
+  const freshRow = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(existing.id) as Record<string, unknown>;
+  res.json({
+    ok: testRes.ok,
+    detail: testRes.ok
+      ? `Connected (${testRes.tools.length} tools ready)`
+      : testRes.error || 'Connection test failed.',
+    error: testRes.error || null,
+    server: mapMcpServerRow(freshRow),
+  });
+});
+
+workspaceRouter.delete('/mcp/servers/:id', requireAuth, mcpManageRateLimit, (req, res) => {
+  const userId = req.authUser!.id;
+  const info = db
+    .prepare(`DELETE FROM mcp_servers WHERE id = ? AND scope = 'user' AND owner_user_id = ?`)
+    .run(req.params.id, userId);
+
+  if (info.changes === 0) {
+    res.status(404).json({ error: 'Custom MCP server not found.' });
+    return;
+  }
+
+  res.json({ ok: true });
+});
+
+const startMcpOAuthSchema = z.object({
+  presetId: z.string().trim().max(80).optional(),
+  name: z.string().trim().min(2).max(80),
+  description: z.string().trim().max(240).optional().default(''),
+  endpointUrl: z.string().trim().min(8).max(500),
+});
+
+function upsertUserConnectedMcpServer(params: {
+  userId: string;
+  name: string;
+  description: string;
+  endpointUrl: string;
+  authHeaderName: string | null;
+  authHeaderEncrypted: string | null;
+  discoveredTools: Array<{ name: string; description: string }>;
+  discoveryOk: boolean;
+  discoveryError: string | null;
+}): Record<string, unknown> {
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare(
+      `SELECT id FROM mcp_servers
+       WHERE scope = 'user' AND owner_user_id = ?
+         AND (LOWER(endpoint_url) = LOWER(?) OR LOWER(name) = LOWER(?))
+       LIMIT 1`
+    )
+    .get(params.userId, params.endpointUrl, params.name) as { id: string } | undefined;
+
+  if (existing) {
+    db.prepare(`
+      UPDATE mcp_servers
+      SET name = ?,
+          description = ?,
+          endpoint_url = ?,
+          auth_header_name = ?,
+          auth_header_encrypted = ?,
+          is_enabled = 1,
+          discovered_tools_json = ?,
+          last_tested_at = ?,
+          last_status = ?,
+          last_error = ?,
+          updated_at = ?
+      WHERE id = ? AND owner_user_id = ?
+    `).run(
+      params.name,
+      params.description,
+      params.endpointUrl,
+      params.authHeaderName,
+      params.authHeaderEncrypted,
+      JSON.stringify(params.discoveredTools),
+      now,
+      params.discoveryOk ? 'connected' : 'error',
+      params.discoveryError,
+      now,
+      existing.id,
+      params.userId
+    );
+    return db
+      .prepare('SELECT * FROM mcp_servers WHERE id = ?')
+      .get(existing.id) as Record<string, unknown>;
+  }
+
+  const id = 'mcp-usr-' + crypto.randomUUID().slice(0, 12);
+  db.prepare(`
+    INSERT INTO mcp_servers (
+      id, scope, owner_user_id, name, description, connector_type, endpoint_url,
+      auth_header_name, auth_header_encrypted, is_enabled, is_verified,
+      allowed_plan_slugs_json, discovered_tools_json, last_tested_at, last_status, last_error,
+      created_at, updated_at
+    ) VALUES (?, 'user', ?, ?, ?, 'remote_http', ?, ?, ?, 1, 0, '[]', ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    params.userId,
+    params.name,
+    params.description,
+    params.endpointUrl,
+    params.authHeaderName,
+    params.authHeaderEncrypted,
+    JSON.stringify(params.discoveredTools),
+    now,
+    params.discoveryOk ? 'connected' : 'error',
+    params.discoveryError,
+    now,
+    now
+  );
+  return db
+    .prepare('SELECT * FROM mcp_servers WHERE id = ?')
+    .get(id) as Record<string, unknown>;
+}
+
+const MCP_OAUTH_STATE_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: MCP_OAUTH_CALLBACK_PATH,
+};
+
+workspaceRouter.post('/mcp/oauth/start', requireAuth, mcpManageRateLimit, async (req, res) => {
+  const userId = req.authUser!.id;
+  const isAdmin = req.authUser?.role === 'admin';
+  const planSlug = resolveUserPlanSlug(userId);
+  const cfg = getMcpGlobalConfig();
+
+  if (!cfg.enabled && !isAdmin) {
+    res.status(403).json({ error: 'MCP connectors are currently disabled by the administrator.' });
+    return;
+  }
+  if (!isPlanAllowedForMcp(planSlug, cfg.allowedPlanSlugs, isAdmin)) {
+    res.status(403).json({ error: 'Upgrade your plan to unlock MCP connectors.' });
+    return;
+  }
+  if (!cfg.allowCustomUserServers && !isAdmin) {
+    res.status(403).json({ error: 'Connecting external MCP servers is disabled by the administrator.' });
+    return;
+  }
+
+  const parsed = startMcpOAuthSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid connector details.' });
+    return;
+  }
+
+  const urlCheck = await validateMcpEndpointUrl(parsed.data.endpointUrl);
+  if (!urlCheck.ok) {
+    res.status(400).json({ error: urlCheck.error || 'Invalid HTTPS MCP endpoint URL.' });
+    return;
+  }
+
+  // Enforce per-user limit only when creating a brand-new connection
+  const alreadyExists = db
+    .prepare(
+      `SELECT id FROM mcp_servers
+       WHERE scope = 'user' AND owner_user_id = ?
+         AND (LOWER(endpoint_url) = LOWER(?) OR LOWER(name) = LOWER(?))
+       LIMIT 1`
+    )
+    .get(userId, urlCheck.url, parsed.data.name) as { id: string } | undefined;
+
+  if (!alreadyExists && !isAdmin) {
+    const ownCount = (
+      db
+        .prepare(`SELECT COUNT(*) as c FROM mcp_servers WHERE scope = 'user' AND owner_user_id = ?`)
+        .get(userId) as { c: number }
+    ).c;
+    if (ownCount >= cfg.maxCustomServersPerUser) {
+      res.status(400).json({
+        error: `You can connect up to ${cfg.maxCustomServersPerUser} external connectors. Disconnect one before adding another.`,
+      });
+      return;
+    }
+  }
+
+  const redirectUri = getMcpOAuthRedirectUri();
+
+  // 1) Fast path: public / no-sign-in MCP server (e.g., Cloudflare Docs)
+  const publicProbe = await discoverRemoteMcpTools({ endpointUrl: urlCheck.url });
+  if (publicProbe.ok && publicProbe.tools.length > 0) {
+    const savedRow = upsertUserConnectedMcpServer({
+      userId,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      endpointUrl: urlCheck.url,
+      authHeaderName: null,
+      authHeaderEncrypted: null,
+      discoveredTools: publicProbe.tools,
+      discoveryOk: true,
+      discoveryError: null,
+    });
+    res.json({
+      mode: 'connected',
+      server: mapMcpServerRow(savedRow),
+      redirectUri,
+    });
+    return;
+  }
+
+  // 2) MCP OAuth 2.1 Auto-Discovery (RFC 9728 + RFC 8414) + Dynamic Client Registration (RFC 7591)
+  const metaRes = await discoverMcpOAuthMetadata(urlCheck.url);
+  if (!metaRes.ok) {
+    res.json({
+      mode: 'manual_required',
+      reason: metaRes.reason,
+      redirectUri,
+    });
+    return;
+  }
+
+  const clientRes = await resolveMcpOAuthClient({
+    presetId: parsed.data.presetId,
+    registrationEndpoint: metaRes.metadata.registrationEndpoint,
+    redirectUri,
+  });
+
+  if (!clientRes.ok) {
+    res.json({
+      mode: 'manual_required',
+      reason: clientRes.reason,
+      redirectUri,
+    });
+    return;
+  }
+
+  const { codeVerifier, codeChallenge } = generatePkcePair();
+  const { state, nonce } = createMcpOAuthState({
+    userId,
+    name: parsed.data.name,
+    description: parsed.data.description,
+    endpointUrl: urlCheck.url,
+    tokenEndpoint: metaRes.metadata.tokenEndpoint,
+    clientId: clientRes.clientId,
+    clientSecret: clientRes.clientSecret,
+    codeVerifier,
+    redirectUri,
+    resource: metaRes.metadata.resource,
+  });
+
+  // Unpartitioned SameSite=None Secure HttpOnly cookie so top-level OAuth popup shares jar with iframe
+  res.cookie(MCP_OAUTH_STATE_COOKIE_NAME, nonce, {
+    ...MCP_OAUTH_STATE_COOKIE_BASE,
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const authParams = new URLSearchParams({
+    response_type: 'code',
+    client_id: clientRes.clientId,
+    redirect_uri: redirectUri,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+    state,
+  });
+  if (metaRes.metadata.scopesSupported && metaRes.metadata.scopesSupported.length > 0) {
+    authParams.set('scope', metaRes.metadata.scopesSupported.slice(0, 12).join(' '));
+  }
+  if (metaRes.metadata.resource) {
+    authParams.set('resource', metaRes.metadata.resource);
+  }
+
+  const sep = metaRes.metadata.authorizationEndpoint.includes('?') ? '&' : '?';
+  const authorizeUrl = `${metaRes.metadata.authorizationEndpoint}${sep}${authParams.toString()}`;
+
+  res.json({
+    mode: 'oauth',
+    authorizeUrl,
+    redirectUri,
+  });
+});
+
+export async function handleMcpOAuthCallback(req: Request, res: Response): Promise<void> {
+  const oauthError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const oauthErrorDesc =
+    typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const stateNonce = cookies[MCP_OAUTH_STATE_COOKIE_NAME];
+
+  res.clearCookie(MCP_OAUTH_STATE_COOKIE_NAME, MCP_OAUTH_STATE_COOKIE_BASE);
+
+  if (oauthError) {
+    res
+      .status(400)
+      .type('html')
+      .send(
+        renderMcpOAuthCallbackHtml({
+          success: false,
+          errorMessage: oauthErrorDesc || oauthError,
+        })
+      );
+    return;
+  }
+
+  const pending = consumeMcpOAuthState(state, stateNonce);
+  if (!code || !pending) {
+    res
+      .status(400)
+      .type('html')
+      .send(
+        renderMcpOAuthCallbackHtml({
+          success: false,
+          errorMessage: 'Authorization session expired or invalid state. Please click Connect again.',
+        })
+      );
+    return;
+  }
+
+  try {
+    const tokenRes = await exchangeMcpOAuthCode({
+      tokenEndpoint: pending.tokenEndpoint,
+      code,
+      redirectUri: pending.redirectUri,
+      clientId: pending.clientId,
+      clientSecret: pending.clientSecret,
+      codeVerifier: pending.codeVerifier,
+      resource: pending.resource,
+    });
+
+    if (!tokenRes.ok) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderMcpOAuthCallbackHtml({
+            success: false,
+            errorMessage: tokenRes.error,
+          })
+        );
+      return;
+    }
+
+    const bearerValue = `Bearer ${tokenRes.accessToken}`;
+    const encrypted = encryptMcpSecret(bearerValue);
+
+    const discovery = await discoverRemoteMcpTools({
+      endpointUrl: pending.endpointUrl,
+      authHeaderName: 'Authorization',
+      authHeaderValue: bearerValue,
+    });
+
+    const savedRow = upsertUserConnectedMcpServer({
+      userId: pending.userId,
+      name: pending.name,
+      description: pending.description,
+      endpointUrl: pending.endpointUrl,
+      authHeaderName: 'Authorization',
+      authHeaderEncrypted: encrypted,
+      discoveredTools: discovery.ok ? discovery.tools : [],
+      discoveryOk: discovery.ok,
+      discoveryError: discovery.ok ? null : discovery.error,
+    });
+
+    const mapped = mapMcpServerRow(savedRow);
+    res
+      .status(200)
+      .type('html')
+      .send(
+        renderMcpOAuthCallbackHtml({
+          success: true,
+          serverId: mapped.id,
+          serverName: mapped.name,
+          toolCount: mapped.discoveredTools.length,
+        })
+      );
+  } catch (err) {
+    console.error('[MCP OAuth] callback error:', err);
+    // Avoid 502/503/504 which AI Studio's proxy intercepts
+    res
+      .status(500)
+      .type('html')
+      .send(
+        renderMcpOAuthCallbackHtml({
+          success: false,
+          errorMessage: 'Unexpected error completing connector authorization.',
+        })
+      );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AI Motion Video Studio (Claude Storyboard -> Revision -> Canvas Motion Code)
+// ---------------------------------------------------------------------------
+const motionVisualStyleSchema = z.enum([
+  'Kinetic Typography',
+  'Tech Explainer',
+  'Infographic',
+  'Dark Neon',
+]);
+const motionAspectRatioSchema = z.enum(['16:9', '9:16', '1:1']);
+const motionDurationSchema = z.union([
+  z.literal(15),
+  z.literal(30),
+  z.literal(45),
+  z.literal(60),
+]);
+const hexColorSchema = z.string().regex(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+
+const motionStoryboardSceneSchema = z.object({
+  id: z.string().min(1).max(40),
+  sceneNumber: z.number().int().min(1).max(12),
+  durationSec: z.number().min(1).max(30),
+  title: z.string().min(1).max(140),
+  subtitle: z.string().max(280),
+  visualAnimation: z.string().max(360),
+  accentColor: hexColorSchema,
+  layoutStyle: z.enum([
+    'hero-kinetic',
+    'split-stat',
+    'timeline-flow',
+    'feature-grid',
+    'callout-finale',
+  ]),
+  metricHighlight: z.string().max(32).optional(),
+});
+
+const motionStoryboardPayloadSchema = z.object({
+  videoTitle: z.string().min(1).max(120),
+  conceptSummary: z.string().max(320),
+  visualStyle: motionVisualStyleSchema,
+  aspectRatio: motionAspectRatioSchema,
+  totalDurationSec: motionDurationSchema,
+  colorTheme: z.object({
+    themeName: z.string().min(1).max(60),
+    background: hexColorSchema,
+    surface: hexColorSchema,
+    primary: hexColorSchema,
+    accent: hexColorSchema,
+    text: hexColorSchema,
+    mutedText: hexColorSchema,
+  }),
+  scenes: z.array(motionStoryboardSceneSchema).min(1).max(12),
+});
+
+const generateMotionStoryboardBodySchema = z.object({
+  topic: z.string().trim().min(4, 'Please enter a video topic or brief (at least 4 characters).').max(2500),
+  visualStyle: motionVisualStyleSchema,
+  aspectRatio: motionAspectRatioSchema,
+  durationSec: motionDurationSchema,
+});
+
+const reviseMotionStoryboardBodySchema = z.object({
+  storyboard: motionStoryboardPayloadSchema,
+  revisionPrompt: z.string().trim().min(3, 'Please describe the changes you want Claude to make.').max(1200),
+});
+
+const renderMotionCodeBodySchema = z.object({
+  storyboard: motionStoryboardPayloadSchema,
+});
+
+function checkMotionVideoAccess(
+  req: Request,
+  res: Response,
+  requestedDurationSec?: number
+): boolean {
+  const cfg = getMotionVideoConfig();
+  const isAdmin = req.authUser?.role === 'admin';
+  if (!cfg.enabled && !isAdmin) {
+    res.status(403).json({ error: 'AI Motion Video Studio is currently disabled by the administrator.' });
+    return false;
+  }
+  if (!isAdmin && cfg.allowedPlanSlugs.length > 0) {
+    const planSlug = resolveUserPlanSlug(req.authUser!.id).toLowerCase();
+    if (!cfg.allowedPlanSlugs.includes(planSlug)) {
+      res.status(403).json({
+        error: 'Upgrade your subscription plan to use AI Motion Video Studio.',
+      });
+      return false;
+    }
+  }
+  if (!isAdmin && typeof requestedDurationSec === 'number' && requestedDurationSec > cfg.maxDurationSec) {
+    res.status(400).json({
+      error: `Maximum allowed motion video duration is ${cfg.maxDurationSec}s.`,
+    });
+    return false;
+  }
+  return true;
+}
+
+workspaceRouter.get('/motion-video/config', requireAuth, (req, res) => {
+  const cfg = getMotionVideoConfig();
+  const isAdmin = req.authUser?.role === 'admin';
+  let storyboardModelName = 'Auto (Claude)';
+  let renderCodeModelName = 'Auto (Claude)';
+  try {
+    storyboardModelName = resolveClaudeMotionModel('storyboard').displayName;
+  } catch {
+    // Keep default label
+  }
+  try {
+    renderCodeModelName = resolveClaudeMotionModel('renderCode').displayName;
+  } catch {
+    // Keep default label
+  }
+  res.json({
+    enabled: isAdmin ? true : cfg.enabled,
+    maxDurationSec: isAdmin ? 60 : cfg.maxDurationSec,
+    storyboardModelName,
+    renderCodeModelName,
+  });
+});
+
+workspaceRouter.post('/motion-video/storyboard', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const parsed = generateMotionStoryboardBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid storyboard parameters.' });
+    return;
+  }
+  if (!checkMotionVideoAccess(req, res, parsed.data.durationSec)) return;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60_000);
+  req.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const result = await generateMotionStoryboard({
+      topic: parsed.data.topic,
+      visualStyle: parsed.data.visualStyle,
+      aspectRatio: parsed.data.aspectRatio,
+      durationSec: parsed.data.durationSec,
+      signal: controller.signal,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to generate motion storyboard.';
+    res.status(500).json({ error: parseFriendlyProviderError(msg, 'chat') });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+workspaceRouter.post('/motion-video/revise', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const parsed = reviseMotionStoryboardBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid revision request.' });
+    return;
+  }
+  if (!checkMotionVideoAccess(req, res, parsed.data.storyboard.totalDurationSec)) return;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60_000);
+  req.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const result = await reviseMotionStoryboard({
+      currentStoryboard: parsed.data.storyboard,
+      revisionPrompt: parsed.data.revisionPrompt,
+      signal: controller.signal,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to revise storyboard.';
+    res.status(500).json({ error: parseFriendlyProviderError(msg, 'chat') });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+workspaceRouter.post('/motion-video/render-code', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const parsed = renderMotionCodeBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid approved storyboard.' });
+    return;
+  }
+  if (!checkMotionVideoAccess(req, res, parsed.data.storyboard.totalDurationSec)) return;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 75_000);
+  req.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    const result = await generateMotionCanvasCode({
+      storyboard: parsed.data.storyboard,
+      signal: controller.signal,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to generate motion animation code.';
+    res.status(500).json({ error: parseFriendlyProviderError(msg, 'chat') });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+
+
 

@@ -9,6 +9,8 @@ import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { AdminModelsCatalog } from './AdminModelsCatalog';
 import { AdminModelHub } from './AdminModelHub';
 import { AdminTrioAgentPanel } from './AdminTrioAgentPanel';
+import { AdminMcpPanel } from './AdminMcpPanel';
+import { AdminMotionVideoPanel } from './AdminMotionVideoPanel';
 import { AdminLiveModelPicker, type LiveModelSuggestionItem } from './AdminLiveModelPicker';
 import {
   CREDITS_PER_USD,
@@ -50,6 +52,7 @@ import {
   CreditCard,
   DollarSign,
   Download,
+  Film,
   History,
   KeyRound,
   Layers,
@@ -59,6 +62,7 @@ import {
   Moon,
   Pencil,
   Percent,
+  Plug,
   PlugZap,
   Plus,
   RefreshCw,
@@ -170,6 +174,8 @@ type AdminTab =
   | 'model-hub'
   | 'models'
   | 'trio-agent'
+  | 'motion-video'
+  | 'mcp'
   | 'plans'
   | 'payment-gateways'
   | 'financials'
@@ -1215,6 +1221,8 @@ export function AdminDashboard({
     { id: 'model-hub', group: 'AI Router', label: 'API & Model Hub', icon: PlugZap },
     { id: 'models', group: 'AI Router', label: 'AI Models & Pricing', icon: Cpu },
     { id: 'trio-agent', group: 'AI Router', label: 'Trio Agent', icon: Workflow },
+    { id: 'motion-video', group: 'AI Router', label: 'Motion Video', icon: Film },
+    { id: 'mcp', group: 'AI Router', label: 'MCP Connectors', icon: Plug },
     { id: 'plans', group: 'Subscriptions', label: 'Subscription Plans', icon: Layers },
     { id: 'payment-gateways', group: 'Financials', label: 'Payment Gateway', icon: CreditCard },
     { id: 'financials', group: 'Financials', label: 'Payments & Revenue', icon: DollarSign },
@@ -2250,6 +2258,24 @@ export function AdminDashboard({
             {/* TRIO AGENT CONTROL TAB */}
             {tab === 'trio-agent' && (
               <AdminTrioAgentPanel
+                onSaved={(msg) => {
+                  flashNotice(msg);
+                }}
+              />
+            )}
+
+            {/* AI MOTION VIDEO STUDIO CONTROL TAB */}
+            {tab === 'motion-video' && (
+              <AdminMotionVideoPanel
+                onSaved={(msg) => {
+                  flashNotice(msg);
+                }}
+              />
+            )}
+
+            {/* MCP CONNECTORS CONTROL TAB */}
+            {tab === 'mcp' && (
+              <AdminMcpPanel
                 onSaved={(msg) => {
                   flashNotice(msg);
                 }}

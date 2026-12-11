@@ -6,6 +6,10 @@ import type {
   AutomatedGatewayConfig,
   ManualAccountType,
   ManualPaymentConfig,
+  McpConnectorType,
+  McpGlobalConfig,
+  McpServerRecord,
+  McpToolSummary,
   PromoCampaignConfig,
 } from '../shared/types';
 import {
@@ -24,11 +28,21 @@ import {
 } from '../shared/providerFamilies';
 import { parseSmartBrainRoutingMode } from '../shared/smartBrain';
 import {
+  normalizeMotionVideoConfig,
+  type MotionVideoAdminConfig,
+} from '../shared/motionVideo';
+import {
   normalizeTrioAgentConfig,
   type TrioAgentConfig,
 } from '../shared/agentPipeline';
 import { DEFAULT_PLAN_QUOTAS, getPlanTotalDailyChat } from '../shared/quotaPolicy';
 import { isProviderEnvConfigured } from './aiRouter';
+import {
+  decryptMcpSecret,
+  getBuiltinToolsForConnector,
+  sanitizeMcpSlug,
+  type DecryptedMcpServer,
+} from './mcpClient';
 
 const dbPath = path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/zelora.db');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -315,6 +329,29 @@ export function initDatabase(): void {
       cached_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_smart_brain_cache_time ON smart_brain_cache(cached_at DESC);
+
+    CREATE TABLE IF NOT EXISTS mcp_servers (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL CHECK(scope IN ('global', 'user')),
+      owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      connector_type TEXT NOT NULL CHECK(connector_type IN ('builtin_web', 'builtin_context7', 'builtin_github', 'remote_http')),
+      endpoint_url TEXT NOT NULL DEFAULT '',
+      auth_header_name TEXT,
+      auth_header_encrypted TEXT,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      is_verified INTEGER NOT NULL DEFAULT 0,
+      allowed_plan_slugs_json TEXT NOT NULL DEFAULT '[]',
+      discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+      last_tested_at TEXT,
+      last_status TEXT NOT NULL DEFAULT 'untested',
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mcp_servers_scope ON mcp_servers(scope, is_enabled);
+    CREATE INDEX IF NOT EXISTS idx_mcp_servers_owner ON mcp_servers(owner_user_id);
   `);
 
   // Safe migrations for pre-existing databases
@@ -2759,6 +2796,52 @@ function seedInitialCatalog(): void {
     db.prepare("DELETE FROM users WHERE id LIKE 'usr-seed-%'").run();
   });
   cleanupDemoTx();
+
+  // 6. Idempotently seed built-in official MCP connectors
+  const insertBuiltinMcp = db.prepare(`
+    INSERT OR IGNORE INTO mcp_servers (
+      id, scope, owner_user_id, name, description, connector_type, endpoint_url,
+      auth_header_name, auth_header_encrypted, is_enabled, is_verified,
+      allowed_plan_slugs_json, discovered_tools_json, last_tested_at, last_status, last_error,
+      created_at, updated_at
+    ) VALUES (?, 'global', NULL, ?, ?, ?, ?, NULL, NULL, 1, 1, '[]', ?, ?, 'ready', NULL, ?, ?)
+  `);
+  const seedBuiltinMcpTx = db.transaction(() => {
+    insertBuiltinMcp.run(
+      'mcp-builtin-web',
+      'Web Search & Fetch',
+      'Search the live web and read public documentation or articles in real time.',
+      'builtin_web',
+      '',
+      JSON.stringify(getBuiltinToolsForConnector('builtin_web')),
+      now,
+      now,
+      now
+    );
+    insertBuiltinMcp.run(
+      'mcp-builtin-context7',
+      'Context7 Live Docs',
+      'Fetch up-to-date framework & library documentation (Next.js, React, Supabase, Tailwind, Prisma, etc.).',
+      'builtin_context7',
+      'https://mcp.context7.com/mcp',
+      JSON.stringify(getBuiltinToolsForConnector('builtin_context7')),
+      now,
+      now,
+      now
+    );
+    insertBuiltinMcp.run(
+      'mcp-builtin-github',
+      'GitHub Code Explorer',
+      'Search public GitHub repositories, inspect directory trees, read files, and check issues.',
+      'builtin_github',
+      'https://api.github.com',
+      JSON.stringify(getBuiltinToolsForConnector('builtin_github')),
+      now,
+      now,
+      now
+    );
+  });
+  seedBuiltinMcpTx();
 }
 
 export function getSystemSettings(): Record<string, string> {
@@ -2893,6 +2976,25 @@ export function saveTrioAgentConfig(config: TrioAgentConfig): TrioAgentConfig {
   db.prepare(
     'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
   ).run('trioAgentConfigJson', JSON.stringify(normalized), nowIso);
+  try {
+    db.pragma('wal_checkpoint(PASSIVE)');
+  } catch {
+    // Ignore checkpoint errors if WAL mode is not active
+  }
+  return normalized;
+}
+
+export function getMotionVideoConfig(): MotionVideoAdminConfig {
+  const raw = getSystemSettings();
+  return normalizeMotionVideoConfig(raw.motionVideoConfigJson);
+}
+
+export function saveMotionVideoConfig(config: MotionVideoAdminConfig): MotionVideoAdminConfig {
+  const normalized = normalizeMotionVideoConfig(config);
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  ).run('motionVideoConfigJson', JSON.stringify(normalized), nowIso);
   try {
     db.pragma('wal_checkpoint(PASSIVE)');
   } catch {
@@ -3099,3 +3201,222 @@ export function logAdminActivity(params: {
     new Date().toISOString()
   );
 }
+
+// ============================================================================
+// MCP (Model Context Protocol) Configuration & Server Store Helpers
+// ============================================================================
+
+export const DEFAULT_MCP_GLOBAL_CONFIG: McpGlobalConfig = {
+  enabled: true,
+  allowCustomUserServers: true,
+  allowedPlanSlugs: [], // Empty array = all active plans allowed
+  maxCustomServersPerUser: 5,
+  maxToolCallsPerTurn: 6,
+};
+
+function sanitizePlanSlugList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const slug = String(item || '').trim().toLowerCase();
+    if (slug && slug.length <= 64 && !seen.has(slug)) {
+      seen.add(slug);
+      out.push(slug);
+    }
+  }
+  return out;
+}
+
+export function normalizeMcpGlobalConfig(raw: unknown): McpGlobalConfig {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const maxCustom = Number(obj.maxCustomServersPerUser);
+  const maxCalls = Number(obj.maxToolCallsPerTurn);
+  return {
+    enabled: obj.enabled !== false,
+    allowCustomUserServers: obj.allowCustomUserServers !== false,
+    allowedPlanSlugs: sanitizePlanSlugList(obj.allowedPlanSlugs),
+    maxCustomServersPerUser: Number.isFinite(maxCustom)
+      ? Math.max(0, Math.min(25, Math.round(maxCustom)))
+      : DEFAULT_MCP_GLOBAL_CONFIG.maxCustomServersPerUser,
+    maxToolCallsPerTurn: Number.isFinite(maxCalls)
+      ? Math.max(1, Math.min(16, Math.round(maxCalls)))
+      : DEFAULT_MCP_GLOBAL_CONFIG.maxToolCallsPerTurn,
+  };
+}
+
+export function getMcpGlobalConfig(): McpGlobalConfig {
+  const raw = getSystemSettings();
+  if (!raw.mcpGlobalConfigJson) return { ...DEFAULT_MCP_GLOBAL_CONFIG };
+  try {
+    return normalizeMcpGlobalConfig(JSON.parse(raw.mcpGlobalConfigJson));
+  } catch {
+    return { ...DEFAULT_MCP_GLOBAL_CONFIG };
+  }
+}
+
+export function saveMcpGlobalConfig(cfg: Partial<McpGlobalConfig>): McpGlobalConfig {
+  const merged = normalizeMcpGlobalConfig({ ...getMcpGlobalConfig(), ...cfg });
+  const nowIso = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO system_settings (key, value, updated_at)
+    VALUES ('mcpGlobalConfigJson', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(JSON.stringify(merged), nowIso);
+  try {
+    db.pragma('wal_checkpoint(PASSIVE)');
+  } catch {
+    // Ignore WAL checkpoint error
+  }
+  return merged;
+}
+
+export function isPlanAllowedForMcp(
+  planSlug: string,
+  allowedPlanSlugs: string[],
+  isAdmin = false
+): boolean {
+  if (isAdmin) return true;
+  if (!allowedPlanSlugs || allowedPlanSlugs.length === 0) return true;
+  return allowedPlanSlugs.includes(planSlug.trim().toLowerCase());
+}
+
+function safeParseJsonArray<T>(raw: unknown): T[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function mapMcpServerRow(row: Record<string, unknown>): McpServerRecord {
+  const connectorType = String(row.connector_type || 'remote_http') as McpConnectorType;
+  const discoveredRaw = safeParseJsonArray<McpToolSummary>(row.discovered_tools_json);
+  const discoveredTools =
+    discoveredRaw.length > 0
+      ? discoveredRaw
+      : connectorType !== 'remote_http'
+      ? getBuiltinToolsForConnector(connectorType)
+      : [];
+
+  const rawStatus = String(row.last_status || 'untested');
+  const lastStatus: McpServerRecord['lastStatus'] =
+    rawStatus === 'connected' || rawStatus === 'ok'
+      ? 'connected'
+      : rawStatus === 'ready'
+      ? 'ready'
+      : rawStatus === 'error'
+      ? 'error'
+      : 'untested';
+
+  const name = String(row.name || 'MCP Server');
+
+  return {
+    id: String(row.id),
+    scope: row.scope === 'user' ? 'user' : 'global',
+    ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
+    slug: sanitizeMcpSlug(name),
+    name,
+    description: String(row.description || ''),
+    connectorType,
+    endpointUrl: String(row.endpoint_url || ''),
+    authHeaderName: row.auth_header_name ? String(row.auth_header_name) : 'Authorization',
+    hasAuthHeader: Boolean(row.auth_header_encrypted && String(row.auth_header_encrypted).trim()),
+    enabled: Boolean(row.is_enabled),
+    allowedPlanSlugs: sanitizePlanSlugList(safeParseJsonArray<string>(row.allowed_plan_slugs_json)),
+    discoveredTools,
+    lastTestedAt: row.last_tested_at ? String(row.last_tested_at) : null,
+    lastStatus,
+    lastError: row.last_error ? String(row.last_error) : null,
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
+}
+
+export function listAccessibleMcpServersForUser(
+  userId: string,
+  planSlug: string,
+  isAdmin = false
+): McpServerRecord[] {
+  const globalRows = db
+    .prepare(
+      `SELECT * FROM mcp_servers
+       WHERE scope = 'global' AND is_enabled = 1
+       ORDER BY is_verified DESC, created_at ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const userRows = db
+    .prepare(
+      `SELECT * FROM mcp_servers
+       WHERE scope = 'user' AND owner_user_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const accessibleGlobal = globalRows
+    .map(mapMcpServerRow)
+    .filter((srv) => isPlanAllowedForMcp(planSlug, srv.allowedPlanSlugs, isAdmin));
+
+  const ownServers = userRows.map(mapMcpServerRow);
+  return [...accessibleGlobal, ...ownServers];
+}
+
+export function loadDecryptedMcpServersByIds(params: {
+  userId: string;
+  planSlug: string;
+  isAdmin?: boolean;
+  serverIds: string[];
+}): DecryptedMcpServer[] {
+  const cfg = getMcpGlobalConfig();
+  if (!cfg.enabled && !params.isAdmin) return [];
+  if (!isPlanAllowedForMcp(params.planSlug, cfg.allowedPlanSlugs, Boolean(params.isAdmin))) {
+    return [];
+  }
+
+  const uniqueIds = Array.from(
+    new Set(params.serverIds.map((id) => String(id || '').trim()).filter(Boolean))
+  ).slice(0, 8);
+  if (uniqueIds.length === 0) return [];
+
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(`SELECT * FROM mcp_servers WHERE id IN (${placeholders})`)
+    .all(...uniqueIds) as Array<Record<string, unknown>>;
+
+  const result: DecryptedMcpServer[] = [];
+  for (const row of rows) {
+    if (!row.is_enabled) continue;
+    const isGlobal = row.scope === 'global';
+    const isOwn = row.scope === 'user' && String(row.owner_user_id || '') === params.userId;
+    if (!isGlobal && !isOwn) continue;
+    if (!isGlobal && !cfg.allowCustomUserServers && !params.isAdmin) continue;
+
+    const mapped = mapMcpServerRow(row);
+    if (isGlobal && !isPlanAllowedForMcp(params.planSlug, mapped.allowedPlanSlugs, Boolean(params.isAdmin))) {
+      continue;
+    }
+
+    const authHeaderValue =
+      typeof row.auth_header_encrypted === 'string' && row.auth_header_encrypted.trim()
+        ? decryptMcpSecret(row.auth_header_encrypted)
+        : '';
+
+    result.push({
+      id: mapped.id,
+      slug: mapped.slug,
+      name: mapped.name,
+      description: mapped.description,
+      connectorType: mapped.connectorType,
+      endpointUrl: mapped.endpointUrl,
+      authHeaderName: mapped.authHeaderName,
+      authHeaderValue,
+      discoveredTools: mapped.discoveredTools,
+    });
+  }
+
+  return result;
+}
+

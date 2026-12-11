@@ -8,6 +8,7 @@ import {
   Clapperboard,
   Code2,
   CreditCard,
+  Film,
   Folder,
   FolderPlus,
   Image as ImageIcon,
@@ -24,6 +25,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plug,
   Receipt,
   Search,
   Settings,
@@ -113,6 +115,12 @@ const SubscriptionBillingView = lazyWithRetry(() =>
 const UsageCreditsView = lazyWithRetry(() =>
   import('./AccountViews').then((m) => ({ default: m.UsageCreditsView }))
 );
+const ConnectorsDirectoryView = lazyWithRetry(() =>
+  import('./ConnectorsDirectoryView').then((m) => ({ default: m.ConnectorsDirectoryView }))
+);
+const MotionVideoStudio = lazyWithRetry(() =>
+  import('./MotionVideoStudio').then((m) => ({ default: m.MotionVideoStudio }))
+);
 
 const LazyViewFallback = (
   <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
@@ -138,6 +146,8 @@ type WorkspaceSection =
   | 'file'
   | 'images'
   | 'videos'
+  | 'motion-video'
+  | 'connectors'
   | 'library'
   | 'explore'
   | 'usage'
@@ -754,9 +764,11 @@ export function UserWorkspace({
       const featureLabels: Partial<Record<WorkspaceSection, string>> = {
         images: 'Media Studio (Images & Videos)',
         videos: 'Media Studio (Images & Videos)',
+        'motion-video': 'AI Motion Video Studio',
         library: 'Conversation Library',
         writing: 'AI Writing mode',
         coding: 'Code Studio',
+        connectors: 'Connectors',
         subscription: 'Plans & Pricing',
         settings: 'Settings',
         usage: 'Usage & Quotas',
@@ -1117,6 +1129,14 @@ export function UserWorkspace({
               false
             )}
           {sidebarNavButton(
+            'motion-video',
+            'AI Motion Video Studio',
+            Film,
+            () => handleSelectNav('motion-video'),
+            section === 'motion-video',
+            false
+          )}
+          {sidebarNavButton(
             'coding',
             'Code Studio',
             Code2,
@@ -1130,6 +1150,14 @@ export function UserWorkspace({
             PenTool,
             () => handleSelectNav('writing'),
             section === 'writing',
+            false
+          )}
+          {sidebarNavButton(
+            'connectors',
+            'Connectors',
+            Plug,
+            () => handleSelectNav('connectors'),
+            section === 'connectors',
             false
           )}
           {sidebarNavButton(
@@ -1745,6 +1773,29 @@ export function UserWorkspace({
             </div>
           )}
 
+          {section === 'motion-video' && user && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {secondaryHeader('AI Motion Video Studio')}
+              <div className="flex-1 min-h-0">
+                <Suspense fallback={LazyViewFallback}>
+                  <MotionVideoStudio onBack={() => setSection('chat')} />
+                </Suspense>
+              </div>
+            </div>
+          )}
+
+          {section === 'connectors' && user && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              <Suspense fallback={LazyViewFallback}>
+                <ConnectorsDirectoryView
+                  user={user}
+                  onBack={() => setSection('chat')}
+                  onOpenUpgrade={() => setSection('subscription')}
+                />
+              </Suspense>
+            </div>
+          )}
+
           {section === 'library' && user && (
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Library')}
@@ -1900,7 +1951,7 @@ export function UserWorkspace({
 
                   {/* Quick Studio Launchers */}
                   {(canUseImages || canUseVideos) && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       <button
                         type="button"
                         onClick={() => setSection(canUseImages ? 'images' : 'videos')}
@@ -1912,6 +1963,20 @@ export function UserWorkspace({
                         </h2>
                         <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
                           Generate high-res artwork, animate images into cinematic clips, and manage visuals in one unified Media Studio.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSelectNav('motion-video')}
+                        className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                      >
+                        <Film className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
+                        <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                          AI Motion Video Studio
+                        </h2>
+                        <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                          Generate Claude scene-by-scene storyboards, revise scenes interactively, preview smooth HTML5 motion graphics, and export MP4.
                         </p>
                       </button>
 

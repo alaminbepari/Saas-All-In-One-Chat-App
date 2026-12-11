@@ -23,6 +23,7 @@ import {
   Download,
   Eye,
   FileText,
+  Film,
   FolderArchive,
   GripVertical,
   Image as ImageIcon,
@@ -50,6 +51,7 @@ import type {
   ChatMessage,
   Conversation,
   GeneratedMediaItem,
+  McpWorkspaceStatus,
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
@@ -90,9 +92,12 @@ import { ChatMessageRow } from './ChatMessageRow';
 import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
+import { McpToolsPopover } from './McpToolsPopover';
+import { CodingAgentModeDropdown } from './CodingAgentModeDropdown';
 import { ProviderBrandLogo } from './ProviderBrandLogo';
 import { ProviderSelectorDropdown } from './ProviderSelectorDropdown';
 import { ThinkingStatusIndicator } from './ThinkingStatusIndicator';
+import { loadUserMcpSelection, saveUserMcpSelection } from '../lib/mcpPreferences';
 import type { UserQuotaStatus } from '../../shared/quotaPolicy';
 
 const CodingArtifactCanvas = lazyWithRetry(() =>
@@ -137,7 +142,15 @@ interface ChatInterfaceProps {
   activeProjectId?: string | null;
   activeProjectName?: string | null;
   onNavigateSection?: (
-    target: 'chat' | 'writing' | 'coding' | 'file' | 'images' | 'videos'
+    target:
+      | 'chat'
+      | 'writing'
+      | 'coding'
+      | 'file'
+      | 'images'
+      | 'videos'
+      | 'motion-video'
+      | 'connectors'
   ) => void;
   voiceChatEnabled?: boolean;
   voiceServerAvailable?: boolean;
@@ -349,6 +362,71 @@ export function ChatInterface({
   const [cardMenuArtifactId, setCardMenuArtifactId] = useState<string | null>(null);
   const [cardCopiedArtifactId, setCardCopiedArtifactId] = useState<string | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // MCP (Model Context Protocol) Connectors state (Web Search & Fetch defaults ON in Auto mode)
+  const [mcpStatus, setMcpStatus] = useState<McpWorkspaceStatus | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>(() =>
+    !isGuest && user?.id ? loadUserMcpSelection(user.id) : []
+  );
+
+  const mcpUserId = !isGuest && user?.id ? user.id : null;
+
+  const refreshMcpServers = useCallback(async () => {
+    if (isGuest) {
+      setMcpStatus(null);
+      return;
+    }
+    setMcpLoading(true);
+    try {
+      const data = await api.getMcpServers();
+      setMcpStatus(data);
+      const validIds = new Set(data.servers.filter((s) => s.enabled).map((s) => s.id));
+      setSelectedMcpIds((prev) => prev.filter((id) => validIds.has(id)));
+    } catch {
+      // Non-fatal: keep UI responsive even if MCP fetch fails transiently
+    } finally {
+      setMcpLoading(false);
+    }
+  }, [isGuest]);
+
+  useEffect(() => {
+    if (isGuest || !mcpUserId) {
+      setSelectedMcpIds([]);
+      setMcpStatus(null);
+      return;
+    }
+    setSelectedMcpIds(loadUserMcpSelection(mcpUserId));
+    refreshMcpServers();
+  }, [isGuest, mcpUserId, refreshMcpServers]);
+
+  const handleToggleMcpServer = useCallback(
+    (serverId: string) => {
+      setSelectedMcpIds((prev) => {
+        const next = prev.includes(serverId)
+          ? prev.filter((id) => id !== serverId)
+          : [...prev, serverId];
+        if (mcpUserId) {
+          saveUserMcpSelection(mcpUserId, next, false);
+        }
+        return next;
+      });
+    },
+    [mcpUserId]
+  );
+
+  useEffect(() => {
+    if (isGuest) return;
+    const handleMcpExternalUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ selectedIds?: string[] }>).detail;
+      if (detail && Array.isArray(detail.selectedIds)) {
+        setSelectedMcpIds(detail.selectedIds.filter((v): v is string => typeof v === 'string'));
+      }
+      void refreshMcpServers();
+    };
+    window.addEventListener('sostaai:mcp-updated', handleMcpExternalUpdate);
+    return () => window.removeEventListener('sostaai:mcp-updated', handleMcpExternalUpdate);
+  }, [isGuest, refreshMcpServers]);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1264,6 +1342,10 @@ export function ChatInterface({
           mode,
           agentMode: mode === 'coding' || mode === 'chat' ? codingAgentMode : 'single',
           agentEnabled: mode === 'coding' ? true : undefined,
+          mcpServerIds:
+            mcpStatus?.enabled && mcpStatus?.planAllowed && selectedMcpIds.length > 0
+              ? selectedMcpIds
+              : undefined,
           content: opts.content,
           modeOptions: getModeOptions(),
           attachments: opts.attachmentsToSend,
@@ -1677,49 +1759,9 @@ export function ChatInterface({
               }`}
             />
 
-            {/* Bottom Composer Toolbar: Responsive 2-row stack on mobile/narrow Code Studio, clean single-row on >=480px */}
-            <div className="flex flex-wrap @[480px]:flex-nowrap items-center justify-between gap-2 pt-0.5">
-              {mode === 'coding' && (
-                <div
-                  role="group"
-                  aria-label="Coding AI mode"
-                  data-testid="coding-agent-trio-toggle"
-                  className="order-1 @[480px]:order-2 w-full @[480px]:w-auto @[480px]:mr-auto grid grid-cols-2 @[480px]:inline-flex items-center p-1 @[480px]:p-0.5 rounded-2xl @[480px]:rounded-full border border-[#E2E2E2] dark:border-[#3A3A3A] bg-[#F5F5F7] dark:bg-[#222222] shrink-0"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={codingAgentMode === 'single'}
-                    onClick={() => setCodingAgentMode('single')}
-                    className={`min-h-[38px] @[480px]:min-h-0 px-3 @[480px]:px-2.5 py-1.5 @[480px]:py-1 rounded-xl @[480px]:rounded-full text-[12.5px] @[480px]:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                      codingAgentMode === 'single'
-                        ? 'bg-white dark:bg-[#383838] text-[#0D0D0D] dark:text-white shadow-xs'
-                        : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
-                    }`}
-                  >
-                    <span>Single AI</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={codingAgentMode === 'trio'}
-                    onClick={() => setCodingAgentMode('trio')}
-                    title="Gemini (Architect) + Claude (Builder) + GPT (Reviewer)"
-                    className={`min-h-[38px] @[480px]:min-h-0 px-3 @[480px]:px-2.5 py-1.5 @[480px]:py-1 rounded-xl @[480px]:rounded-full text-[12.5px] @[480px]:text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                      codingAgentMode === 'trio'
-                        ? 'bg-[#2563EB] text-white shadow-xs'
-                        : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
-                    }`}
-                  >
-                    <Bot className="w-3.5 h-3.5 @[480px]:w-3 @[480px]:h-3 shrink-0" />
-                    <span>Trio Agent</span>
-                  </button>
-                </div>
-              )}
-
-              <div
-                className={`order-2 @[480px]:order-1 flex items-center gap-1.5 min-w-0 flex-1 ${
-                  mode === 'coding' ? '@[480px]:flex-initial' : ''
-                }`}
-              >
+            {/* Bottom Composer Toolbar: Compact single-row layout across mobile & desktop */}
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
                 {/* ChatGPT-style Multi-Option Attach (+) Menu */}
                 <div ref={attachMenuRef} className="relative shrink-0">
                   <button
@@ -1811,6 +1853,18 @@ export function ChatInterface({
                           role="menuitem"
                           onClick={() => {
                             setAttachMenuOpen(false);
+                            onNavigateSection?.('motion-video');
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <Film className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>AI Motion Video Studio</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
                             onNavigateSection?.('writing');
                           }}
                           className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
@@ -1834,6 +1888,29 @@ export function ChatInterface({
                     )}
                   </AnimatePresence>
                 </div>
+
+                {/* MCP Live Connectors Selector (Chat & Code Studio) */}
+                {!isGuest && (mcpStatus === null || mcpStatus.enabled) && (
+                  <McpToolsPopover
+                    status={mcpStatus}
+                    loading={mcpLoading}
+                    selectedIds={selectedMcpIds}
+                    onToggleServer={handleToggleMcpServer}
+                    onRefresh={refreshMcpServers}
+                    onOpenUpgrade={onOpenUpgrade}
+                    onBrowseAll={() => onNavigateSection?.('connectors')}
+                    disabled={isStreaming}
+                  />
+                )}
+
+                {/* Compact Trio Agent / Single AI Dropdown beside Connector (Code Studio only) */}
+                {mode === 'coding' && (
+                  <CodingAgentModeDropdown
+                    mode={codingAgentMode}
+                    onChange={setCodingAgentMode}
+                    disabled={isStreaming}
+                  />
+                )}
 
                 {/* Inline Model Switcher (filtered strictly by top-bar AI provider selection) */}
                 <div className="min-w-0 flex-1 @[480px]:flex-initial">
@@ -2147,9 +2224,65 @@ export function ChatInterface({
                 Project · {activeProjectName}
               </p>
             )}
-            <h1 className="font-display text-[23px] sm:text-[28px] lg:text-[30px] font-semibold tracking-[-0.02em] leading-tight text-[#0D0D0D] dark:text-white text-center text-balance mb-4 lg:mb-6">
+            <h1 className="font-display text-[26px] sm:text-[30px] lg:text-[32px] font-semibold tracking-[-0.02em] leading-tight text-[#0D0D0D] dark:text-white text-center text-balance mb-5 lg:mb-6">
               {modeMeta.heading}
             </h1>
+
+            {/* Screenshot-matched compact 2x2 Home Action Grid directly below heading */}
+            {mode === 'chat' && (
+              <div
+                data-testid="home-quick-actions"
+                className="w-full max-w-[336px] sm:max-w-[376px] mx-auto mb-5 lg:mb-6 space-y-2"
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  {imageStudioEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateSection?.('images')}
+                      className="h-[40px] sm:h-[44px] px-3 sm:px-3.5 rounded-xl border border-[#E4E4E7] dark:border-[#323236] bg-white/80 dark:bg-[#1E1E21]/80 hover:bg-[#F5F5F7] dark:hover:bg-[#28282C] hover:border-[#CFCFD6] dark:hover:border-[#44444A] inline-flex items-center justify-center gap-2 text-[12.5px] sm:text-[13.5px] font-medium text-[#18181B] dark:text-[#F4F4F6] active:scale-[0.985] transition-all whitespace-nowrap"
+                    >
+                      <ImageIcon className="w-[15px] h-[15px] sm:w-[16px] sm:h-[16px] text-[#52525B] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                      <span className="truncate">Create an image</span>
+                    </button>
+                  )}
+                  {videoStudioEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateSection?.('videos')}
+                      className="h-[40px] sm:h-[44px] px-3 sm:px-3.5 rounded-xl border border-[#E4E4E7] dark:border-[#323236] bg-white/80 dark:bg-[#1E1E21]/80 hover:bg-[#F5F5F7] dark:hover:bg-[#28282C] hover:border-[#CFCFD6] dark:hover:border-[#44444A] inline-flex items-center justify-center gap-2 text-[12.5px] sm:text-[13.5px] font-medium text-[#18181B] dark:text-[#F4F4F6] active:scale-[0.985] transition-all whitespace-nowrap"
+                    >
+                      <Clapperboard className="w-[15px] h-[15px] sm:w-[16px] sm:h-[16px] text-[#52525B] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                      <span className="truncate">Create a video</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigateSection?.('coding')}
+                    className="h-[40px] sm:h-[44px] px-3 sm:px-3.5 rounded-xl border border-[#E4E4E7] dark:border-[#323236] bg-white/80 dark:bg-[#1E1E21]/80 hover:bg-[#F5F5F7] dark:hover:bg-[#28282C] hover:border-[#CFCFD6] dark:hover:border-[#44444A] inline-flex items-center justify-center gap-2 text-[12.5px] sm:text-[13.5px] font-medium text-[#18181B] dark:text-[#F4F4F6] active:scale-[0.985] transition-all whitespace-nowrap"
+                  >
+                    <Code2 className="w-[15px] h-[15px] sm:w-[16px] sm:h-[16px] text-[#52525B] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                    <span className="truncate">Build an app</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateSection?.('writing')}
+                    className="h-[40px] sm:h-[44px] px-3 sm:px-3.5 rounded-xl border border-[#E4E4E7] dark:border-[#323236] bg-white/80 dark:bg-[#1E1E21]/80 hover:bg-[#F5F5F7] dark:hover:bg-[#28282C] hover:border-[#CFCFD6] dark:hover:border-[#44444A] inline-flex items-center justify-center gap-2 text-[12.5px] sm:text-[13.5px] font-medium text-[#18181B] dark:text-[#F4F4F6] active:scale-[0.985] transition-all whitespace-nowrap"
+                  >
+                    <Pencil className="w-[15px] h-[15px] sm:w-[16px] sm:h-[16px] text-[#52525B] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                    <span className="truncate">Write or edit</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigateSection?.('motion-video')}
+                  className="w-full h-[38px] sm:h-[42px] px-3.5 rounded-xl border border-[#E4E4E7] dark:border-[#323236] bg-white/80 dark:bg-[#1E1E21]/80 hover:bg-[#F5F5F7] dark:hover:bg-[#28282C] hover:border-[#CFCFD6] dark:hover:border-[#44444A] inline-flex items-center justify-center gap-2 text-[12.5px] sm:text-[13px] font-medium text-[#18181B] dark:text-[#F4F4F6] active:scale-[0.99] transition-all whitespace-nowrap"
+                >
+                  <Film className="w-[15px] h-[15px] text-[#52525B] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                  <span>AI Motion Video Studio</span>
+                </button>
+              </div>
+            )}
 
             {error && (
               <div
@@ -2172,77 +2305,34 @@ export function ChatInterface({
             )}
           </div>
 
-          {/* Mobile Post-Login Clean Unboxed Quick Actions docked above composer */}
-          {!isGuest && mode === 'chat' && (
-            <div
-              data-testid="mobile-quick-shortcuts"
-              className="lg:hidden w-full max-w-3xl mx-auto mb-3 px-1.5 flex flex-col items-start gap-2"
-            >
-              {imageStudioEnabled && (
-                <button
-                  type="button"
-                  onClick={() => onNavigateSection?.('images')}
-                  className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
-                >
-                  <ImageIcon className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
-                  <span>Create an image</span>
-                </button>
-              )}
-              {videoStudioEnabled && (
-                <button
-                  type="button"
-                  onClick={() => onNavigateSection?.('videos')}
-                  className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
-                >
-                  <Clapperboard className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
-                  <span>Create a video</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onNavigateSection?.('coding')}
-                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
-              >
-                <Code2 className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
-                <span>Build an app</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigateSection?.('writing')}
-                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
-              >
-                <Pencil className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
-                <span>Write or edit</span>
-              </button>
-            </div>
-          )}
-
           {/* Bottom-pinned composer on mobile, centered composer on desktop */}
           <div className="zelora-safe-bottom shrink-0 w-full max-w-3xl mx-auto pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-0">
             {composerElement}
 
-            {/* Subtle Desktop Quick Starters with crisp staggered reveal */}
-            <motion.div
-              variants={staggerContainerVariants}
-              initial="initial"
-              animate="animate"
-              className="hidden lg:flex mt-5 flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto"
-            >
-              {QUICK_STARTERS[mode].map((starter) => (
-                <motion.button
-                  key={starter.label}
-                  variants={staggerItemVariants}
-                  type="button"
-                  onClick={() => {
-                    setInput(starter.prompt);
-                    textareaRef.current?.focus();
-                  }}
-                  className="px-3.5 py-1.5 rounded-full border border-[#E5E5E5] dark:border-[#383838] bg-white dark:bg-[#262626] text-xs font-medium text-[#404040] dark:text-[#D4D4D8] hover:border-[#BDBDBD] dark:hover:border-[#525252] hover:bg-[#F7F7F7] dark:hover:bg-[#303030] hover:-translate-y-[1px] active:scale-[0.98] transition-all duration-150"
-                >
-                  {starter.label}
-                </motion.button>
-              ))}
-            </motion.div>
+            {/* Subtle Desktop Quick Starters for specialized modes (coding, writing, file) */}
+            {mode !== 'chat' && (
+              <motion.div
+                variants={staggerContainerVariants}
+                initial="initial"
+                animate="animate"
+                className="hidden lg:flex mt-5 flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto"
+              >
+                {QUICK_STARTERS[mode].map((starter) => (
+                  <motion.button
+                    key={starter.label}
+                    variants={staggerItemVariants}
+                    type="button"
+                    onClick={() => {
+                      setInput(starter.prompt);
+                      textareaRef.current?.focus();
+                    }}
+                    className="px-3.5 py-1.5 rounded-full border border-[#E5E5E5] dark:border-[#383838] bg-white dark:bg-[#262626] text-xs font-medium text-[#404040] dark:text-[#D4D4D8] hover:border-[#BDBDBD] dark:hover:border-[#525252] hover:bg-[#F7F7F7] dark:hover:bg-[#303030] hover:-translate-y-[1px] active:scale-[0.98] transition-all duration-150"
+                  >
+                    {starter.label}
+                  </motion.button>
+                ))}
+              </motion.div>
+            )}
 
             {mode === 'file' && (
               <div className="mt-3 flex justify-center">

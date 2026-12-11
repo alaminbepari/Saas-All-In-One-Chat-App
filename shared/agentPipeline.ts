@@ -74,7 +74,8 @@ export type AgentToolName =
   | 'delete_file'
   | 'verify_preview'
   | 'web_search'
-  | 'fetch_url';
+  | 'fetch_url'
+  | `mcp__${string}`;
 
 export interface AgentStepEvent {
   id: string;
